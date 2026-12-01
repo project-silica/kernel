@@ -177,6 +177,22 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
+    /// Move an active watch on `line` to processor `to` after `irq_move`:
+    /// clears any quiet bits armed by the old processor and wakes it if it
+    /// was idling on the stale watch. Holding every lock.
+    pub(crate) fn move_watch(&self, line: usize, to: usize) {
+        if let Some(w) = self.line_watch(line) {
+            let old = w.cpu.get() as usize;
+            if old != to {
+                self.loud(w);
+                w.cpu.set(to as u16);
+                if old != self.hal.cpu() {
+                    self.hal.kick(old, false);
+                }
+            }
+        }
+    }
+
     /// End the watch `w` of `line`: a device told to be quiet interrupts
     /// again (its processor may be watching now, and would not clear it any
     /// more), and the line is off the list.

@@ -1614,3 +1614,112 @@ fn the_root_task_cannot_work_out_the_identities_key_from_its_secret() {
     m.ok(S::Inspect, [SLOT_CAPSPACE, FREE, 0, 0, 0, 0]);
     assert_ne!(m.arg(m.root, 3), predicted, "the root task worked out an identity from its own boot secret");
 }
+
+/// When an interrupt line moves to the processor where its driver now waits
+/// (`irq_move`), its `IrqWatch` must follow it there (clearing any quiet bits
+/// on the old processor). Before, `watch.cpu` stayed on the old processor so
+/// the new processor's idle watch never saw completions.
+#[test]
+fn irq_watch_follows_moved_line() {
+    use silica_abi::IRQ_MSI;
+    let m = Machine::with_cpus(64, 2);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Notification, 0, FREE, 1);
+    m.retype(ut, T::Frame, 12, FREE + 2, 1);
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 1, SLOT_DEVICES, 15, 0x18 | 0x19 << 32, 0]);
+    let (n, frame) = (FREE, FREE + 2);
+    let word = m.cap(frame).unwrap().obj + 8;
+    let set = |v: u32| m.k.phys.write_val(word, &v);
+    m.ok(S::IrqBind, [SLOT_IRQS, 70, n, IRQ_MSI, FREE + 1, 0x18]);
+    set(1);
+    m.ok(S::IrqWatch, [SLOT_IRQS, 70, frame, 8, 0xFFFF, 0]);
+    // Spawn a driver on CPU 1 waiting on `n`.
+    let drv = m.spawn(ut, FREE + 3);
+    m.move_to(FREE + 3, 1);
+    m.on(1);
+    m.k.enter();
+    m.k.schedule();
+    m.k.leave();
+    assert!(m.sys_as(drv, S::Recv, [n, 0, 0, 0, 0, 0]).blocked);
+    // Fire line 70 on CPU 0 -> kernel moves line 70 to CPU 1.
+    set(2);
+    m.on(0);
+    m.irq(70);
+    assert_eq!(m.status(drv), 0);
+    // Driver blocks on CPU 1 again; new word written; CPU 1 idling must see it.
+    m.on(1);
+    m.k.enter();
+    m.k.schedule();
+    m.k.leave();
+    assert!(m.sys_as(drv, S::Recv, [n, 0, 0, 0, 0, 0]).blocked);
+    set(3);
+    m.idle();
+    assert_eq!(m.k.hal.watch_wakes.get(), 1, "CPU 1 idle watch did not wake the driver after irq_move");
+    assert_eq!(m.status(drv), 0, "driver on CPU 1 was not woken by moved watch");
+}
+
+/// Zeroing a large Retype holds every CPU lock: it must stop for another
+/// processor waiting on a lock (`must_pause`), not only for an interrupt on
+/// its own processor.
+#[test]
+fn retype_zeroing_stops_for_a_processor_waiting() {
+    let m = Machine::with_cpus(64, 2);
+    let (ut, _) = m.big_untyped();
+    // 2 MiB frame = 8 * ZERO_CHUNK (256 KiB): pauses after the first chunk when CPU 1 waits.
+    assert!(
+        one_entry_beside_a_waiter(&m, S::Retype, [ut, T::Frame as u64, 21, SLOT_CAPSPACE, FREE, 1]),
+        "one entry zeroed an entire 2 MiB Frame without pausing for a waiting processor"
+    );
+    // Finishing the call completes the retype.
+    m.ok(S::Retype, [ut, T::Frame as u64, 21, SLOT_CAPSPACE, FREE, 1]);
+    assert!(m.cap(FREE).is_some());
+}
+
+/// Destroying an endpoint with many queued waiters must pause for a waiting
+/// processor (`must_pause`) instead of waking every waiter in one unbounded
+/// global-lock turn.
+#[test]
+fn destroying_an_endpoint_with_many_waiters_stops_for_a_processor_waiting() {
+    let m = Machine::with_cpus(64, 2);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Endpoint, 0, FREE, 1);
+    let many = if cfg!(miri) { 300 } else { 600 };
+    let mut waiters = Vec::with_capacity(many);
+    for i in 0..many {
+        let t = m.spawn(ut, FREE + 2 + i as u64);
+        assert!(m.sys_as(t, S::Recv, [FREE, 0, 0, 0, 0, 0]).blocked);
+        waiters.push(t);
+    }
+    assert!(
+        one_entry_beside_a_waiter(&m, S::CapDelete, [FREE, 0, 0, 0, 0, 0]),
+        "one entry drained all {many} endpoint waiters without pausing"
+    );
+    // Finishing completes draining and wakes every waiter with Gone.
+    m.ok(S::CapDelete, [FREE, 0, 0, 0, 0, 0]);
+    for t in waiters {
+        assert_eq!(m.status(t), Error::Gone as u64);
+    }
+}
+
+/// Destroying a SchedContext with many bound threads must pause for a waiting
+/// processor instead of cancelling every thread in one global-lock turn.
+#[test]
+fn destroying_a_sched_context_with_many_threads_stops_for_a_processor_waiting() {
+    use silica_abi::{SCHED_DEFAULT_WEIGHT, SCHED_FAIR};
+    let m = Machine::with_cpus(64, 2);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::SchedContext, 0, FREE, 1);
+    m.ok(S::SchedConfigure, [FREE, SCHED_FAIR, SCHED_DEFAULT_WEIGHT, 0, 0, SLOT_SCHED]);
+    let many = if cfg!(miri) { 300 } else { 600 };
+    for i in 0..many {
+        let slot = FREE + 2 + i as u64;
+        m.retype(ut, T::Thread, 0, slot, 1);
+        m.ok(S::ThreadControl, [slot, 2, FREE, 0, 0, 0]);
+    }
+    assert!(
+        one_entry_beside_a_waiter(&m, S::CapDelete, [FREE, 0, 0, 0, 0, 0]),
+        "one entry unlinked all {many} SchedContext threads without pausing"
+    );
+    m.ok(S::CapDelete, [FREE, 0, 0, 0, 0, 0]);
+    assert!(m.cap(FREE).is_none());
+}

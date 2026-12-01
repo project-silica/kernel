@@ -1550,7 +1550,7 @@ fn kmain_on_cpu(entered: u64, bi: BootInfo) -> ! {
     // page below the stack so an overflow faults instead of corrupting data.
     let root = cpu::read_cr3() & PTE_ADDR;
     k.hal.kernel_root.set(root);
-    let guard = kernel_pte(&k.phys, cpu::KSTACK.base(), 0);
+    let guards = cpu::boot_guards().map(|base| kernel_pte(&k.phys, base, 0));
     // SAFETY: edits the live kernel page table in ways that keep every
     // address the kernel uses mapped: it runs from the image mapping and
     // reaches memory through the physical map, neither of which changes
@@ -1559,7 +1559,7 @@ fn kmain_on_cpu(entered: u64, bi: BootInfo) -> ! {
         let pml4 = k.phys.ptr(root).cast::<u64>();
         *pml4 = 0;
         *pml4.add(256) |= PTE_NX;
-        if let Some(g) = guard {
+        for g in guards.into_iter().flatten() {
             *g = 0;
         }
     }

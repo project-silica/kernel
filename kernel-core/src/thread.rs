@@ -494,13 +494,38 @@ impl<H: Hal> Kernel<H> {
     }
 
     /// The last capability to an endpoint or notification is gone: everyone
-    /// waiting on it fails with `Gone`.
+    /// waiting on it fails with `Gone`. Unbounded waiter/pending lists are
+    /// drained resumptively via `self.reap` (`drain_queue`).
     pub(crate) fn finalise_queue(&self, q: Paddr) {
         let qu = self.queue(q);
         if qu.kind.get() == crate::ipc::PARKED {
             // The call parked here can no longer be answered.
             self.abort_call(qu.head.get());
         }
+        // Interrupt lines that signalled this notification go quiet.
+        if qu.bound.replace(0) != 0 {
+            for (line, irq) in self.irqs.iter().enumerate() {
+                if irq.0.get() == q {
+                    self.unwatch_line(line);
+                    self.irq_stat[line].held.store(false, core::sync::atomic::Ordering::Relaxed);
+                    irq.0.set(0);
+                    self.hal.irq_mask(line, true);
+                }
+            }
+        }
+        if qu.head.get() != 0 || qu.pend_head.get() != 0 {
+            // Reuse `qu.bound` (already 0 above) as `reap_next` without
+            // touching `qu.owner`, which `expire` may read before reap finishes.
+            qu.bound.set(self.reap.replace(q | 3));
+        } else {
+            qu.kind.set(0);
+        }
+    }
+
+    /// Resumable drain of a destroyed endpoint/notification's waiters and
+    /// pending calls, stopping every `REAP_STEP` when `must_pause()`.
+    pub(crate) fn drain_queue(&self, q: Paddr, steps: &mut u64) -> bool {
+        let qu = self.queue(q);
         loop {
             let t = self.q_pop(&qu.head, &qu.tail);
             if t == 0 {
@@ -515,28 +540,24 @@ impl<H: Hal> Kernel<H> {
             } else {
                 self.wake(t, Err(Error::Gone));
             }
-        }
-        qu.kind.set(0);
-        // Interrupt lines that signalled this notification go quiet.
-        if qu.bound.replace(0) != 0 {
-            for (line, irq) in self.irqs.iter().enumerate() {
-                if irq.0.get() == q {
-                    self.unwatch_line(line);
-                    self.irq_stat[line].held.store(false, core::sync::atomic::Ordering::Relaxed);
-                    irq.0.set(0);
-                    self.hal.irq_mask(line, true);
-                }
+            *steps += 1;
+            if steps.is_multiple_of(crate::cap::REAP_STEP) && self.must_pause() {
+                return false;
             }
         }
-        // Calls delivered through this endpoint and not yet answered fail
-        // too: the server's reply would find no caller.
         loop {
             let c = qu.pend_head.get();
             if c == 0 {
                 break;
             }
             self.abort_call(c);
+            *steps += 1;
+            if steps.is_multiple_of(crate::cap::REAP_STEP) && self.must_pause() {
+                return false;
+            }
         }
+        qu.kind.set(0);
+        true
     }
 
     /// The timer interrupt on this processor. Deadlines and the time slice

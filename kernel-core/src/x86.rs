@@ -223,3 +223,20 @@ pub fn counters_agree(mut local: impl FnMut() -> u64, mut published: impl FnMut(
         }
     }
 }
+
+/// VT-d fault event MSI registers `(fedata, feaddr, feuaddr)` targeting
+/// `apic_id` on `vector`. Under x2APIC Extended Interrupt Mode (`eime`),
+/// bits 8..32 of `apic_id` travel in `FEUADDR` (only `u32::MAX` is broadcast);
+/// in legacy xAPIC mode only 8-bit IDs `< 0xFF` are addressable.
+pub fn fault_msi(apic_id: u32, eime: bool, vector: u8) -> Option<(u32, u32, u32)> {
+    if eime {
+        if apic_id == u32::MAX {
+            return None;
+        }
+        Some((vector as u32, 0xFEE0_0000 | ((apic_id & 0xFF) << 12), apic_id & 0xFFFF_FF00))
+    } else if apic_id < 0xFF {
+        Some((vector as u32, 0xFEE0_0000 | (apic_id << 12), 0))
+    } else {
+        None
+    }
+}

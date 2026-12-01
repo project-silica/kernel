@@ -131,6 +131,8 @@ struct State {
     /// whether its destinations are 32-bit x2APIC identifiers.
     irt: u64,
     eime: bool,
+    /// Whether the units' fault interrupt could be targeted at the BSP.
+    fault_irq: bool,
     /// Each I/O APIC's identifier and source identifier, from the DMAR.
     ioapics: [(u8, u16); MAX_IOAPICS],
     ioapic_count: usize,
@@ -167,6 +169,7 @@ static STATE: Racy = Racy(UnsafeCell::new(State {
     per_bus: [0; 256],
     irt: 0,
     eime: false,
+    fault_irq: false,
     ioapics: [(0, 0); MAX_IOAPICS],
     ioapic_count: 0,
     all_covered: false,
@@ -459,18 +462,23 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
         let mut u = Unit { base: *base, queue: queues + (s.n + i) as u64 * PAGE, fault_regs: 0, fault_count: 0, gcmd: 0 };
         start(phys, &mut u, mem + PAGE, s.status, empty_irt);
     }
-    let boot_apic = percpu().apic_id as u64;
+    let boot_apic = percpu().apic_id;
+    let fmsi = kernel_core::x86::fault_msi(boot_apic, irt.is_some(), FAULT_VECTOR as u8);
+    s.fault_irq = fmsi.is_some();
     for i in 0..s.n {
         super::check_uncached(phys, s.units[i].base, "an IOMMU");
         let mut u = s.units[i];
         u.queue = queues + i as u64 * PAGE;
         start(phys, &mut u, s.root, s.status, irt);
-        // Its fault interrupt, to the boot processor.
-        if boot_apic < 0xFF {
-            w32(phys, u.base, FEDATA, FAULT_VECTOR as u32);
-            w32(phys, u.base, FEADDR, 0xFEE0_0000 | (boot_apic as u32) << 12);
-            w32(phys, u.base, FEUADDR, 0);
+        // Its fault interrupt, to the boot processor (using FEUADDR under EIME
+        // when the BSP's x2APIC ID is >= 0xFF; masked if unaddressable).
+        if let Some((fedata, feaddr, feuaddr)) = fmsi {
+            w32(phys, u.base, FEDATA, fedata);
+            w32(phys, u.base, FEADDR, feaddr);
+            w32(phys, u.base, FEUADDR, feuaddr);
             w32(phys, u.base, FECTL, 0);
+        } else {
+            w32(phys, u.base, FECTL, 1 << 31);
         }
         s.units[i] = u;
     }
@@ -546,6 +554,7 @@ const fn empty() -> State {
         per_bus: [0; 256],
         irt: 0,
         eime: false,
+        fault_irq: false,
         ioapics: [(0, 0); MAX_IOAPICS],
         ioapic_count: 0,
         all_covered: false,
@@ -933,6 +942,9 @@ unsafe fn quiet(phys: &Phys, s: &State, sid: u64) -> bool {
 /// its space went). One masked meanwhile interrupts at once if it holds a
 /// record.
 fn listen(phys: &Phys, s: &State) {
+    if !s.fault_irq {
+        return;
+    }
     for u in &s.units[..s.n] {
         w32(phys, u.base, FECTL, 0);
     }

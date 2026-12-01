@@ -83,7 +83,7 @@ impl<H: Hal> Kernel<H> {
                 self.phys.zero(ut.obj + cleared, n);
                 cleared += n;
                 uslot.aux.set(cleared);
-                if cleared < end && self.hal.irq_pending() {
+                if cleared < end && self.must_pause() {
                     return Ok(Exit::Preempted);
                 }
             }

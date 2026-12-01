@@ -437,6 +437,7 @@ impl<H: Hal> Kernel<H> {
                 && self.hal.irq_move(line, to as usize)
             {
                 stat.cpu.set(to + 1);
+                self.move_watch(line, to as usize);
             }
         }
         self.go_local();
