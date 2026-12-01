@@ -1,41 +1,31 @@
 # kernel
 
-The Silica microkernel and what must agree with it byte for byte.
+The Silica capability microkernel (`no_std`, zero heap, zero external runtime crates) and its ABI/boot/syscall crates. See [spec/INVARIANTS.md](../spec/INVARIANTS.md) and [spec/DESIGN_SPACE.md](../spec/DESIGN_SPACE.md).
 
-| Crate | What it is |
+## Workspace Crates
+
+| Crate | Role |
 | --- | --- |
-| `abi` | The kernel ABI: syscall numbers, object types, rights, errors, the message descriptor and the root task's start-up record. Private to the kernel and `libsys`; applications use `libsys`. |
-| `kernel-core` | The kernel itself, free of architecture code: capabilities and the derivation tree, Untyped retype, threads, endpoints, notifications, address spaces, the root task. Builds and tests on the host. |
-| `kernel` | The architecture layer and the kernel binary. `arch/x86_64` runs everything; `arch/aarch64` boots through the loader (from EL1 or EL2) to the kernel's report and stops there: no interrupt controller, timer, user mode or root task yet; `riscv64` builds only. |
-| `boot-uefi` | The UEFI loader for x86_64 and aarch64: reads kernel, ramdisk and command line from the ESP, applies the KASLR slide, builds the first page tables, hands over a `BootInfo`. What differs per architecture is in `src/arch/`. |
-| `libsys` | The system library: one typed function per kernel operation, and the monotonic clock. |
-| `roottest` | The root task used by the in-OS tests. |
+| `abi` | Private kernel ABI (`Syscall`, `ObjectType`, `Rights`, `Error`, `MsgInfo`, `RootInfo`). `#![forbid(unsafe_code)]`. |
+| `formats` | Shared untrusted-input parsers (`acpi`, `blake2s`, `elf`, `font`, `ramdisk`). `#![forbid(unsafe_code)]`. |
+| `kernel-core` | Arch-independent kernel: capabilities/CDT (`cap.rs`), `untyped.rs`, `thread.rs`, `ipc.rs`, `sched.rs`, `smp.rs`, `vm.rs`, `watch.rs`, `crash.rs`, `root.rs`, `kernel.rs`. Host-testable under Miri/Loom/Kani/libFuzzer; `unsafe` confined to `mem.rs`. |
+| `kernel` | Architecture HAL (`arch/x86_64`, `arch/aarch64`, `arch/riscv64` stub) and kernel binary. Both `x86_64` and `aarch64` boot SMP and run full userspace/systest suites (`x86_64` includes VT-d IOMMU + interrupt remapping; `aarch64` uses GICv3 + ITS). |
+| `libsys` | Typed userspace syscall wrappers, `IpcBuffer`, and monotonic clock. |
+| `boot-uefi` | `no_std` UEFI loader for `x86_64` and `aarch64`: loads kernel + ramdisk + cmdline, applies KASLR, validates memory map, preserves warm-reset crash record, hands over `BootInfo`. |
+| `roottest` | In-OS kernel test and micro-benchmark root task (`tests/inos-{x86_64,aarch64}.txt`). |
 
-Belongs here: the ten kernel object types and their mechanisms
-(`spec/ARCHITECTURE.md` sections 5 and 6), the loader, `libsys`. Does not
-belong here: drivers (except the interrupt controller, the timer and the
-kernel's own serial console), filesystems, network, policy, or anything that
-could run in userspace.
+## Key Entry Points
 
-## Reading the kernel
+- `abi/src/lib.rs` (all 27 syscalls & 10 object types), `kernel-core/src/kernel.rs` (dispatcher), `kernel-core/src/ipc.rs` (fastpath), `kernel-core/src/cap.rs` (CDT & `CapNotice`), `kernel/arch/x86_64/cpu.rs` & `kernel/arch/aarch64/cpu.rs` (entry/exit).
 
-Start with `abi/src/lib.rs` (every operation and error, with its meaning),
-then `kernel-core/src/cap.rs` (slots and the derivation list), `untyped.rs`,
-`thread.rs`, `ipc.rs`, `vm.rs`, `kernel.rs` (the dispatcher) and `root.rs`.
-`kernel/arch/x86_64/cpu.rs` holds every way into and out of the kernel.
+## Local Checks
 
-## Tests
-
-Which test checks which kind of change, and when a tier is the right one, is
-in the workshop's `spec/TESTING.md` section 2. After a change to one in-OS
-path, `./tools/boot.sh --test <name>` from the workshop root runs that test
-alone with its serial output on standard output.
-
-`kernel-core/tests/objects.rs` are scenario tests through the syscall
-interface on a host machine (`tests/support`). `tests/model.rs` compares the
-kernel with a reference model after each of thousands of random operations.
-`tests/support/fuzz.rs` is the syscall fuzzer's grammar and its invariants.
-In-OS tests are the functions listed in `roottest/src/main.rs` and named in
-`tests/inos-x86_64.txt`.
+```sh
+cargo test --manifest-path kernel/Cargo.toml -p kernel-core       # host unit, model, hostile, sched tests
+./tools/boot.sh --test <name>                                     # single in-OS test (x86_64; add --arch aarch64)
+./tools/test.sh --fast --repo kernel                              # lint + host + builds + fast guests
+./tools/bench.sh --only insns                                     # exact instruction counts on hot paths
+./tools/fuzz.sh --repo kernel --target syscalls                   # syscall grammar fuzzer
+```
 
 License: MIT OR Apache-2.0.
