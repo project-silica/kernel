@@ -67,7 +67,8 @@ fn weights_share_the_processor_in_proportion() {
     sched(&m, ut, FREE + 2, SCHED_FAIR, 3072, 0);
     m.ok(S::ThreadControl, [FREE + 1, 2, FREE + 2, 0, 0, 0]);
     suspend_root(&m);
-    let ran = run(&m, 600 * MS);
+    let ms = if cfg!(miri) { 120 } else { 600 };
+    let ran = run(&m, ms * MS);
     let (ta, tb) = (ran[&a] as f64, ran[&b] as f64);
     let ratio = tb / ta;
     assert!((2.7..=3.3).contains(&ratio), "weights 1024 and 3072 got {ta} and {tb} ns (ratio {ratio:.2})");
@@ -91,7 +92,8 @@ fn equal_threads_take_turns_promptly() {
     let mut last_run = HashMap::from([(a, 0u64), (b, 0u64)]);
     let mut worst = 0;
     let mut steps = 0;
-    while m.k.hal.now.get() < 200 * MS {
+    let until = if cfg!(miri) { 40 * MS } else { 200 * MS };
+    while m.k.hal.now.get() < until {
         let cur = m.k.current();
         let now = m.k.hal.now.get();
         for (&t, &since) in &last_run {
@@ -99,7 +101,7 @@ fn equal_threads_take_turns_promptly() {
                 worst = worst.max(now - since);
             }
         }
-        let next = next_timer(&m).min(200 * MS);
+        let next = next_timer(&m).min(until);
         last_run.insert(cur, next);
         m.k.hal.now.set(next);
         m.tick();
@@ -120,7 +122,7 @@ fn yields_rotate_through_every_waiting_thread_in_order() {
     let (m, ut) = machine();
     let threads: Vec<u64> = (0..3).map(|i| m.spawn(ut, FREE + i)).collect();
     let mut order = Vec::new();
-    for round in 0..8 {
+    for round in 0..if cfg!(miri) { 2 } else { 8 } {
         for _ in 0..4 {
             let cur = m.k.current();
             order.push(cur);
@@ -149,13 +151,14 @@ fn a_deadline_reservation_gets_its_budget_and_no_more() {
     sched(&m, ut, FREE + 4, SCHED_DEADLINE, 2 * MS, 10 * MS);
     m.ok(S::ThreadControl, [FREE + 3, 2, FREE + 4, 0, 0, 0]);
     suspend_root(&m);
-    let ran = run(&m, 1000 * MS);
-    let share = ran[&dl] as f64 / (1000 * MS) as f64;
+    let ms = if cfg!(miri) { 100 } else { 1000 };
+    let ran = run(&m, ms * MS);
+    let share = ran[&dl] as f64 / (ms * MS) as f64;
     // Three fair hogs would leave it a quarter; the reservation is a fifth,
     // and a hard one: no more, though it would run all the time.
     assert!((0.19..=0.21).contains(&share), "a 2 ms in 10 ms reservation ran {:.1}% of the time", share * 100.0);
     for h in hogs {
-        let s = ran[&h] as f64 / (1000 * MS) as f64;
+        let s = ran[&h] as f64 / (ms * MS) as f64;
         assert!((0.24..=0.29).contains(&s), "a fair hog ran {:.1}% beside the reservation", s * 100.0);
     }
 }
@@ -232,7 +235,7 @@ fn a_thread_waking_beside_busy_ones_runs_at_once() {
     m.retype(ut, T::Notification, 0, FREE + 3, 1);
     suspend_root(&m);
     let mut worst = 0;
-    for round in 0..50 {
+    for round in 0..if cfg!(miri) { 6 } else { 50 } {
         // The sleeper waits 1 ms for a signal that never comes.
         let at = m.k.hal.now.get() + MS;
         let r = m.sys_as(s, S::Recv, [FREE + 3, at, 0, 0, 0, 0]);

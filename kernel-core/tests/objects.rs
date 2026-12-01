@@ -180,7 +180,7 @@ fn copy_narrows_rights_and_revoke_deletes_descendants() {
 
 #[test]
 fn deleting_a_capspace_deletes_what_it_holds_without_recursion() {
-    let m = Machine::new(64);
+    let m = Machine::new(if cfg!(miri) { 16 } else { 64 });
     let (ut, _) = m.big_untyped();
     // A chain of 300 CapSpaces, each holding the only capability to the next.
     m.retype(ut, T::CapSpace, 1, FREE, 1);
@@ -604,7 +604,7 @@ fn random_syscall_sequences_keep_the_kernel_invariants_3() {
 fn random_syscall_sequences(seed: u64) {
     let mut r = Rng(seed);
     for _ in 0..if cfg!(miri) { 1 } else { 100 } {
-        let len = 16 + r.below(if cfg!(miri) { 200 } else { 3000 }) as usize;
+        let len = 16 + r.below(if cfg!(miri) { 64 } else { 3000 }) as usize;
         let data: Vec<u8> = (0..len).map(|_| r.next() as u8).collect();
         support::fuzz::run(&data);
     }

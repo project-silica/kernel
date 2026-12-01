@@ -11,6 +11,9 @@ use silica_abi::{Error, Fault, IRQ_LEVEL, IRQ_MSI, KEEP, MsgInfo, ObjectType as 
 use support::*;
 
 const FREE: u64 = 2000;
+/// RAM size for hostile tests that do not need a large address layout; smaller
+/// under Miri to cut per-test shadow-memory initialization time.
+const HOSTILE_MIB: u64 = if cfg!(miri) { 16 } else { 64 };
 
 /// A copy of the capability in `from` into `to` with only `rights`.
 fn narrowed(m: &Machine, from: u64, to: u64, rights: Rights) {
@@ -175,7 +178,7 @@ fn faults_with_nobody_to_tell_write_nothing_on_the_console() {
     let m = Machine::new(16);
     let (ut, _) = m.big_untyped();
     let t = m.spawn(ut, FREE);
-    for _ in 0..1000 {
+    for _ in 0..if cfg!(miri) { 10 } else { 1000 } {
         m.sys_as(t, S::Yield, [0; 6]);
         while m.k.current() != t {
             m.sys(S::Yield, [0; 6]);
@@ -267,13 +270,14 @@ fn processor_time_takes_a_capability_to_processor_time() {
 /// memory (a global system call) finishes it first.
 #[test]
 fn destroying_a_large_capspace_is_preemptible_and_finished_before_anything_else() {
-    let m = Machine::new(64);
+    let m = Machine::new(HOSTILE_MIB);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::Notification, 0, FREE, 1);
-    m.retype(ut, T::CapSpace, 16, FREE + 1, 1);
+    let (bits, slots) = if cfg!(miri) { (8, [1u64, 40, 120, 255]) } else { (16, [1u64, 1000, 30_000, 65_535]) };
+    m.retype(ut, T::CapSpace, bits, FREE + 1, 1);
     let n = m.k.slot_addr(&m.cs, FREE).unwrap();
     // Capabilities derived from the root's, in slots across the space.
-    for i in [1u64, 1000, 30_000, 65_535] {
+    for i in slots {
         m.ok(S::CapCopy, [FREE + 1, i, FREE, 15, 0, 0]);
     }
     let held = || {
@@ -308,14 +312,15 @@ fn destroying_a_large_capspace_is_preemptible_and_finished_before_anything_else(
 /// longer than that.
 #[test]
 fn a_mapping_too_large_for_one_call_is_refused() {
-    let m = Machine::new(1024);
+    let m = Machine::new(if cfg!(miri) { 16 } else { 1024 });
     m.k.hal.io_large.set(false);
     let (ut, _) = m.big_untyped();
-    m.retype(ut, T::AddressSpace, 20 | silica_abi::ASPACE_IO, FREE, 1);
-    m.retype(ut, T::Frame, 27, FREE + 2, 1);
-    m.retype(ut, T::Frame, 28, FREE + 1, 1);
+    let (as_bits, max_bits) = if cfg!(miri) { (16, 21) } else { (20, 27) };
+    m.retype(ut, T::AddressSpace, as_bits | silica_abi::ASPACE_IO, FREE, 1);
+    m.retype(ut, T::Frame, max_bits, FREE + 2, 1);
+    m.retype(ut, T::Frame, max_bits + 1, FREE + 1, 1);
     let rw = (Rights::READ.0 | Rights::WRITE.0) as u64;
-    assert_eq!(m.err(S::Map, [FREE, FREE + 1, 0, rw, 0, 0]), Error::BadArg, "256 MiB in 4 KiB pages");
+    assert_eq!(m.err(S::Map, [FREE, FREE + 1, 0, rw, 0, 0]), Error::BadArg, "over MAP_MAX_ENTRIES in 4 KiB pages");
     m.ok(S::Map, [FREE, FREE + 2, 0, rw, 0, 0]);
     m.ok(S::Unmap, [FREE + 2, 0, 0, 0, 0, 0]);
 }
@@ -350,14 +355,15 @@ fn tables_given_back(bits: u64, io: bool) {
     {
         let m = Machine::new(if cfg!(miri) { 16 } else { 64 });
         let (ut, _) = m.big_untyped();
-        m.retype(ut, T::AddressSpace, 18 | if io { silica_abi::ASPACE_IO } else { 0 }, FREE + 10, 1);
+        let (as_bits, cycles) = if cfg!(miri) { (16, 20u64) } else { (18, 5000) };
+        m.retype(ut, T::AddressSpace, as_bits | if io { silica_abi::ASPACE_IO } else { 0 }, FREE + 10, 1);
         m.retype(ut, T::Frame, bits, FREE, 1);
         let space = m.cap(FREE + 10).unwrap().obj;
         let step = 1u64 << bits.max(21);
         let mut at: u64 = if io { 0x40_0000 } else { 0x80_0000_0000 };
-        // Under Miri (which checks the memory safety of the same path) a few
-        // hundred: past the 120 that ran a 2^20 frame's space out before.
-        for cycle in 0..if cfg!(miri) { 300u64 } else { 5000 } {
+        // Under Miri a 16-bit space runs out after ~5 cycles without reclamation,
+        // so 20 cycles proves reclamation while staying fast.
+        for cycle in 0..cycles {
             let r = m.sys(S::Map, [FREE + 10, FREE, at, 3, 0, 0]);
             assert_eq!(r.status, 0, "2^{bits} (io {io}): {:?} after {cycle} cycles", Error::result(r.status));
             assert!(m.k.translate(space, at).is_some() || io);
@@ -458,7 +464,7 @@ fn unbinding_a_message_line_releases_its_routing() {
 #[test]
 fn switching_into_and_out_of_an_isolated_address_space_flushes_predictors() {
     use silica_abi::ASPACE_ISOLATED;
-    let m = Machine::new(64);
+    let m = Machine::new(HOSTILE_MIB);
     let (ut, _) = m.big_untyped();
     let in_space = |slot: u64, bits: u64| {
         m.retype(ut, T::AddressSpace, bits, slot + 1, 1);
@@ -505,12 +511,12 @@ fn switching_into_and_out_of_an_isolated_address_space_flushes_predictors() {
 /// threads (600 with deadlines) against beside ten.
 #[test]
 fn many_queued_threads_do_not_slow_a_processors_wake_ups_or_timed_waits() {
-    const SLEEPERS: u64 = 48;
+    const SLEEPERS: u64 = if cfg!(miri) { 4 } else { 48 };
     /// The fastest wake-up of a thread that slept, beside `hogs` runnable
     /// threads that have run more than it. Each woken sleeper wakes the
     /// next, so the waker is always the processor's current thread.
     fn fastest_wake_ns(hogs: u64) -> u128 {
-        let m = Machine::new(64);
+        let m = Machine::new(HOSTILE_MIB);
         let (ut, _) = m.big_untyped();
         m.retype(ut, T::Notification, 0, FREE, SLEEPERS);
         let sleepers: Vec<_> = (0..SLEEPERS)
@@ -542,7 +548,7 @@ fn many_queued_threads_do_not_slow_a_processors_wake_ups_or_timed_waits() {
     /// The fastest timed wait (a receive with a deadline after every
     /// other) beside `hogs` threads blocked with deadlines.
     fn fastest_timed_wait_ns(hogs: u64) -> u128 {
-        let m = Machine::new(64);
+        let m = Machine::new(HOSTILE_MIB);
         let (ut, _) = m.big_untyped();
         m.retype(ut, T::Notification, 0, FREE, SLEEPERS);
         let walkers: Vec<_> = (0..SLEEPERS).map(|i| m.spawn(ut, FREE + 100 + i)).collect();
@@ -564,8 +570,8 @@ fn many_queued_threads_do_not_slow_a_processors_wake_ups_or_timed_waits() {
     // Under Miri (which checks the memory safety of the same paths) a few
     // threads, and no time: its times are not the machine's.
     if cfg!(miri) {
-        fastest_wake_ns(40);
-        fastest_timed_wait_ns(40);
+        fastest_wake_ns(6);
+        fastest_timed_wait_ns(6);
         return;
     }
     let (few, many) = (fastest_wake_ns(10), fastest_wake_ns(1700));
@@ -581,7 +587,7 @@ fn many_queued_threads_do_not_slow_a_processors_wake_ups_or_timed_waits() {
 /// range whole, whoever's frames are in it; it takes the write right.
 #[test]
 fn unmapping_a_range_clears_every_mapping_in_it_with_the_write_right_only() {
-    let m = Machine::new(64);
+    let m = Machine::new(HOSTILE_MIB);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::AddressSpace, 18, FREE + 10, 1);
     m.retype(ut, T::Frame, 12, FREE, 3);
@@ -631,7 +637,7 @@ fn a_program_with_many_threads_takes_one_share() {
         if m.k.hal.armed[0].get() && t > m.k.hal.now.get() { t } else { u64::MAX }
     }
     let share = |n: u64| -> (u64, u64) {
-        let m = Machine::with_cpus(64, 2);
+        let m = Machine::with_cpus(HOSTILE_MIB, 2);
         m.on(0);
         let (ut, _) = m.big_untyped();
         // Two contexts on processor 0, made by the holder of processor time.
@@ -673,7 +679,8 @@ fn a_program_with_many_threads_takes_one_share() {
         assert!(m.sys(S::ThreadControl, [SLOT_THREAD, 0, 0, 0, 0, 0]).blocked);
         m.k.check_runqueues().unwrap();
         let (mut ran, mut last, mut worst) = (HashMap::<u64, u64>::new(), m.k.hal.now.get(), 0);
-        let until = m.k.hal.now.get() + 1000 * MS;
+        let duration_ms = if cfg!(miri) { 40 } else { 1000 };
+        let until = m.k.hal.now.get() + duration_ms * MS;
         let mut steps = 0;
         while m.k.hal.now.get() < until {
             let now = m.k.hal.now.get();
@@ -692,10 +699,12 @@ fn a_program_with_many_threads_takes_one_share() {
         m.k.check_runqueues().unwrap();
         (ran.get(&service).copied().unwrap_or(0) / MS, worst / MS)
     };
-    for n in [1, 10, 100] {
+    let duration_ms = if cfg!(miri) { 40 } else { 1000 };
+    let counts: &[u64] = if cfg!(miri) { &[1, 4] } else { &[1, 10, 100] };
+    for &n in counts {
         let (ran, worst) = share(n);
-        println!("a service beside a program of {n} threads: {ran} ms of 1000, waits of at most {worst} ms");
-        assert!(ran >= 450, "beside a program of {n} threads the service ran {ran} ms of 1000");
+        println!("a service beside a program of {n} threads: {ran} ms of {duration_ms}, waits of at most {worst} ms");
+        assert!(ran >= duration_ms * 45 / 100, "beside a program of {n} threads the service ran {ran} ms of {duration_ms}");
         assert!(worst <= 7, "beside a program of {n} threads the service waited {worst} ms");
     }
 }
@@ -710,7 +719,7 @@ fn a_program_with_many_threads_takes_one_share() {
 #[test]
 fn a_thread_runs_only_on_time_it_was_bound_to_through_a_capability() {
     use silica_abi::{SCHED_DEFAULT_WEIGHT, SCHED_FAIR, SCHED_MAX_WEIGHT};
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     // Made, configured, never bound.
     m.retype(ut, T::Thread, 0, FREE, 1);
@@ -774,7 +783,7 @@ fn a_thread_runs_only_on_time_it_was_bound_to_through_a_capability() {
 fn a_flood_of_lock_taking_calls_holds_back_its_own_context_only() {
     use kernel_core::thread::THROTTLED;
     use silica_abi::{SCHED_DEFAULT_WEIGHT, SCHED_FAIR};
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     // A thread running on processor 1: what holding every lock costs.
     m.spawn(ut, FREE + 20);
@@ -791,9 +800,10 @@ fn a_flood_of_lock_taking_calls_holds_back_its_own_context_only() {
     let victim = m.spawn(ut, FREE + 3);
     m.ok(S::ThreadControl, [FREE + 3, 2, FREE + 1, 0, 0, 0]);
     m.retype(ut, T::Endpoint, 0, FREE + 4, 1);
-    // Every reading of the clock is 10 us later than the last, so a call
-    // that takes every lock holds them at least that long.
-    m.k.hal.now_step.set(10_000);
+    // Every reading of the clock is 10 us later than the last (250 us under
+    // Miri to exhaust GLOBAL_BURST_NS in ~8 calls instead of ~200).
+    let step = if cfg!(miri) { 250_000 } else { 10_000 };
+    m.k.hal.now_step.set(step);
     // Capability copies and deletes until the flood is held back.
     let mut calls = 0;
     while m.k.thread_view(flood).state != THROTTLED {
@@ -809,7 +819,7 @@ fn a_flood_of_lock_taking_calls_holds_back_its_own_context_only() {
         assert!(calls < 100_000, "a flood of calls that take every lock was never held back");
     }
     // The victim makes the same calls beside it, and none of them waits.
-    for i in 0..100 {
+    for i in 0..if cfg!(miri) { 8 } else { 100 } {
         let slot = FREE + 6;
         let call = if i % 2 == 0 { (S::CapCopy, [SLOT_CAPSPACE, slot, FREE + 4, 15, 0, 0]) } else { (S::CapDelete, [slot, 0, 0, 0, 0, 0]) };
         let r = m.sys_as(victim, call.0, call.1);
@@ -840,7 +850,7 @@ fn a_flood_beside_idle_processors_pays_the_whole_time_it_holds_every_lock() {
     use kernel_core::smp::GLOBAL_BURST_NS;
     use kernel_core::thread::THROTTLED;
     use silica_abi::{SCHED_DEFAULT_WEIGHT, SCHED_FAIR};
-    let m = Machine::with_cpus(64, 4);
+    let m = Machine::with_cpus(HOSTILE_MIB, 4);
     let (ut, _) = m.big_untyped();
     // One other processor has work; the other two are idle.
     m.spawn(ut, FREE + 20);
@@ -854,7 +864,8 @@ fn a_flood_beside_idle_processors_pays_the_whole_time_it_holds_every_lock() {
     m.retype(ut, T::Endpoint, 0, FREE + 4, 1);
     // Every reading of the clock is 10 us later than the last, so a call
     // that takes every lock holds them at least that long.
-    m.k.hal.now_step.set(10_000);
+    let step = if cfg!(miri) { 250_000 } else { 10_000 };
+    m.k.hal.now_step.set(step);
     let mut calls = 0u64;
     while m.k.thread_view(flood).state != THROTTLED {
         let slot = FREE + 5;
@@ -869,9 +880,10 @@ fn a_flood_beside_idle_processors_pays_the_whole_time_it_holds_every_lock() {
         assert!(calls < 100_000, "a flood of calls that take every lock was never held back");
     }
     assert!(
-        calls * 10_000 <= 2 * GLOBAL_BURST_NS,
-        "a flood beside two idle processors and one busy one held every lock for {} calls of at least 10 us before it was held back, its burst being {} us",
+        calls * step <= 2 * GLOBAL_BURST_NS,
+        "a flood beside two idle processors and one busy one held every lock for {} calls of at least {} us before it was held back, its burst being {} us",
         calls,
+        step / 1000,
         GLOBAL_BURST_NS / 1000
     );
 }
@@ -884,7 +896,7 @@ fn a_flood_beside_idle_processors_pays_the_whole_time_it_holds_every_lock() {
 #[test]
 fn a_context_holds_its_threads_on_its_processor() {
     use silica_abi::{SCHED_DEADLINE, SCHED_DEFAULT_WEIGHT, SCHED_FAIR};
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     m.on(0);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::SchedContext, 0, FREE, 2);
@@ -1064,11 +1076,11 @@ fn children(m: &Machine, s: u64) -> usize {
 /// is made again until it is done.
 #[test]
 fn a_delete_of_many_children_stops_for_a_processor_waiting() {
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::Notification, 0, FREE, 1);
-    m.retype(ut, T::CapSpace, 14, FREE + 1, 1);
-    let many = if cfg!(miri) { 1200 } else { 10_000 };
+    let (cs_bits, many) = if cfg!(miri) { (7, 48) } else { (14, 10_000) };
+    m.retype(ut, T::CapSpace, cs_bits, FREE + 1, 1);
     for i in 1..=many {
         m.ok(S::CapCopy, [FREE + 1, i, FREE, 15, 0, 0]);
     }
@@ -1087,13 +1099,13 @@ fn a_delete_of_many_children_stops_for_a_processor_waiting() {
 /// go whatever was pending.
 #[test]
 fn emptying_a_capspace_stops_inside_one_slot_for_a_processor_waiting() {
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::Notification, 0, FREE, 1);
     m.retype(ut, T::CapSpace, 4, FREE + 1, 1);
-    m.retype(ut, T::CapSpace, 14, FREE + 3, 1);
+    let (cs_bits, many) = if cfg!(miri) { (7, 48) } else { (14, 10_000) };
+    m.retype(ut, T::CapSpace, cs_bits, FREE + 3, 1);
     m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 2, FREE, 15, 0, 0]);
-    let many = if cfg!(miri) { 1200 } else { 10_000 };
     for i in 1..=many {
         m.ok(S::CapCopy, [FREE + 3, i, FREE + 2, 15, 0, 0]);
     }
@@ -1115,10 +1127,10 @@ fn emptying_a_capspace_stops_inside_one_slot_for_a_processor_waiting() {
 /// loaded, so it forgets what it cached: once.
 #[test]
 fn an_unmap_of_many_frames_tells_each_processor_once() {
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::AddressSpace, 16, FREE, 1);
-    let frames = 64u64;
+    let frames = if cfg!(miri) { 16u64 } else { 64u64 };
     for k in (0..frames).step_by(250) {
         m.retype(ut, T::Frame, 12, FREE + 1 + k, 250.min(frames - k));
     }
@@ -1149,10 +1161,10 @@ fn an_unmap_of_many_frames_tells_each_processor_once() {
 /// meanwhile it starts over, and still unmaps exactly what is in range.
 #[test]
 fn an_unmap_of_a_large_range_stops_for_a_processor_waiting_and_goes_on() {
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::AddressSpace, 20, FREE, 1);
-    let frames = if cfg!(miri) { 600 } else { 2000 };
+    let frames = if cfg!(miri) { 48 } else { 2000 };
     for k in (0..frames).step_by(250) {
         m.retype(ut, T::Frame, 12, FREE + 1 + k, 250.min(frames - k));
     }
@@ -1184,11 +1196,11 @@ fn an_unmap_of_a_large_range_stops_for_a_processor_waiting_and_goes_on() {
 /// been let go of.
 #[test]
 fn destroying_an_address_space_of_many_mappings_stops_for_a_processor_waiting() {
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::AddressSpace, 20, FREE, 1);
     m.retype(ut, T::AddressSpace, 16, FREE + 1, 1);
-    let frames = if cfg!(miri) { 600 } else { 2000 };
+    let frames = if cfg!(miri) { 48 } else { 2000 };
     for k in (0..frames).step_by(250) {
         m.retype(ut, T::Frame, 12, FREE + 2 + k, 250.min(frames - k));
     }
@@ -1222,7 +1234,7 @@ fn destroying_an_address_space_of_many_mappings_stops_for_a_processor_waiting() 
 fn a_flood_of_faults_that_take_every_lock_is_held_back() {
     use kernel_core::thread::THROTTLED;
     use silica_abi::{SCHED_DEFAULT_WEIGHT, SCHED_FAIR};
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.spawn(ut, FREE + 20);
     m.move_to(FREE + 20, 1);
@@ -1251,7 +1263,7 @@ fn a_flood_of_faults_that_take_every_lock_is_held_back() {
         while m.k.current() != t {
             m.sys(S::Yield, [0; 6]);
         }
-        m.k.hal.now_step.set(100_000);
+        m.k.hal.now_step.set(if cfg!(miri) { 500_000 } else { 100_000 });
         m.fault(Fault::Page, 0xdead_0000, 6);
         m.k.hal.now_step.set(0);
         faults += 1;
@@ -1304,17 +1316,18 @@ fn inspect_shows_identities_not_physical_addresses() {
 /// when the entry lets go of every lock.
 #[test]
 fn deleting_many_address_space_capabilities_kicks_each_processor_once() {
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::AddressSpace, 16, FREE, 1);
     m.retype(ut, T::CapSpace, 10, FREE + 1, 1);
-    for i in 1..=500 {
+    let copies = if cfg!(miri) { 24 } else { 500 };
+    for i in 1..=copies {
         m.ok(S::CapCopy, [FREE + 1, i, FREE, 15, 0, 0]);
     }
     let before = m.k.hal.kicks.borrow().len();
     m.ok(S::CapRevoke, [FREE, 0, 0, 0, 0, 0]);
     let kicks = m.k.hal.kicks.borrow()[before..].iter().filter(|k| k.0 == 1).count();
-    assert!(kicks <= 1, "processor 1 was kicked {kicks} times for one revoke of 500 copies");
+    assert!(kicks <= 1, "processor 1 was kicked {kicks} times for one revoke of {copies} copies");
 }
 
 /// A page table given back (its last mapping gone) may still be cached by
@@ -1329,16 +1342,17 @@ fn deleting_many_address_space_capabilities_kicks_each_processor_once() {
 /// told before any table given back is taken again.
 #[test]
 fn a_table_given_back_is_not_reused_before_the_others_are_told() {
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::Endpoint, 0, FREE, 1);
-    m.retype(ut, T::CapSpace, 12, FREE + 1, 1);
+    let (cs_bits, slot) = if cfg!(miri) { (7, 96) } else { (12, 3000) };
+    m.retype(ut, T::CapSpace, cs_bits, FREE + 1, 1);
     m.retype(ut, T::Frame, 12, FREE + 2, 2);
     let asp = m.cap(SLOT_ASPACE).unwrap().obj;
     // A frame alone in its tables, its capability late in a CapSpace whose
     // emptying stops before it reaches it.
     m.ok(S::Map, [SLOT_ASPACE, FREE + 2, 0x6000_0000, 3, 0, 0]);
-    m.ok(S::CapMove, [FREE + 1, 3000, FREE + 2, 0, 0, 0]);
+    m.ok(S::CapMove, [FREE + 1, slot, FREE + 2, 0, 0, 0]);
     // A thread of this space faults to the root task.
     let t = m.spawn(ut, FREE + 4);
     m.ok(S::ThreadConfigure, [FREE + 4, KEEP, KEEP, FREE, KEEP, 0]);
@@ -1392,10 +1406,10 @@ fn one_entry_as_beside_a_waiter(m: &Machine, t: u64, n: S, a: [u64; 6]) -> bool 
 /// past them (the review of audit-kernel-stalls).
 #[test]
 fn two_holders_unmapping_ranges_of_one_space_both_finish() {
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::AddressSpace, 20, FREE, 1);
-    let (a_n, b_n, c_n) = if cfg!(miri) { (100u64, 100u64, 600u64) } else { (300, 300, 600) };
+    let (a_n, b_n, c_n) = if cfg!(miri) { (16u64, 16u64, 48u64) } else { (300, 300, 600) };
     let total = a_n + b_n + c_n;
     for k in (0..total).step_by(250) {
         m.retype(ut, T::Frame, 12, FREE + 1 + k, 250.min(total - k));
@@ -1425,10 +1439,10 @@ fn two_holders_unmapping_ranges_of_one_space_both_finish() {
 /// frames' capabilities are moved between its entries.
 #[test]
 fn an_unmap_of_a_range_finishes_while_frames_are_moved() {
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::AddressSpace, 20, FREE, 1);
-    let (a_n, b_n, c_n) = if cfg!(miri) { (100u64, 100u64, 600u64) } else { (300, 300, 600) };
+    let (a_n, b_n, c_n) = if cfg!(miri) { (16u64, 16u64, 48u64) } else { (300, 300, 600) };
     let total = a_n + b_n + c_n;
     for k in (0..total).step_by(250) {
         m.retype(ut, T::Frame, 12, FREE + 1 + k, 250.min(total - k));
@@ -1465,7 +1479,7 @@ fn an_unmap_of_a_range_finishes_while_frames_are_moved() {
 fn every_timeout_that_takes_every_lock_is_paid_for_by_its_own_context() {
     use kernel_core::thread::{RECEIVING, THROTTLED};
     use silica_abi::{SCHED_DEFAULT_WEIGHT, SCHED_FAIR};
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     // An endpoint, and a thread on processor 1 that receives on it too.
     m.retype(ut, T::Endpoint, 0, FREE, 1);
@@ -1495,7 +1509,7 @@ fn every_timeout_that_takes_every_lock_is_paid_for_by_its_own_context() {
     assert!(m.sys_as(m.cap(FREE + 20).unwrap().obj, S::Recv, [FREE, 0, 0, 0, 0, 0]).blocked);
     m.on(0);
     // The flood uses up its context's share of time holding every lock.
-    m.k.hal.now_step.set(10_000);
+    m.k.hal.now_step.set(if cfg!(miri) { 250_000 } else { 10_000 });
     m.retype(ut, T::Endpoint, 0, FREE + 6, 1);
     let mut calls = 0;
     while m.k.thread_view(flood).state != THROTTLED {
@@ -1525,7 +1539,7 @@ fn every_timeout_that_takes_every_lock_is_paid_for_by_its_own_context() {
 fn a_fault_that_does_not_recur_is_sent_when_its_context_has_no_share_left() {
     use kernel_core::thread::{SENDING, THROTTLED};
     use silica_abi::{SCHED_DEFAULT_WEIGHT, SCHED_FAIR};
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.spawn(ut, FREE + 20);
     m.move_to(FREE + 20, 1);
@@ -1545,7 +1559,7 @@ fn a_fault_that_does_not_recur_is_sent_when_its_context_has_no_share_left() {
     m.ok(S::ThreadConfigure, [FREE + 4, KEEP, KEEP, FREE + 1, KEEP, 0]);
     m.ok(S::ThreadControl, [FREE + 4, 0, 0, 0, 0, 0]);
     // The context's share of time holding every lock is used up.
-    m.k.hal.now_step.set(10_000);
+    m.k.hal.now_step.set(if cfg!(miri) { 250_000 } else { 10_000 });
     let mut calls = 0;
     while m.k.thread_view(flood).state != THROTTLED {
         let call = if m.cap(FREE + 5).is_none() {
@@ -1574,11 +1588,12 @@ fn a_fault_that_does_not_recur_is_sent_when_its_context_has_no_share_left() {
 /// not the call's to delete (the review of audit-kernel-stalls).
 #[test]
 fn a_capdelete_made_again_does_not_delete_what_came_into_its_slot() {
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::Endpoint, 0, FREE, 1);
-    m.retype(ut, T::CapSpace, 12, FREE + 1, 1);
-    for i in 1..2000 {
+    let (cs_bits, many) = if cfg!(miri) { (7, 48) } else { (12, 2000) };
+    m.retype(ut, T::CapSpace, cs_bits, FREE + 1, 1);
+    for i in 1..many {
         m.ok(S::CapCopy, [FREE + 1, i, FREE, 15, 0, 0]);
     }
     let other = m.spawn(ut, FREE + 2);
@@ -1622,7 +1637,7 @@ fn the_root_task_cannot_work_out_the_identities_key_from_its_secret() {
 #[test]
 fn irq_watch_follows_moved_line() {
     use silica_abi::IRQ_MSI;
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::Notification, 0, FREE, 1);
     m.retype(ut, T::Frame, 12, FREE + 2, 1);
@@ -1663,7 +1678,7 @@ fn irq_watch_follows_moved_line() {
 /// its own processor.
 #[test]
 fn retype_zeroing_stops_for_a_processor_waiting() {
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     // 2 MiB frame = 8 * ZERO_CHUNK (256 KiB): pauses after the first chunk when CPU 1 waits.
     assert!(
@@ -1680,10 +1695,10 @@ fn retype_zeroing_stops_for_a_processor_waiting() {
 /// global-lock turn.
 #[test]
 fn destroying_an_endpoint_with_many_waiters_stops_for_a_processor_waiting() {
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::Endpoint, 0, FREE, 1);
-    let many = if cfg!(miri) { 300 } else { 600 };
+    let many = if cfg!(miri) { 48 } else { 600 };
     let mut waiters = Vec::with_capacity(many);
     for i in 0..many {
         let t = m.spawn(ut, FREE + 2 + i as u64);
@@ -1706,11 +1721,11 @@ fn destroying_an_endpoint_with_many_waiters_stops_for_a_processor_waiting() {
 #[test]
 fn destroying_a_sched_context_with_many_threads_stops_for_a_processor_waiting() {
     use silica_abi::{SCHED_DEFAULT_WEIGHT, SCHED_FAIR};
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::SchedContext, 0, FREE, 1);
     m.ok(S::SchedConfigure, [FREE, SCHED_FAIR, SCHED_DEFAULT_WEIGHT, 0, 0, SLOT_SCHED]);
-    let many = if cfg!(miri) { 300 } else { 600 };
+    let many = if cfg!(miri) { 48 } else { 600 };
     for i in 0..many {
         let slot = FREE + 2 + i as u64;
         m.retype(ut, T::Thread, 0, slot, 1);
@@ -1729,7 +1744,7 @@ fn destroying_a_sched_context_with_many_threads_stops_for_a_processor_waiting() 
 /// must never acquire the global lock on an SMP machine.
 #[test]
 fn local_inspect_and_private_unmap_avoid_global_lock() {
-    let m = Machine::with_cpus(64, 2);
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::AddressSpace, 15, FREE, 1);
     m.retype(ut, T::Frame, 12, FREE + 1, 1);

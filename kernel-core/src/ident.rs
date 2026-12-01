@@ -119,7 +119,7 @@ mod tests {
     fn permute_is_one_to_one_and_hides_the_address() {
         let k = key_from(&[7; 32]);
         let mut seen = std::collections::BTreeSet::new();
-        for i in 0..10_000u64 {
+        for i in 0..if cfg!(miri) { 100u64 } else { 10_000 } {
             let p = 0x10_0000 + i * 64;
             let id = permute(k, p);
             assert!(seen.insert(id), "two addresses share an identity");

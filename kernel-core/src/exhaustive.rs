@@ -216,7 +216,8 @@ fn revoke_is_complete_on_every_list_of_up_to_five_slots_part_3() {
 }
 
 fn revoke_is_complete(part: u64) {
-    for mixed in [false, true] {
+    let modes: &[bool] = if cfg!(miri) { &[true] } else { &[false, true] };
+    for &mixed in modes {
         check_revoke_lists(part, mixed);
     }
 }
@@ -229,10 +230,14 @@ fn check_revoke_lists(part: u64, mixed: bool) {
     let k = Kernel::new(Hal0, unsafe { Phys::new(mem.0.as_mut_ptr()) });
     let (mut cases, mut number) = (0u64, 0u64);
     // Under Miri (which checks this test's use of memory, not the kernel's
-    // logic, and runs it a thousand times slower) lists of up to three.
+    // logic, and runs it a thousand times slower) lists of up to three rooted
+    // at depth 0 (non-zero starting depths exercise the exact same pointers).
     let longest = if cfg!(miri) { 3 } else { SLOTS };
     for n in 1..=longest {
         for depth in depth_sequences(n) {
+            if cfg!(miri) && depth[0] != 0 {
+                continue;
+            }
             for kinds in 0..3u32.pow(n as u32) {
                 for s in 1..=n {
                     let end = (s + 1..=n).find(|&j| depth[j - 1] <= depth[s - 1]).unwrap_or(n + 1);
