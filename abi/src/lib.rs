@@ -670,6 +670,9 @@ impl MsgInfo {
 pub const IPC_CAPS: usize = 4000;
 /// Byte offset in the IPC buffer of the slots received capabilities go to.
 pub const IPC_RECV: usize = 4032;
+/// Byte offset in the IPC buffer of the kernel-written object types of
+/// received capabilities: byte `i` (`0..4`) holds `ObjectType as u8`.
+pub const IPC_RECV_TYPES: usize = 4064;
 /// The slot index part of an entry at [`IPC_CAPS`].
 pub const IPC_CAP_SLOT: u64 = (1 << 60) - 1;
 /// Pass a capability derived from the sender's: the sender can revoke it.

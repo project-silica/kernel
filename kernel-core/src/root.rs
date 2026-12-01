@@ -278,6 +278,9 @@ impl<H: Hal> Kernel<H> {
             if cap.ty == ObjectType::Frame {
                 cap.badge = 0;
             }
+            if cap.ty == ObjectType::AddressSpace {
+                self.aspace_used_on(cap.obj, 0);
+            }
             self.insert_sibling(slot(src), dst, &cap);
         }
         let r = &self.thread(t).regs;

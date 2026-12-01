@@ -69,10 +69,10 @@ fn scaled(ran: u64, w: u64) -> u64 {
 /// helps a partner slower than a ping; that is decided with a workload
 /// that has one.
 pub const IDLE_WATCH_NS: u64 = crate::tuned(option_env!("SILICA_TUNE_IDLE_WATCH"), 5_000);
-/// The longest an idle processor watches ([`Watch`]): what Linux's guest
-/// halt polling allows by default (`guest_halt_poll_ns`), so the two are
-/// given the same technique (`spec/TESTING.md` section 4.1).
-pub const IDLE_WATCH_MAX_NS: u64 = crate::tuned(option_env!("SILICA_TUNE_IDLE_WATCH_MAX"), 200_000);
+/// The longest an idle processor watches ([`Watch`]): bounded to keep idle
+/// polling close to the halt/wake cost so sustained I/O does not burn CPU
+/// spinning (`open.tsv` `tcp_cpu_gb`).
+pub const IDLE_WATCH_MAX_NS: u64 = crate::tuned(option_env!("SILICA_TUNE_IDLE_WATCH_MAX"), 25_000);
 
 /// How long this processor watches for work before it halts, learned from
 /// what came of its halts: a halt ended by work within
@@ -111,6 +111,13 @@ impl Watch {
         } else {
             (now / 2).max(IDLE_WATCH_NS)
         });
+    }
+
+    /// A watch window expired without catching work: decay back towards
+    /// [`IDLE_WATCH_NS`] so an idle or moderately loaded processor does not
+    /// stay pinned at [`IDLE_WATCH_MAX_NS`].
+    pub fn expired(&self) {
+        self.0.set((self.0.get() / 2).max(IDLE_WATCH_NS));
     }
 }
 
@@ -619,6 +626,9 @@ impl<H: Hal> Kernel<H> {
             return Ok(());
         }
         let to = sc.cpu.get() as usize - 1;
+        if let Some(ac) = self.slot(crate::thread::Thread::embedded_slots(t)[1]).cap() {
+            self.aspace_used_on(ac.obj, to);
+        }
         let home = self.home(t);
         let moving = to as u64 != th.cpu.get();
         // Off the run queue it waits on (its place there is its context's);

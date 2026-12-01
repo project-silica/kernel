@@ -835,7 +835,8 @@ impl Hal for Arm {
             && kernel_core::sched::IDLE_WATCH_NS != 0
         {
             let me = percpu();
-            let end = self.now().saturating_add(me.watch.length());
+            let budget = if words.is_empty() { kernel_core::sched::IDLE_WATCH_NS } else { me.watch.length() };
+            let end = self.now().saturating_add(budget);
             loop {
                 // SAFETY: a window for a pending interrupt, taken by
                 // `kernel_irq` as in the wait below; masking is restored.
@@ -855,6 +856,7 @@ impl Hal for Arm {
                 }
                 if now >= end {
                     if !words.is_empty() {
+                        me.watch.expired();
                         // Devices told to be quiet are told to interrupt first.
                         me.mode.enter_kernel();
                         return false;

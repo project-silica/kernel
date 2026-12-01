@@ -237,6 +237,28 @@ impl<H: Hal> Kernel<H> {
             // line's binding (changed only holding every lock) and unmasks
             // it under the interrupt controller's own lock.
             Syscall::Yield | Syscall::PortIo | Syscall::Map | Syscall::Console | Syscall::PowerOff | Syscall::IrqAck => true,
+            // Single-frame Unmap runs locally under `structure.lock()` first
+            // and promotes to `go_global()` only if the frame is mapped in an
+            // address space used on another processor.
+            Syscall::Unmap => {
+                !matches!(self.cslot(t, a[0]).ok().and_then(|s| self.slot(s).cap()), Some(cap) if cap.ty == ObjectType::AddressSpace)
+            }
+            // Read-only `Inspect` of CapSpace slots (`a[2] == 0`) reads only
+            // atomic `Word`s and excludes mutations by holding `me.lock`.
+            Syscall::Inspect => match self.cslot(t, a[0]).ok().and_then(|s| self.slot(s).cap()) {
+                None => true,
+                Some(cap) if !cap.rights.has(Rights::READ) => true,
+                Some(cap) => match cap.ty {
+                    ObjectType::CapSpace => a[2] == 0,
+                    ObjectType::Notification => self.owned(h, cap.obj),
+                    ObjectType::Thread => a[1] == 0 && a[2] == 0 && h.has(self.thread(cap.obj).cpu.get()),
+                    ObjectType::SchedContext => {
+                        let c = self.sched(cap.obj).cpu.get();
+                        c != 0 && h.has(c - 1)
+                    }
+                    _ => false,
+                },
+            },
             // Passing capabilities changes capability slots.
             Syscall::Call => MsgInfo(a[1]).caps() == 0 && queue(a[0] & CALL_SLOT),
             Syscall::Send => MsgInfo(a[1]).caps() == 0 && queue(a[0] & !NONBLOCK),
@@ -454,7 +476,7 @@ impl<H: Hal> Kernel<H> {
             Ok(Exit::Preempted) => r[H::IP].set(r[H::IP].get().wrapping_sub(H::SYSCALL_LEN)),
             Err(e) => r[H::SYS].set(e as u64),
         }
-        if global {
+        if self.global.get() {
             self.spent_global(me, t);
             self.go_local();
         }
@@ -650,7 +672,26 @@ impl<H: Hal> Kernel<H> {
                 let s = self.cslot(t, a[0])?;
                 let cap = self.slot(s).cap().ok_or(Error::BadCap)?;
                 match cap.ty {
-                    ObjectType::Frame => self.unmap_slot(s),
+                    ObjectType::Frame => {
+                        if !self.unmap_slot_with_lock(s) {
+                            let me = self.me();
+                            if self.throttled(me, t) {
+                                return Ok(Exit::Blocked);
+                            }
+                            self.go_global();
+                            if me.cur.get() != t || self.thread(t).state.get() != RUNNABLE {
+                                me.dirty.set(true);
+                                self.go_local();
+                                return Ok(Exit::Blocked);
+                            }
+                            let s = self.cslot(t, a[0])?;
+                            let cap = self.slot(s).cap().ok_or(Error::BadCap)?;
+                            if cap.ty != ObjectType::Frame {
+                                return Err(Error::WrongType);
+                            }
+                            self.unmap_slot(s);
+                        }
+                    }
                     ObjectType::AddressSpace => {
                         if !cap.rights.has(Rights::WRITE) {
                             return Err(Error::NoRights);
@@ -711,6 +752,9 @@ impl<H: Hal> Kernel<H> {
                     {
                         if cap.ty == ObjectType::Frame {
                             cap.badge = 0;
+                        }
+                        if cap.ty == ObjectType::AddressSpace {
+                            self.aspace_used_on(cap.obj, home);
                         }
                         self.insert_sibling(src[i], slots[i], &cap);
                     }
