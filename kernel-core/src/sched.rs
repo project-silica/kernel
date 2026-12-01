@@ -155,6 +155,8 @@ pub struct SchedCtx {
     pub(crate) global_at: Cell<u64>,
     /// The threads bound to it, linked through `Thread::sc_next`.
     pub(crate) threads: Cell<Paddr>,
+    /// Next object on `Kernel::reap` while draining bound threads.
+    pub(crate) reap_next: Cell<Paddr>,
     /// Fair: its place on its processor.
     pub(crate) share: Share,
 }
@@ -682,8 +684,20 @@ impl<H: Hal> Kernel<H> {
     /// again once it is bound to other time and resumed. Its reservation
     /// is given back. The caller holds every lock.
     pub(crate) fn finalise_sched(&self, s: Paddr) {
+        let sc = self.sched(s);
+        if sc.threads.get() != 0 {
+            sc.reap_next.set(self.reap.replace(s | 4));
+        } else {
+            self.release_reservation(sc);
+        }
+    }
+
+    /// Resumable drain of a destroyed scheduling context's bound threads,
+    /// releasing its deadline reservation once every thread has been unlinked.
+    pub(crate) fn drain_sched(&self, s: Paddr, steps: &mut u64) -> bool {
+        let sc = self.sched(s);
         loop {
-            let t = self.sched(s).threads.get();
+            let t = sc.threads.get();
             if t == 0 {
                 break;
             }
@@ -700,8 +714,13 @@ impl<H: Hal> Kernel<H> {
                 }
             }
             self.sched_unlink(t);
+            *steps += 1;
+            if steps.is_multiple_of(crate::cap::REAP_STEP) && self.must_pause() {
+                return false;
+            }
         }
-        self.release_reservation(self.sched(s));
+        self.release_reservation(sc);
+        true
     }
 }
 

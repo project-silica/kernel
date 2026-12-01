@@ -185,3 +185,15 @@ fn configuration_space_is_found_from_bus_zero_s_address() {
     assert!(!ecam_window_fits((0xE000_8000, 0x00, 0x0F), limit), "a base not on a 1 MiB boundary");
     assert!(!ecam_window_fits((!0xF_FFFF, 0, 0xFF), u64::MAX), "a window whose end wraps");
 }
+
+#[test]
+fn fault_msi_uses_extended_dest_id_with_eime() {
+    use kernel_core::x86::fault_msi;
+    assert_eq!(fault_msi(0, false, 0xF1), Some((0xF1, 0xFEE0_0000, 0)));
+    assert_eq!(fault_msi(0xFE, false, 0xF1), Some((0xF1, 0xFEEF_E000, 0)));
+    assert_eq!(fault_msi(0xFF, false, 0xF1), None);
+    assert_eq!(fault_msi(0x105, false, 0xF1), None);
+    assert_eq!(fault_msi(0xFF, true, 0xF1), Some((0xF1, 0xFEEF_F000, 0)));
+    assert_eq!(fault_msi(0x105, true, 0xF1), Some((0xF1, 0xFEE0_5000, 0x100)));
+    assert_eq!(fault_msi(u32::MAX, true, 0xF1), None);
+}

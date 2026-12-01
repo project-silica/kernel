@@ -25,8 +25,9 @@ const CHUNK: u64 = 2 << 20;
 /// and machine-check stacks (`IST_PAGES` each, in that order), tables.
 const KSTACK_PAGES: u64 = 7;
 const IST_PAGES: u64 = 2;
-const ISTACK_PAGES: u64 = 3 * IST_PAGES;
-const SLOT_PAGES: u64 = 1 + KSTACK_PAGES + 1 + ISTACK_PAGES + 1;
+const IST_STRIDE: u64 = 1 + IST_PAGES;
+const ISTACK_PAGES: u64 = 3 * IST_STRIDE;
+const SLOT_PAGES: u64 = 1 + KSTACK_PAGES + ISTACK_PAGES + 1;
 
 /// What `ap_entry` looks up by APIC identifier. Field offsets are used by the assembly.
 #[repr(C)]
@@ -235,11 +236,13 @@ pub fn prepare(bi: &BootInfo, phys: &Phys, regions: &mut RegionTable, kernel_roo
             let pt = phys.ptr(chunk).cast::<u64>();
             let page = |n: u64| ((base - chunk) / PAGE + n) as usize;
             *pt.add(page(0)) = 0;
-            *pt.add(page(1 + KSTACK_PAGES)) = 0;
+            for i in 0..3 {
+                *pt.add(page(1 + KSTACK_PAGES + i * IST_STRIDE)) = 0;
+            }
             let virt = |p: u64| super::PHYS_MAP_BASE + p;
             let stack_base = base + PAGE;
             let stack_top = stack_base + KSTACK_PAGES * PAGE;
-            let ist_top = stack_top + PAGE + ISTACK_PAGES * PAGE;
+            let ist_top = stack_top + ISTACK_PAGES * PAGE;
             let t = phys.ptr(ist_top).cast::<Tables>();
             t.write(Tables::new());
             slots[made] = ApSlot {
@@ -388,5 +391,5 @@ static TSC_REJECTED: AtomicUsize = AtomicUsize::new(0);
 /// The tops of a processor's NMI, double-fault and machine-check stacks,
 /// from the top of the last (`ApSlot::ist_top`, where its tables start).
 fn ists(top: u64) -> [u64; 3] {
-    [top - 2 * IST_PAGES * PAGE, top - IST_PAGES * PAGE, top]
+    [top - 2 * IST_STRIDE * PAGE, top - IST_STRIDE * PAGE, top]
 }

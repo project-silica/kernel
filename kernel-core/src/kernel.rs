@@ -916,7 +916,11 @@ impl<H: Hal> Kernel<H> {
                 {
                     return Err(Error::BadArg);
                 }
-                self.watch_line(line, self.hal.cpu(), slot, frame.obj, a[3], mask);
+                let cpu = match self.irq_stat[line].cpu.get() {
+                    0 => self.hal.cpu(),
+                    c => c as usize - 1,
+                };
+                self.watch_line(line, cpu, slot, frame.obj, a[3], mask);
                 Ok(Exit::Done)
             }
             Syscall::Inspect => {

@@ -251,6 +251,12 @@ pub fn boot_stacks() -> (u64, u64, [u64; 3]) {
     (KSTACK.base() + 4096, KSTACK.top(), [ISTACKS[0].top(), ISTACKS[1].top(), ISTACKS[2].top()])
 }
 
+/// Base virtual addresses of the boot processor's four stack guard pages
+/// (main kernel stack plus the three IST stacks).
+pub fn boot_guards() -> [u64; 4] {
+    [KSTACK.base(), ISTACKS[0].base(), ISTACKS[1].base(), ISTACKS[2].base()]
+}
+
 /// Fill the interrupt descriptor table every processor shares. Boot processor, once.
 ///
 /// # Safety

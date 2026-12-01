@@ -361,30 +361,48 @@ impl<H: Hal> Kernel<H> {
             if e == 0 {
                 return true;
             }
-            if e & 3 == 2 {
-                // A destroyed address space's frames (`finalise_aspace`):
-                // it stays first on the list until they are all let go of.
-                let a = e & !3;
-                if !self.forget_maps(a, &mut steps) {
-                    return false;
+            match e & 7 {
+                2 => {
+                    // A destroyed address space's frames (`finalise_aspace`):
+                    // it stays first on the list until they are all let go of.
+                    let a = e & !7;
+                    if !self.forget_maps(a, &mut steps) {
+                        return false;
+                    }
+                    self.reap.set(self.aspace(a).reap_next.get());
                 }
-                self.reap.set(self.aspace(a).reap_next.get());
-                continue;
-            }
-            if e & 1 == 1 {
-                let t = e & !1;
-                self.reap.set(self.thread(t).reap_next.get());
-                for s in crate::thread::Thread::embedded_slots(t) {
-                    self.delete_shallow(s);
+                3 => {
+                    // A destroyed endpoint/notification's waiters (`finalise_queue`).
+                    let q = e & !7;
+                    if !self.drain_queue(q, &mut steps) {
+                        return false;
+                    }
+                    self.reap.set(self.queue(q).bound.replace(0));
                 }
-            } else {
-                // Off the list before it is emptied: what it holds may put
-                // more on the list.
-                let s0 = self.slot(e);
-                self.reap.set(s0.next.get());
-                s0.next.set(0);
-                s0.aux.set(1);
-                self.reaping.set(e);
+                4 => {
+                    // A destroyed scheduling context's bound threads (`finalise_sched`).
+                    let s = e & !7;
+                    if !self.drain_sched(s, &mut steps) {
+                        return false;
+                    }
+                    self.reap.set(self.sched(s).reap_next.replace(0));
+                }
+                1 => {
+                    let t = e & !7;
+                    self.reap.set(self.thread(t).reap_next.get());
+                    for s in crate::thread::Thread::embedded_slots(t) {
+                        self.delete_shallow(s);
+                    }
+                }
+                _ => {
+                    // Off the list before it is emptied: what it holds may put
+                    // more on the list.
+                    let s0 = self.slot(e);
+                    self.reap.set(s0.next.get());
+                    s0.next.set(0);
+                    s0.aux.set(1);
+                    self.reaping.set(e);
+                }
             }
         }
     }
