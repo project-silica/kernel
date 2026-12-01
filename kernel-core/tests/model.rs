@@ -593,7 +593,7 @@ fn run(seed: u64, ops: u32) {
 
 #[test]
 fn kernel_matches_reference_model() {
-    let (seeds, ops) = if cfg!(miri) { (2, 150) } else { (48, 3000) };
+    let (seeds, ops) = if cfg!(miri) { (1, 60) } else { (48, 3000) };
     if let Some(seed) = std::env::var("MODEL_SEED").ok().and_then(|s| s.parse().ok()) {
         return run(seed, ops);
     }

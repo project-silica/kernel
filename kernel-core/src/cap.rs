@@ -21,8 +21,12 @@ use crate::smp::Word;
 use silica_abi::{Error, ObjectType, Rights, SLOT_BITS};
 
 /// Slots a CapSpace being emptied gives up between looks for a pending
-/// interrupt (`drain_reap`).
+/// interrupt (`drain_reap`). Smaller under Miri so preemption tests hit the
+/// pause boundary without allocating thousands of objects.
+#[cfg(not(miri))]
 pub(crate) const REAP_STEP: u64 = 256;
+#[cfg(miri)]
+pub(crate) const REAP_STEP: u64 = 16;
 
 /// Capability flag: device memory, mapped with device attributes
 /// (uncached; on Arm also no unaligned access). Always also [`FLAG_KEPT`].

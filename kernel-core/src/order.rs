@@ -484,7 +484,7 @@ mod tests {
     /// and the tree well formed after every step.
     #[test]
     fn matches_an_ordered_list() {
-        let n = 300;
+        let (n, ops) = if cfg!(miri) { (24, 60) } else { (300, 20_000) };
         let a = arena(n);
         let mut model: Vec<Paddr> = Vec::new();
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -494,7 +494,7 @@ mod tests {
             x ^= x << 17;
             x
         };
-        for _ in 0..if cfg!(miri) { 400 } else { 20_000 } {
+        for _ in 0..ops {
             let t = (rand() % n as u64) + 1;
             if let Some(i) = model.iter().position(|m| *m == t) {
                 model.remove(i);
@@ -526,7 +526,7 @@ mod tests {
     /// 1.44 log2(n): no insertion walks far.
     #[test]
     fn stays_shallow() {
-        let n = if cfg!(miri) { 300 } else { 10_000 };
+        let n = if cfg!(miri) { 64 } else { 10_000 };
         let a = arena(n);
         for t in 1..=n as u64 {
             a.keys[t as usize - 1].set(t / 3);

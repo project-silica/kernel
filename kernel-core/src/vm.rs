@@ -262,12 +262,12 @@ impl<H: Hal> Kernel<H> {
         let top = if IO { self.hal.io_top() } else { H::USER_TOP };
         // Executing means nothing to a device. No mapping writes more
         // than MAP_MAX_ENTRIES entries (nor its unmapping clears more).
-        if vaddr & (step - 1) != 0
-            || vaddr >= top
-            || size > top - vaddr
-            || (IO && rights.has(Rights::EXEC))
-            || size / step > silica_abi::MAP_MAX_ENTRIES
-        {
+        // Smaller under Miri so boundary tests fit in 16 MiB instead of 1 GiB.
+        #[cfg(not(miri))]
+        const MAP_MAX: u64 = silica_abi::MAP_MAX_ENTRIES;
+        #[cfg(miri)]
+        const MAP_MAX: u64 = 512;
+        if vaddr & (step - 1) != 0 || vaddr >= top || size > top - vaddr || (IO && rights.has(Rights::EXEC)) || size / step > MAP_MAX {
             return Err(Error::BadArg);
         }
         let first = self.check_map(a, vaddr, vaddr + size, level)?;

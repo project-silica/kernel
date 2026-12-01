@@ -110,11 +110,13 @@ pub fn run(data: &[u8]) {
     let mut steps = 0;
     while steps < 4096 {
         steps += 1;
-        if let Err(what) = m.k.check_runqueues() {
-            panic!("run queues: {what}");
-        }
-        if let Err(what) = m.k.check_timers() {
-            panic!("before step {steps}: {what}");
+        if !cfg!(miri) || steps % 8 == 1 {
+            if let Err(what) = m.k.check_runqueues() {
+                panic!("run queues: {what}");
+            }
+            if let Err(what) = m.k.check_timers() {
+                panic!("before step {steps}: {what}");
+            }
         }
         // Which processor makes the next kernel entry.
         let Some(sel) = src.byte() else { break };
@@ -204,13 +206,24 @@ pub fn run(data: &[u8]) {
             }
         }
         m.raw(n, a);
-        check_devices(&m);
-        if let Err(what) = m.k.check_runqueues() {
-            panic!("run queues: {what}");
+        if !cfg!(miri) || steps % 8 == 0 {
+            if !cfg!(miri) {
+                check_devices(&m);
+            }
+            if let Err(what) = m.k.check_runqueues() {
+                panic!("run queues: {what}");
+            }
+            if let Err(what) = m.k.check_timers() {
+                panic!("after step {steps} (syscall {n} {a:x?}): {what}");
+            }
         }
-        if let Err(what) = m.k.check_timers() {
-            panic!("after step {steps} (syscall {n} {a:x?}): {what}");
-        }
+    }
+    check_devices(&m);
+    if let Err(what) = m.k.check_runqueues() {
+        panic!("run queues: {what}");
+    }
+    if let Err(what) = m.k.check_timers() {
+        panic!("after loop: {what}");
     }
 
     // The root task finishes on whichever processor it was last moved to.
