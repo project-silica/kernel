@@ -51,6 +51,11 @@ pub struct AsHeader {
     /// thread, and how many are in use.
     pub(crate) sweeps: [Sweep; SWEEPS],
     pub(crate) nsweeps: Cell<u64>,
+    /// Processor affinity of threads ever configured/bound to this space:
+    /// `0` = none yet, `cpu + 1` = only `cpu`, `u64::MAX` = more than one CPU.
+    /// Updated only under `go_global()` so local `Unmap` can prove no other
+    /// CPU caches or runs in this space.
+    pub(crate) only_cpu: Cell<u64>,
 }
 impl KObj for AsHeader {}
 
@@ -199,11 +204,24 @@ impl<H: Hal> Kernel<H> {
         self.map_with_lock::<true>(a, fs, vaddr, rights)
     }
 
+    /// Record that a thread on `cpu` uses address space `a` (under `go_global()` or boot).
+    pub(crate) fn aspace_used_on(&self, a: Paddr, cpu: usize) {
+        let h = self.aspace(a);
+        let tag = cpu as u64 + 1;
+        let cur = h.only_cpu.get();
+        if cur == 0 {
+            h.only_cpu.set(tag);
+        } else if cur != tag {
+            h.only_cpu.set(u64::MAX);
+        }
+    }
+
     #[inline(always)]
     fn map_with_lock<const IO: bool>(&self, a: Paddr, fs: Paddr, vaddr: u64, rights: Rights) -> Result<(), Error> {
         let shared = self.ncpu() > 1 && !self.global.get();
         if shared {
-            self.structure.lock();
+            let me = self.me();
+            self.structure.lock_while(|began| self.lock_wait_turn(me, &self.structure, began));
         } else {
             // In a global entry that removed mappings (`shoot_later`), the
             // others are told before a table page or a frame given back
@@ -284,6 +302,88 @@ impl<H: Hal> Kernel<H> {
         }
         h.maps.set(fs);
         Ok(())
+    }
+
+    /// Unmap a single frame slot `fs`, running under `structure.lock()` when
+    /// invoked from a local SMP entry (avoiding `go_global()` for private or
+    /// device address spaces). Returns `false` only if a concurrent `Map`
+    /// moved `fs` into a multi-CPU space between `is_local` and taking
+    /// `structure.lock()`, signalling the caller to retry globally.
+    pub(crate) fn unmap_slot_with_lock(&self, fs: Paddr) -> bool {
+        if self.ncpu() == 1 || self.global.get() {
+            self.unmap_slot(fs);
+            return true;
+        }
+        let me = self.me();
+        self.structure.lock_while(|began| self.lock_wait_turn(me, &self.structure, began));
+        let done = self.unmap_slot_local(fs);
+        self.structure.unlock();
+        done
+    }
+
+    fn unmap_slot_local(&self, fs: Paddr) -> bool {
+        let slot = self.slot(fs);
+        let Some(cap) = slot.cap() else { return true };
+        if slot.badge.get() & MAPPED == 0 {
+            return true;
+        }
+        let (a, vaddr) = (slot.aux.get(), slot.badge.get() & !(PAGE - 1));
+        let h = self.aspace(a);
+        if h.dead.get() != 0 {
+            self.forget_mapping(h, fs);
+            return true;
+        }
+        let io = h.io.get() != 0;
+        let only = h.only_cpu.get();
+        if !io && only != 0 && only != self.hal.cpu() as u64 + 1 {
+            return false;
+        }
+        if h.nsweeps.get() != 0 {
+            self.sweeps_moved(h, fs, slot.mnext.get());
+        }
+        let (level, step) = self.leaf(cap.bits, io);
+        let size = 1u64 << cap.bits;
+        let n = size / step;
+        let mut last = 0;
+        for i in 0..n {
+            let (p, at) = self.walk_to(a, vaddr + i * step, level);
+            debug_assert_eq!(at, level);
+            self.phys.word(p).set(0);
+            last = p;
+        }
+        let in_table = last & (PAGE - 1);
+        let still_used = if (n - 1) * 8 <= in_table {
+            let table = last - in_table;
+            let first = last - (n - 1) * 8;
+            let live = |p: Paddr| self.phys.word(p).get() != 0;
+            (in_table != PAGE - 8 && live(last + 8)) || (first != table && live(first - 8)) || !self.page_zero(table)
+        } else {
+            false
+        };
+        if !still_used {
+            self.prune(a, vaddr, vaddr + size, level, io);
+        }
+        if io {
+            if h.attached.get() != 0 {
+                self.hal.io_flush(&self.phys, a + PAGE);
+            }
+        } else {
+            self.hal.tlb_flush(a + PAGE, vaddr, size);
+        }
+        let (p, n) = (slot.mprev.get(), slot.mnext.get());
+        if p != 0 {
+            self.slot(p).mnext.set(n);
+        } else {
+            h.maps.set(n);
+        }
+        if n != 0 {
+            self.slot(n).mprev.set(p);
+        }
+        slot.badge.set(0);
+        slot.aux.set(0);
+        slot.mprev.set(0);
+        slot.mnext.set(0);
+        true
     }
 
     /// Remove the mapping made through the frame capability in slot `fs`.

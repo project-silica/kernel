@@ -1007,9 +1007,22 @@ fn unmapping_brings_a_processor_running_in_that_address_space_into_the_kernel() 
     assert_eq!(m.k.hal.resets.get(), 0);
     m.settle(1);
     assert_eq!(m.k.hal.resets.get(), 1, "it drops its cached translations before running user code again");
-    // An address space loaded nowhere else needs no interrupt, only forgetting.
+    // An address space never bound to another processor unmaps locally without
+    // taking every lock, kicking, or forgetting; one bound to a thread on
+    // processor 1 that is not currently loaded there needs no interrupt, only
+    // forgetting.
     m.on(0);
     m.retype(ut, T::AddressSpace, 15, FREE + 6, 1);
+    m.ok(S::Map, [FREE + 6, FREE + 5, 0x3000_0000, 3, 0, 0]);
+    let (globals, kicks, forgets) = (m.k.global_entries(), m.k.hal.kicks.borrow().len(), m.k.hal.forgets.get());
+    m.ok(S::Unmap, [FREE + 5, 0, 0, 0, 0, 0]);
+    assert_eq!((m.k.global_entries(), m.k.hal.kicks.borrow().len(), m.k.hal.forgets.get()), (globals, kicks, forgets));
+    // Now configure a suspended thread on processor 1 with `FREE + 6`: it is
+    // not loaded on processor 1, so unmapping from processor 0 forgets without
+    // kicking.
+    m.retype(ut, T::Thread, 0, FREE + 7, 1);
+    m.move_to(FREE + 7, 1);
+    m.ok(S::ThreadConfigure, [FREE + 7, SLOT_CAPSPACE, FREE + 6, 0, 0, 0]);
     m.ok(S::Map, [FREE + 6, FREE + 5, 0x3000_0000, 3, 0, 0]);
     let (kicks, forgets) = (m.k.hal.kicks.borrow().len(), m.k.hal.forgets.get());
     m.ok(S::Unmap, [FREE + 5, 0, 0, 0, 0, 0]);
@@ -1094,6 +1107,9 @@ fn a_message_passes_capabilities_derived_duplicated_or_moved() {
     assert!(m.sys_as(t, S::Recv, [FREE, 0, 0, 0, 0, 0]).blocked);
     m.ok(S::Send, [FREE, MsgInfo::with_caps(1, 1, 3).0, 7, 0, 0, 0]);
     assert_eq!((MsgInfo(m.arg(t, 1)).caps(), m.arg(t, 2)), (3, 7));
+    let types = m.k.phys.read_word(tb + silica_abi::IPC_RECV_TYPES as u64);
+    let nt = T::Notification as u64;
+    assert_eq!(types, nt | (nt << 8) | (nt << 16), "received_types carries each arriving capability's ObjectType");
     let slot = |i| m.k.view(m.k.slot_addr(&m.cs, i).unwrap());
     assert_eq!(slot(FREE + 40).unwrap().depth, slot(FREE + 10).unwrap().depth + 1, "derived: a child of the sender's");
     assert_eq!(slot(FREE + 41).unwrap().depth, slot(FREE + 11).unwrap().depth, "duplicated: beside the sender's");

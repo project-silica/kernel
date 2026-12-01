@@ -446,7 +446,7 @@ impl<H: Hal> Kernel<H> {
     /// a call that returns, cost a page fault 16 to 23 instructions in
     /// saved registers).
     #[inline(always)]
-    fn lock_wait_turn(&self, me: &Cpu, l: &Lock, began: bool) {
+    pub(crate) fn lock_wait_turn(&self, me: &Cpu, l: &Lock, began: bool) {
         self.answer_leave(me);
         // Only this processor writes it: no locked instruction.
         me.spins.store(me.spins.load(core::sync::atomic::Ordering::Relaxed).wrapping_add(1), core::sync::atomic::Ordering::Relaxed);
@@ -462,6 +462,9 @@ impl<H: Hal> Kernel<H> {
     #[cold]
     #[inline(never)]
     fn stalled_on(&self, l: &Lock) -> ! {
+        if core::ptr::eq(l, &self.structure) {
+            stalled(self.hal.cpu(), "waited for the mapping structure lock");
+        }
         let cpu = (0..self.ncpu()).find(|&i| core::ptr::eq(&self.cpus.get(i).lock, l)).unwrap_or(usize::MAX);
         if cpu == self.hal.cpu() {
             // Its own lock, held by a processor taking every lock (which

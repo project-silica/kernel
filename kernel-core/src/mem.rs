@@ -133,6 +133,11 @@ impl Phys {
         unsafe { core::ptr::copy_nonoverlapping(core::ptr::from_ref(v), self.ptr(p).cast::<T>(), 1) }
     }
 
+    /// Read one 64-bit word at `p`.
+    pub fn read_word(&self, p: Paddr) -> u64 {
+        self.word(p).get()
+    }
+
     /// The bytes `[p, p + len)` of memory the boot loader filled and nothing
     /// modifies (the ramdisk, the command line, firmware tables).
     ///

@@ -532,7 +532,8 @@ impl Hal for X86 {
         if let Some(words) = words
             && kernel_core::sched::IDLE_WATCH_NS != 0
         {
-            let end = self.now().saturating_add(me.watch.length());
+            let budget = if words.is_empty() { kernel_core::sched::IDLE_WATCH_NS } else { me.watch.length() };
+            let end = self.now().saturating_add(budget);
             loop {
                 // SAFETY: STI takes effect after the next instruction, so
                 // the window is the NOP; the handler returns here.
@@ -554,6 +555,7 @@ impl Hal for X86 {
                 }
                 if now >= end {
                     if !words.is_empty() {
+                        me.watch.expired();
                         // The kernel tells the devices to interrupt before
                         // this processor halts (`IrqQuiet`).
                         me.mode.enter_kernel();

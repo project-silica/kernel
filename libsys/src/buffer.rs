@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 use crate::Cap;
-use silica_abi::{IPC_CAP_DERIVE, IPC_CAP_DUPLICATE, IPC_CAP_MOVE, IPC_CAPS, IPC_RECV, MsgInfo};
+use silica_abi::{IPC_CAP_DERIVE, IPC_CAP_DUPLICATE, IPC_CAP_MOVE, IPC_CAPS, IPC_RECV, IPC_RECV_TYPES, MsgInfo};
 
 /// How a capability is passed in a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,5 +87,12 @@ impl IpcBuffer {
         assert!(i < MsgInfo::MAX_CAPS);
         // SAFETY: as for `word`.
         unsafe { self.at(IPC_RECV + i * 8).write_volatile(slot) }
+    }
+
+    /// Kernel-written object types of the capabilities received in the last
+    /// message: byte `i` (`0..4`) holds `ObjectType as u8`.
+    pub fn received_types(&self) -> u64 {
+        // SAFETY: as for `word`.
+        unsafe { self.at(IPC_RECV_TYPES).read_volatile() }
     }
 }

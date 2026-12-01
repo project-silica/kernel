@@ -169,6 +169,7 @@ impl<H: Hal> Kernel<H> {
             && info.caps() > 0
             && let Some((src, dst)) = buffers
         {
+            let mut types = 0u64;
             for i in 0..info.caps() {
                 let o = (i * 8) as u64;
                 let named = self.phys.word(src + silica_abi::IPC_CAPS as u64 + o).get();
@@ -186,8 +187,10 @@ impl<H: Hal> Kernel<H> {
                 if !ok {
                     break;
                 }
+                types |= (self.slot(d).meta.get() & 0xFF) << (passed * 8);
                 passed += 1;
             }
+            self.phys.word(dst + silica_abi::IPC_RECV_TYPES as u64).set(types);
         }
         t.regs[H::ARG[1]].set(MsgInfo::with_caps(info.label(), words, passed).0);
     }

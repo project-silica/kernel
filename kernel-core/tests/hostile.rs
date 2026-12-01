@@ -1723,3 +1723,25 @@ fn destroying_a_sched_context_with_many_threads_stops_for_a_processor_waiting() 
     m.ok(S::CapDelete, [FREE, 0, 0, 0, 0, 0]);
     assert!(m.cap(FREE).is_none());
 }
+
+/// Read-only `Inspect` of CapSpace slots, local threads, and local
+/// SchedContexts, plus single-frame `Unmap` on a private address space,
+/// must never acquire the global lock on an SMP machine.
+#[test]
+fn local_inspect_and_private_unmap_avoid_global_lock() {
+    let m = Machine::with_cpus(64, 2);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::AddressSpace, 15, FREE, 1);
+    m.retype(ut, T::Frame, 12, FREE + 1, 1);
+    m.retype(ut, T::Thread, 0, FREE + 2, 1);
+    m.ok(S::ThreadConfigure, [FREE + 2, SLOT_CAPSPACE, FREE, 0, 0, 0]);
+    m.ok(S::Map, [FREE, FREE + 1, 0x3000_0000, 3, 0, 0]);
+    let before = m.k.global_entries();
+    // Inspect CapSpace slot, local Thread, and local SchedContext.
+    m.ok(S::Inspect, [SLOT_CAPSPACE, FREE + 1, 0, 0, 0, 0]);
+    m.ok(S::Inspect, [FREE + 2, 0, 0, 0, 0, 0]);
+    m.ok(S::Inspect, [SLOT_CONTEXT, 0, 0, 0, 0, 0]);
+    // Single-frame Unmap in a CPU-0-private AddressSpace.
+    m.ok(S::Unmap, [FREE + 1, 0, 0, 0, 0, 0]);
+    assert_eq!(m.k.global_entries(), before, "local Inspect and private single-frame Unmap took every lock");
+}
