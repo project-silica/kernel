@@ -809,6 +809,10 @@ impl Hal for Arm {
         counter() >= percpu().deadline.get() || gic::pending()
     }
 
+    fn watch_active(&self) -> bool {
+        kernel_core::sched::IDLE_WATCH_NS != 0 && percpu().watch.length() != 0
+    }
+
     fn idle_begin(&self) {
         // "Watching" is said here, under the lock, and never over "idle":
         // a processor that sees "idle" interrupts this one, and an
@@ -829,13 +833,21 @@ impl Hal for Arm {
         // than when it must be fed again.
         console_drain(self.now());
         let until = until.min(CONSOLE_DUE.load(Ordering::Relaxed));
-        // Watch for work first, as on x86 (`IDLE_WATCH_NS`); without `words`
-        // the watch already ran (`Hal::idle`).
+        // Watch for work first, as on x86; without `words` (or once `watch`
+        // decayed to 0), halt immediately.
+        let me = percpu();
+        let budget = if kernel_core::sched::IDLE_WATCH_NS == 0 {
+            0
+        } else if words.is_some_and(|w| !w.is_empty()) {
+            me.watch.length()
+        } else if me.watch.length() == 0 {
+            0
+        } else {
+            kernel_core::sched::IDLE_WATCH_NS
+        };
         if let Some(words) = words
-            && kernel_core::sched::IDLE_WATCH_NS != 0
+            && budget != 0
         {
-            let me = percpu();
-            let budget = if words.is_empty() { kernel_core::sched::IDLE_WATCH_NS } else { me.watch.length() };
             let end = self.now().saturating_add(budget);
             loop {
                 // SAFETY: a window for a pending interrupt, taken by
@@ -869,8 +881,8 @@ impl Hal for Arm {
                 me.mode.enter_kernel();
                 return true;
             }
-        } else if kernel_core::sched::IDLE_WATCH_NS != 0 && !percpu().mode.stop_watching() {
-            percpu().mode.enter_kernel();
+        } else if kernel_core::sched::IDLE_WATCH_NS != 0 && !me.mode.stop_watching() {
+            me.mode.enter_kernel();
             return true;
         }
         // Only ever earlier (`Hal::idle`): a timer armed sooner fires early

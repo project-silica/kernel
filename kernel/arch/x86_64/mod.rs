@@ -488,6 +488,10 @@ impl Hal for X86 {
         n % 16 == 0 && (1..8).any(|i| rdmsr(MSR_X2APIC_IRR0 + i) != 0)
     }
 
+    fn watch_active(&self) -> bool {
+        kernel_core::sched::IDLE_WATCH_NS != 0 && percpu().watch.length() != 0
+    }
+
     fn idle_begin(&self) {
         // "Watching" is said here, under the lock, and never over "idle":
         // a processor that sees "idle" interrupts this one, and an
@@ -518,21 +522,28 @@ impl Hal for X86 {
         // capped so that a rare long stall (the host core leaving a deep
         // sleep state) neither drags it up nor makes every wake spin long.
         let me = percpu();
-        // First watch for work for a while (`IDLE_WATCH_NS`): a processor
-        // that has some pokes this one's presence word instead of sending
-        // an interrupt, which in a virtual machine saves leaving it twice
-        // (the sender's interrupt and this processor's halt), and on any
-        // machine the wake from a sleep state. Each turn opens a window
-        // for a pending interrupt, handled on this stack as in the halt
-        // below. A poke ends the watch, as does the deadline, and a device
-        // interrupt (its handler leaves the word at "idle"). Any other
-        // interrupt taken here carries no news: nobody sends this processor
-        // one for work while it says "watching" (`idle_begin`).
-        // Without `words` the watch already ran (`Hal::idle`): halt now.
+        // First watch for work for a while (`me.watch.length()` when watching
+        // devices, `IDLE_WATCH_NS` for cross-CPU pokes when the CPU has no
+        // decayed device watch): a processor that has work pokes this one's
+        // presence word instead of sending an interrupt, which in a virtual
+        // machine saves leaving it twice (the sender's interrupt and this
+        // processor's halt), and on any machine the wake from a sleep state.
+        // Without `words` (or once a device-watching CPU's watch decayed to 0),
+        // halt immediately.
+        let budget = if kernel_core::sched::IDLE_WATCH_NS == 0 {
+            0
+        } else if words.is_some_and(|w| !w.is_empty()) {
+            me.watch.length()
+        } else if me.watch.length() == 0 {
+            // This CPU's watch decayed to 0 (long halts / paced traffic):
+            // halt immediately instead of spinning IDLE_WATCH_NS every wake.
+            0
+        } else {
+            kernel_core::sched::IDLE_WATCH_NS
+        };
         if let Some(words) = words
-            && kernel_core::sched::IDLE_WATCH_NS != 0
+            && budget != 0
         {
-            let budget = if words.is_empty() { kernel_core::sched::IDLE_WATCH_NS } else { me.watch.length() };
             let end = self.now().saturating_add(budget);
             loop {
                 // SAFETY: STI takes effect after the next instruction, so
