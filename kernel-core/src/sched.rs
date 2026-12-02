@@ -70,54 +70,79 @@ fn scaled(ran: u64, w: u64) -> u64 {
 /// that has one.
 pub const IDLE_WATCH_NS: u64 = crate::tuned(option_env!("SILICA_TUNE_IDLE_WATCH"), 5_000);
 /// The longest an idle processor watches ([`Watch`]): covers QD32 block I/O
-/// waits without halting while `Watch::expired` decays back towards
-/// [`IDLE_WATCH_NS`] as soon as a watch window finishes empty.
+/// waits without halting while `Watch::expired` and long halts decay all the
+/// way to 0 so paced or idle workloads halt immediately instead of spinning.
 pub const IDLE_WATCH_MAX_NS: u64 = crate::tuned(option_env!("SILICA_TUNE_IDLE_WATCH_MAX"), 200_000);
+/// The longest halt whose wake-up re-arms a decayed [`Watch`]: shorter waits
+/// (device RTT, saturated QD32 I/O, cross-CPU IPC) benefit from watching,
+/// while longer waits (paced TCP at > 100 us) cost far more to spin through
+/// than to halt.
+pub const IDLE_WATCH_GROW_NS: u64 = crate::tuned(option_env!("SILICA_TUNE_IDLE_WATCH_GROW"), 40_000);
 
 /// How long this processor watches for work before it halts, learned from
-/// what came of its halts: a halt ended by work within
-/// [`IDLE_WATCH_MAX_NS`] means watching that long would have caught it, so
-/// the watch grows to cover it next time; a halt that lasted longer means
-/// the work it waits for is not coming soon, and the watch shrinks back
-/// towards [`IDLE_WATCH_NS`]. A processor waiting on a device (a disk read
-/// takes some 20 us) or a slower partner then keeps watching through the
-/// wait instead of halting for it, and a processor with nothing to do
-/// returns to the short watch within a few long halts. A halt that a
-/// deadline ended teaches nothing: the watch already stops at a deadline.
-/// One per processor, used by the architecture's idle wait only.
-pub struct Watch(Cell<u64>);
+/// what came of its halts: consecutive short halts (within
+/// [`IDLE_WATCH_GROW_NS`]) mean watching would catch work without wasting
+/// excessive CPU, so the watch grows (up to [`IDLE_WATCH_MAX_NS`]); a longer
+/// halt or an expired watch shrinks it towards 0 and resets the short-halt
+/// streak so paced or idle workloads (even those with an isolated short TX
+/// wake before each long ACK wait) halt immediately without spinning. A halt
+/// that a deadline ended teaches nothing: the watch already stops at a
+/// deadline. One per processor, used by the architecture's idle wait only.
+pub struct Watch {
+    len: Cell<u64>,
+    streak: Cell<u8>,
+}
+
+/// Consecutive short halts required before re-arming a decayed watch: prevents
+/// an isolated short wake (e.g. a TX completion 15 us before a 300 us ACK
+/// wait) from spinning on paced traffic while activating within 3 iterations
+/// on sustained low-latency or saturated I/O loops.
+const WATCH_STREAK: u8 = 3;
 
 impl Watch {
     ctor! {
         /// The short watch.
         pub fn new() -> Watch {
-            Watch(Cell::new(IDLE_WATCH_NS))
+            Watch { len: Cell::new(IDLE_WATCH_NS), streak: Cell::new(0) }
         }
     }
 
-    /// How long to watch now, in nanoseconds.
+    /// How long to watch now, in nanoseconds (0: halt immediately).
     pub fn length(&self) -> u64 {
-        self.0.get()
+        self.len.get()
+    }
+
+    /// Decay one step towards 0.
+    fn shrink(now: u64) -> u64 {
+        let next = now / 2;
+        if next < IDLE_WATCH_NS / 4 { 0 } else { next }
     }
 
     /// A halt that followed the watch was ended by work (an interrupt, a
     /// poke turned interrupt) after `slept` nanoseconds.
     pub fn woken_after(&self, slept: u64) {
-        let now = self.0.get();
-        self.0.set(if slept <= IDLE_WATCH_MAX_NS {
-            // Enough to have caught it, with a quarter to spare, and at
-            // least double: a wait that varies is covered in a step or two.
-            now.saturating_mul(2).max(slept + slept / 4).min(IDLE_WATCH_MAX_NS)
+        let now = self.len.get();
+        let limit = if now != 0 { IDLE_WATCH_GROW_NS + IDLE_WATCH_GROW_NS / 2 } else { IDLE_WATCH_GROW_NS };
+        if slept <= limit {
+            let streak = self.streak.get().saturating_add(1);
+            self.streak.set(streak);
+            if now != 0 || streak >= WATCH_STREAK {
+                // Enough to have caught it, with a quarter to spare, and at
+                // least double from the base watch: a wait that varies is
+                // covered in a step or two.
+                self.len.set(now.max(IDLE_WATCH_NS).saturating_mul(2).max(slept + slept / 4).min(IDLE_WATCH_MAX_NS));
+            }
         } else {
-            (now / 2).max(IDLE_WATCH_NS)
-        });
+            self.streak.set(0);
+            self.len.set(Self::shrink(now));
+        }
     }
 
-    /// A watch window expired without catching work: decay back towards
-    /// [`IDLE_WATCH_NS`] so an idle or moderately loaded processor does not
-    /// stay pinned at [`IDLE_WATCH_MAX_NS`].
+    /// A watch window expired without catching work: decay towards 0 so an
+    /// idle or paced processor halts immediately rather than spinning.
     pub fn expired(&self) {
-        self.0.set((self.0.get() / 2).max(IDLE_WATCH_NS));
+        self.streak.set(0);
+        self.len.set(Self::shrink(self.len.get()));
     }
 }
 

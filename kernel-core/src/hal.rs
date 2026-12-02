@@ -221,6 +221,12 @@ pub trait Hal {
     /// to interrupt again (`IrqQuiet`), looks once more, and calls again
     /// with `None`, which halts without watching. Otherwise `true`.
     fn idle(&self, until: u64, words: Option<&[Watched]>) -> bool;
+    /// Whether the idle wait will spin-watch before halting: when `false`,
+    /// the kernel skips arming device quiet bits (`IrqQuiet`) so the device
+    /// still raises interrupts to end `HLT`/`WFI`.
+    fn watch_active(&self) -> bool {
+        crate::sched::IDLE_WATCH_NS != 0
+    }
     /// Whether this processor's timer is still armed: set and not yet fired.
     fn timer_armed(&self) -> bool;
     /// Route interrupt line `line` to processor `cpu`, with the given

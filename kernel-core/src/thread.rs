@@ -804,7 +804,7 @@ impl<H: Hal> Kernel<H> {
     fn wait_idle(&self, until: u64) {
         let me = self.me();
         let mut words = [crate::hal::Watched::NONE; crate::watch::WATCHED_PER_CPU];
-        let watched = self.begin_watches(&mut words);
+        let watched = if self.hal.watch_active() { self.begin_watches(&mut words) } else { 0 };
         self.hal.idle_begin();
         me.lock.unlock();
         let halted = self.hal.idle(until, Some(&words[..watched]));
