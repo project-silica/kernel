@@ -593,7 +593,11 @@ impl<H: Hal> Kernel<H> {
         }
         let used = h.used.get();
         h.used.set(used + 1);
-        a + (used + 2) * PAGE
+        let page = a + (used + 2) * PAGE;
+        // Fresh table pages past header+root are zeroed on first allocation
+        // rather than during AddressSpace Retype.
+        self.phys.zero(page, PAGE);
+        page
     }
 
     /// Entries of `level` in `[start, end)` of address space `a` were just

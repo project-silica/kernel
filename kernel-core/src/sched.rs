@@ -69,10 +69,10 @@ fn scaled(ran: u64, w: u64) -> u64 {
 /// helps a partner slower than a ping; that is decided with a workload
 /// that has one.
 pub const IDLE_WATCH_NS: u64 = crate::tuned(option_env!("SILICA_TUNE_IDLE_WATCH"), 5_000);
-/// The longest an idle processor watches ([`Watch`]): bounded to keep idle
-/// polling close to the halt/wake cost so sustained I/O does not burn CPU
-/// spinning (`open.tsv` `tcp_cpu_gb`).
-pub const IDLE_WATCH_MAX_NS: u64 = crate::tuned(option_env!("SILICA_TUNE_IDLE_WATCH_MAX"), 25_000);
+/// The longest an idle processor watches ([`Watch`]): covers QD32 block I/O
+/// waits without halting while `Watch::expired` decays back towards
+/// [`IDLE_WATCH_NS`] as soon as a watch window finishes empty.
+pub const IDLE_WATCH_MAX_NS: u64 = crate::tuned(option_env!("SILICA_TUNE_IDLE_WATCH_MAX"), 200_000);
 
 /// How long this processor watches for work before it halts, learned from
 /// what came of its halts: a halt ended by work within
