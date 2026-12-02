@@ -74,7 +74,10 @@ impl<H: Hal> Kernel<H> {
         if end > 1u64 << ut.bits {
             return Err(Error::NoMemory);
         }
-        let zeroed = ty != ObjectType::Untyped && !kept;
+        // AddressSpace table pages past header+root are zeroed lazily when
+        // first taken (`vm::take_table`), so creating a space pays for 8 KiB
+        // (12 KiB for IO) instead of zeroing the entire table pool up front.
+        let zeroed = ty != ObjectType::Untyped && ty != ObjectType::AddressSpace && !kept;
         if zeroed {
             // Memory in [free, cleared) is zero. Extend that to `end`.
             let mut cleared = uslot.aux.get().max(start);
@@ -102,6 +105,7 @@ impl<H: Hal> Kernel<H> {
                 }
                 ObjectType::SchedContext => self.init_sched(obj),
                 ObjectType::AddressSpace => {
+                    self.phys.zero(obj, if io { 3 } else { 2 } << PAGE_BITS);
                     self.phys.obj::<AsHeader>(obj).bits.set(obits);
                     if io {
                         cap.flags |= FLAG_IO;
