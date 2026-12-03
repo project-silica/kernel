@@ -2,8 +2,10 @@
 
 use crate::hal::Hal;
 use crate::lock::Lock;
+use crate::mem::Phys;
 use core::fmt;
-use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
+use silica_abi::root::{KLOG_DATA, KLOG_HEADER, KLOG_MAGIC};
 
 /// The writer whose line the console is in the middle of (0: none; a line
 /// ends with a newline). Kept with [`LINE`] held, as is everything below.
@@ -176,12 +178,87 @@ impl Default for Rate {
     }
 }
 
+/// Early kernel log buffer (before `boot_root` allocates `SLOT_KLOG`), plus
+/// the monotonic write cursor into the `SLOT_KLOG` ring. Both guarded by [`LINE`].
+const EARLY_CAP: usize = 4096;
+static EARLY_BUF: [AtomicU8; EARLY_CAP] = [const { AtomicU8::new(0) }; EARLY_CAP];
+static EARLY_HEAD: AtomicUsize = AtomicUsize::new(0);
+static KLOG_HEAD: AtomicU64 = AtomicU64::new(0);
+
+fn klog_append_locked(phys: &Phys, klog_pa: u64, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let mut head = KLOG_HEAD.load(Ordering::Relaxed);
+    let cap = KLOG_DATA as u64;
+    let mut rem = bytes;
+    while !rem.is_empty() {
+        let off = (head % cap) as usize;
+        let chunk = rem.len().min(KLOG_DATA - off);
+        phys.write_bytes(klog_pa + KLOG_HEADER as u64 + off as u64, &rem[..chunk]);
+        head = head.wrapping_add(chunk as u64);
+        rem = &rem[chunk..];
+    }
+    KLOG_HEAD.store(head, Ordering::Relaxed);
+    fence(Ordering::Release);
+    phys.write_val(klog_pa + 16, &head);
+}
+
+/// Initialise the read-only `SLOT_KLOG` frame and flush any early-boot kernel
+/// lines captured before `boot_root`.
+pub fn init_klog_ring(phys: &Phys, klog_pa: u64) {
+    LINE.lock();
+    KLOG_HEAD.store(0, Ordering::Relaxed);
+    phys.write_val(klog_pa, &KLOG_MAGIC);
+    phys.write_val(klog_pa + 8, &(KLOG_DATA as u32));
+    phys.write_val(klog_pa + 12, &0u32);
+    phys.write_val(klog_pa + 16, &0u64);
+    let early = EARLY_HEAD.swap(0, Ordering::Relaxed);
+    if early > 0 {
+        let n = early.min(EARLY_CAP);
+        let start = early - n;
+        let mut tmp = [0u8; 256];
+        let mut i = 0;
+        while i < n {
+            let chunk = (n - i).min(tmp.len());
+            for (j, slot) in tmp[..chunk].iter_mut().enumerate() {
+                *slot = EARLY_BUF[(start + i + j) % EARLY_CAP].load(Ordering::Relaxed);
+            }
+            klog_append_locked(phys, klog_pa, &tmp[..chunk]);
+            i += chunk;
+        }
+    }
+    LINE.unlock();
+}
+
+/// Mirror `bytes` (already written to the serial console) into the `SLOT_KLOG`
+/// ring (or `EARLY_BUF` before `boot_root`).
+pub fn write_klog_ring(phys: &Phys, klog_pa: u64, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    LINE.lock();
+    if klog_pa != 0 {
+        klog_append_locked(phys, klog_pa, bytes);
+    } else {
+        let mut h = EARLY_HEAD.load(Ordering::Relaxed);
+        for &b in bytes {
+            EARLY_BUF[h % EARLY_CAP].store(b, Ordering::Relaxed);
+            h = h.wrapping_add(1);
+        }
+        EARLY_HEAD.store(h, Ordering::Relaxed);
+    }
+    LINE.unlock();
+}
+
 /// One line for the architecture's console, gathered and written with one
 /// call, so that lines from different processors (and the pieces programs
 /// write through their console capability) do not tear one another. A line
 /// longer than the buffer is written in several calls.
 pub struct Console<'a, H: Hal> {
     hal: &'a H,
+    phys: Option<&'a Phys>,
+    klog_pa: u64,
     buf: [u8; 200],
     len: usize,
 }
@@ -189,13 +266,22 @@ pub struct Console<'a, H: Hal> {
 impl<'a, H: Hal> Console<'a, H> {
     /// An empty line for `hal`'s console.
     pub fn new(hal: &'a H) -> Console<'a, H> {
-        Console { hal, buf: [0; 200], len: 0 }
+        Console { hal, phys: None, klog_pa: 0, buf: [0; 200], len: 0 }
+    }
+
+    /// An empty line for `hal`'s console that also mirrors to the kernel log ring.
+    pub fn new_klog(hal: &'a H, phys: &'a Phys, klog_pa: u64) -> Console<'a, H> {
+        Console { hal, phys: Some(phys), klog_pa, buf: [0; 200], len: 0 }
     }
 
     /// Write out what has been gathered.
     pub fn flush(&mut self) {
         if self.len != 0 {
-            write(self.hal, KERNEL, &self.buf[..self.len]);
+            let slice = &self.buf[..self.len];
+            write(self.hal, KERNEL, slice);
+            if let Some(phys) = self.phys {
+                write_klog_ring(phys, self.klog_pa, slice);
+            }
             self.len = 0;
         }
     }
@@ -214,12 +300,16 @@ impl<H: Hal> fmt::Write for Console<'_, H> {
     }
 }
 
-/// Write one line to the kernel console.
+/// Write one line to the kernel console and mirror it to the kernel log ring.
 #[macro_export]
 macro_rules! klog {
     ($k:expr, $($arg:tt)*) => {{
         use core::fmt::Write as _;
-        let mut c = $crate::log::Console::new(&$k.hal);
+        let mut c = $crate::log::Console::new_klog(
+            &$k.hal,
+            &$k.phys,
+            $k.klog_pa.load(core::sync::atomic::Ordering::Acquire),
+        );
         let _ = write!(c, $($arg)*);
         let _ = c.write_str("\r\n");
         c.flush();

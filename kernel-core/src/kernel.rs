@@ -58,6 +58,9 @@ pub struct Kernel<H: Hal> {
     /// The root task's first thread: the one thread nobody holds, whose
     /// stopping the kernel says itself (`fault_unheard`).
     pub(crate) root_thread: Cell<Paddr>,
+    /// Physical address of the read-only kernel log ring (`SLOT_KLOG`), 0 until
+    /// `boot_root` creates it.
+    pub klog_pa: core::sync::atomic::AtomicU64,
 }
 
 impl<H: Hal> Kernel<H> {
@@ -82,6 +85,7 @@ impl<H: Hal> Kernel<H> {
             watches: [const { crate::watch::LineWatch::new() }; silica_abi::IRQ_LINES as usize],
             watched: Cell::new(0),
             root_thread: Cell::new(0),
+            klog_pa: core::sync::atomic::AtomicU64::new(0),
         }
     }
 

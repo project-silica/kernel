@@ -25,6 +25,21 @@ fn root_task_starts_with_documented_layout() {
     assert_eq!(m.cap(SLOT_PORTS).unwrap().ty, T::Hw);
     assert_eq!(m.cap(SLOT_IPCBUF).unwrap().ty, T::Frame);
     assert_eq!(m.cap(SLOT_BOOT_UNTYPED).unwrap().ty, T::Untyped);
+    let klog = m.cap(SLOT_KLOG).expect("SLOT_KLOG frame present");
+    assert_eq!(klog.ty, T::Frame);
+    assert_eq!(klog.bits, KLOG_BITS);
+    assert_eq!(klog.rights, Rights(Rights::READ.0 | Rights::GRANT.0));
+    assert_eq!(m.k.phys.read_word(klog.obj), KLOG_MAGIC);
+    assert_eq!(m.k.phys.read_word(klog.obj + 8) as u32, KLOG_DATA as u32);
+    kernel_core::klog!(m.k, "klog-test-marker");
+    let head = m.k.phys.read_word(klog.obj + 16) as usize;
+    assert!(head >= "klog-test-marker\r\n".len());
+    let mut ring = Vec::new();
+    for off in (0..head.min(KLOG_DATA)).step_by(8) {
+        ring.extend_from_slice(&m.k.phys.read_word(klog.obj + KLOG_HEADER as u64 + off as u64).to_le_bytes());
+    }
+    ring.truncate(head.min(KLOG_DATA));
+    assert!(std::str::from_utf8(&ring).unwrap().contains("klog-test-marker"), "klog! line missing from SLOT_KLOG ring");
     assert!(m.cap(i.first_free_slot).is_none());
     assert!(m.cap(i.first_free_slot - 1).is_some());
     // Every byte of memory is covered exactly once by the boot Untyped, the
