@@ -43,6 +43,10 @@ pub const SLOT_CONTEXT: u64 = 12;
 /// Slot of the Untyped the root task's own objects were made from; what is
 /// left of it is the root task's to use.
 pub const SLOT_BOOT_UNTYPED: u64 = 7;
+/// Slot of the read-only kernel log ring frame (`KLOG_SIZE` bytes, C30):
+/// carries kernel boot, fault, and IOMMU lines for `logd` to ingest under
+/// source `"kernel"`.
+pub const SLOT_KLOG: u64 = 13;
 /// Slot of the frame holding the [`RootInfo`] itself, so the root task can
 /// hand the description of the machine on (read-only) to whoever manages
 /// its devices.
@@ -52,6 +56,16 @@ pub const SLOT_FIRST_UNTYPED: u64 = 16;
 
 /// `RootInfo::magic`.
 pub const ROOT_MAGIC: u64 = 0x4F46_4E49_544F_4F52; // "ROOTINFO"
+/// Kernel log ring (`SLOT_KLOG`) header magic.
+pub const KLOG_MAGIC: u64 = 0x3147_4F4C_4B49_4C53; // "SILKLOG1"
+/// Size in bits of the kernel log ring frame (16 KiB).
+pub const KLOG_BITS: u8 = 14;
+/// Byte size of the kernel log ring frame.
+pub const KLOG_SIZE: usize = 1 << KLOG_BITS;
+/// Byte offset where circular log data begins inside `SLOT_KLOG`.
+pub const KLOG_HEADER: usize = 64;
+/// Capacity of the circular data area inside `SLOT_KLOG`.
+pub const KLOG_DATA: usize = KLOG_SIZE - KLOG_HEADER;
 /// `RootInfo::entropy_sources`: the firmware's random number protocol.
 pub const ENTROPY_FIRMWARE: u64 = 1;
 /// `RootInfo::entropy_sources`: the processor's own generator (RDSEED or

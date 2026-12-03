@@ -148,6 +148,19 @@ impl<H: Hal> Kernel<H> {
         self.insert_root(slot(SLOT_SCHED), &hw(FLAG_SCHED, spec.cpus.max(1)));
         let asp = self.slot(slot(SLOT_ASPACE)).obj.get();
 
+        // Read-only kernel log ring frame (C30) in SLOT_KLOG, narrowed to READ|GRANT
+        // so the root task can lend it read-only to `logd` but never write to it.
+        self.boot_retype(us, ObjectType::Frame, KLOG_BITS, &cs, SLOT_KLOG, 1)?;
+        let klog_slot = slot(SLOT_KLOG);
+        let klog_pa = self.slot(klog_slot).obj.get();
+        if let Some(mut cap) = self.slot(klog_slot).cap() {
+            cap.rights = Rights(Rights::READ.0 | Rights::GRANT.0);
+            let depth = self.slot(klog_slot).depth();
+            self.slot(klog_slot).set(&cap, depth);
+        }
+        crate::log::init_klog_ring(&self.phys, klog_pa);
+        self.klog_pa.store(klog_pa, core::sync::atomic::Ordering::Release);
+
         // Every other piece of memory, as Untyped capabilities.
         let info_slot = SLOT_INFO;
         self.boot_retype(us, ObjectType::Frame, INFO_BITS, &cs, info_slot, 1)?;
