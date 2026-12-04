@@ -7,7 +7,7 @@ The Silica capability microkernel (`no_std`, zero heap, zero external runtime cr
 | Crate | Role |
 | --- | --- |
 | `abi` | Private kernel ABI (`Syscall`, `ObjectType`, `Rights`, `Error`, `MsgInfo`, `RootInfo`). `#![forbid(unsafe_code)]`. |
-| `formats` | Shared untrusted-input parsers (`acpi`, `blake2s`, `elf`, `font`, `ramdisk`), the boot signature (`bootsig`: Ed25519 and ML-DSA-87 together, with `ed25519`, `mldsa`, `sha512`, `shake`; signing behind the `sign` feature, for host tools only) and TPM 2.0 commands with sealing to PCRs (`tpm2`). `#![forbid(unsafe_code)]`. |
+| `formats` | Shared untrusted-input parsers (`acpi`, `blake2s`, `elf`, `font`, `ramdisk`), the boot signature and a package's (`bootsig`, `pkgsig`: Ed25519 and ML-DSA-87 together, with `ed25519`, `mldsa`, `sha512`, `shake`; signing behind the `sign` feature, for host tools only) and TPM 2.0 commands with sealing to PCRs (`tpm2`). `#![forbid(unsafe_code)]`. |
 | `kernel-core` | Arch-independent kernel: capabilities/CDT (`cap.rs`), `untyped.rs`, `thread.rs`, `ipc.rs`, `sched.rs`, `smp.rs`, `vm.rs`, `watch.rs`, `crash.rs`, `root.rs`, `kernel.rs`. Host-testable under Miri/Loom/Kani/libFuzzer; `unsafe` confined to `mem.rs`. |
 | `kernel` | Architecture HAL (`arch/x86_64`, `arch/aarch64`, `arch/riscv64` stub) and kernel binary. Both `x86_64` and `aarch64` boot SMP and run full userspace/systest suites (`x86_64` includes VT-d IOMMU + interrupt remapping; `aarch64` uses GICv3 + ITS). |
 | `libsys` | Typed userspace syscall wrappers, `IpcBuffer`, and monotonic clock. |
