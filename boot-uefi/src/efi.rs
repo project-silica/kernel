@@ -27,6 +27,10 @@ pub const SIMPLE_FS: Guid = Guid(0x964E_5B22, 0x6459, 0x11D2, [0x8E, 0x39, 0x00,
 pub const GOP: Guid = Guid(0x9042_A9DE, 0x23DC, 0x4A38, [0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A]);
 /// EFI_RNG_PROTOCOL_GUID.
 pub const RNG: Guid = Guid(0x3152_BCA5, 0xEADE, 0x433D, [0x86, 0x2E, 0xC0, 0x1C, 0xDC, 0x29, 0x1F, 0x44]);
+/// EFI_DEVICE_PATH_PROTOCOL_GUID.
+pub const DEVICE_PATH: Guid = Guid(0x0957_6E91, 0x6D3F, 0x11D2, [0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B]);
+/// EFI_BLOCK_IO_PROTOCOL_GUID.
+pub const BLOCK_IO: Guid = Guid(0x964E_5B21, 0x6459, 0x11D2, [0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B]);
 /// EFI_ACPI_20_TABLE_GUID.
 pub const ACPI2: Guid = Guid(0x8868_E871, 0xE4F1, 0x11D3, [0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81]);
 
@@ -121,13 +125,19 @@ pub struct BootServices {
     restore_tpl: usize,
     /// AllocatePages(Type, MemoryType, Pages, Memory).
     pub allocate_pages: unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> Status,
-    free_pages: usize,
+    /// FreePages(Memory, Pages).
+    pub free_pages: unsafe extern "efiapi" fn(u64, usize) -> Status,
     /// GetMemoryMap(MapSize, Map, MapKey, DescriptorSize, DescriptorVersion).
     pub get_memory_map: unsafe extern "efiapi" fn(*mut usize, *mut u8, *mut usize, *mut usize, *mut u32) -> Status,
     unused1: [usize; 11],
     /// HandleProtocol(Handle, Protocol, Interface).
     pub handle_protocol: unsafe extern "efiapi" fn(Handle, *const Guid, *mut *mut c_void) -> Status,
-    unused2: [usize; 9],
+    unused2: [usize; 3],
+    /// LocateDevicePath(Protocol, DevicePath, Device): the handle of the
+    /// device whose path is the longest beginning of the one given that
+    /// has the protocol; the path is moved past that beginning.
+    pub locate_device_path: unsafe extern "efiapi" fn(*const Guid, *mut *const u8, *mut Handle) -> Status,
+    unused2b: [usize; 5],
     /// ExitBootServices(ImageHandle, MapKey).
     pub exit_boot_services: unsafe extern "efiapi" fn(Handle, usize) -> Status,
     unused3: [usize; 10],
@@ -267,6 +277,46 @@ pub const MEM_MMIO: u32 = 11;
 pub const MEM_MMIO_PORT: u32 = 12;
 /// EFI_MEMORY_RUNTIME: the firmware keeps the range for its runtime services.
 pub const MEMORY_RUNTIME: u64 = 1 << 63;
+
+/// EFI_BLOCK_IO_PROTOCOL (UEFI 2.10, section 13.9).
+#[repr(C)]
+pub struct BlockIo {
+    revision: u64,
+    /// The medium: its block size and last block.
+    pub media: *const BlockIoMedia,
+    reset: usize,
+    /// ReadBlocks(This, MediaId, Lba, BufferSize, Buffer).
+    pub read_blocks: unsafe extern "efiapi" fn(*mut BlockIo, u32, u64, usize, *mut u8) -> Status,
+    /// WriteBlocks(This, MediaId, Lba, BufferSize, Buffer).
+    pub write_blocks: unsafe extern "efiapi" fn(*mut BlockIo, u32, u64, usize, *const u8) -> Status,
+    /// FlushBlocks(This).
+    pub flush_blocks: unsafe extern "efiapi" fn(*mut BlockIo) -> Status,
+}
+
+/// EFI_BLOCK_IO_MEDIA, up to LastBlock.
+#[repr(C)]
+pub struct BlockIoMedia {
+    /// Which medium: a block call names it, and fails once it changed.
+    pub media_id: u32,
+    removable: u8,
+    /// Whether a medium is there.
+    pub present: u8,
+    /// Whether this is a partition (a part of another device's blocks).
+    pub logical_partition: u8,
+    /// Whether it cannot be written.
+    pub read_only: u8,
+    write_caching: u8,
+    /// Bytes in a block.
+    pub block_size: u32,
+    io_align: u32,
+    /// The last block's number.
+    pub last_block: u64,
+}
+
+/// A device path node's type and subtype: the end of a path, and a hard
+/// drive's partition (UEFI 2.10, section 10.3).
+pub const PATH_END: (u8, u8) = (0x7F, 0xFF);
+pub const PATH_PARTITION: (u8, u8) = (4, 1);
 
 /// EFI_TCG2_PROTOCOL_GUID.
 pub const TCG2: Guid = Guid(0x607F_766C, 0x7455, 0x42BE, [0x93, 0x0B, 0xE4, 0xD7, 0x6D, 0xB2, 0x72, 0x0F]);
