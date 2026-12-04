@@ -240,3 +240,75 @@ pub fn fault_msi(apic_id: u32, eime: bool, vector: u8) -> Option<(u32, u32, u32)
         None
     }
 }
+
+/// The ACPI power-management timer's rate (Hz).
+pub const PM_TIMER_HZ: u64 = 3_579_545;
+
+/// The timestamp counter's rate, measured against a reference timer that
+/// counts `reference_hz` and is `mask` wide (it wraps), as the median of
+/// three samples of `span` reference ticks each. `read` reads the reference
+/// with the counter read on either side: `(before, reference, after)`.
+///
+/// Each sample's two ends are a reading taken where the counter's bracket
+/// is narrowest of several: the reference's value belongs to some counter
+/// value inside it, so the bracket's width is the sample's error and
+/// nothing else is. A processor taken away between the ends (a host that
+/// runs something else; a slow emulated port) costs nothing: both clocks
+/// kept counting. Of up to [`TRIES`] samples, the three with the narrowest
+/// brackets count, and sampling ends once three are within 1/2,000 (500
+/// ppm). Before 2026-12-04 a sample ended at the first reading past the
+/// span with the counter read after it: a pause between the two was taken
+/// for time the reference had not counted, two disturbed samples of three
+/// made the median, and a loaded host's guest measured its counter 20 %
+/// fast (3.105 GHz for 2.595): its clocks ran a sixth slow and NTP saw
+/// every answer disagree with the last.
+///
+/// `None` when the reference does not move `span` in `give_up` counter
+/// ticks.
+pub fn counter_hz(reference_hz: u64, mask: u32, span: u32, give_up: u64, mut read: impl FnMut() -> (u64, u32, u64)) -> Option<u64> {
+    // A reading where the counter's bracket was narrowest of four: its
+    // counter value (the bracket's middle), its reference value and the
+    // bracket's width.
+    let narrow = |read: &mut dyn FnMut() -> (u64, u32, u64)| {
+        let mut best = (0, 0, u64::MAX);
+        for _ in 0..4 {
+            let (before, at, after) = read();
+            let width = after.wrapping_sub(before);
+            if width < best.2 {
+                best = (before.wrapping_add(width / 2), at, width);
+            }
+        }
+        best
+    };
+    // (rate, error bound in counter ticks, counter ticks measured)
+    let mut samples = [(0u64, u64::MAX, 1u64); TRIES];
+    let mut taken = 0;
+    while taken < TRIES {
+        let start = narrow(&mut read);
+        loop {
+            let (_, at, after) = read();
+            if at.wrapping_sub(start.1) & mask >= span {
+                break;
+            }
+            if after.wrapping_sub(start.0) > give_up {
+                return None;
+            }
+        }
+        let end = narrow(&mut read);
+        let ticks = end.0.wrapping_sub(start.0);
+        let counted = (end.1.wrapping_sub(start.1) & mask) as u64;
+        samples[taken] = ((ticks as u128 * reference_hz as u128 / counted as u128) as u64, (start.2 + end.2) / 2, ticks.max(1));
+        taken += 1;
+        // Narrowest first (error relative to the sample's length).
+        samples[..taken].sort_unstable_by_key(|&(_, err, ticks)| (err as u128 * 1_000_000 / ticks as u128, err));
+        if taken >= 3 && samples[..3].iter().all(|&(_, err, ticks)| err.saturating_mul(2000) <= ticks) {
+            break;
+        }
+    }
+    let mut best = [samples[0].0, samples[1].0, samples[2].0];
+    best.sort_unstable();
+    Some(best[1])
+}
+
+/// The most samples [`counter_hz`] takes.
+pub const TRIES: usize = 12;
