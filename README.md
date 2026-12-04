@@ -7,11 +7,11 @@ The Silica capability microkernel (`no_std`, zero heap, zero external runtime cr
 | Crate | Role |
 | --- | --- |
 | `abi` | Private kernel ABI (`Syscall`, `ObjectType`, `Rights`, `Error`, `MsgInfo`, `RootInfo`). `#![forbid(unsafe_code)]`. |
-| `formats` | Shared untrusted-input parsers (`acpi`, `blake2s`, `elf`, `font`, `ramdisk`). `#![forbid(unsafe_code)]`. |
+| `formats` | Shared untrusted-input parsers (`acpi`, `blake2s`, `elf`, `font`, `ramdisk`), the boot signature (`bootsig`: Ed25519 and ML-DSA-87 together, with `ed25519`, `mldsa`, `sha512`, `shake`; signing behind the `sign` feature, for host tools only) and TPM 2.0 commands with sealing to PCRs (`tpm2`). `#![forbid(unsafe_code)]`. |
 | `kernel-core` | Arch-independent kernel: capabilities/CDT (`cap.rs`), `untyped.rs`, `thread.rs`, `ipc.rs`, `sched.rs`, `smp.rs`, `vm.rs`, `watch.rs`, `crash.rs`, `root.rs`, `kernel.rs`. Host-testable under Miri/Loom/Kani/libFuzzer; `unsafe` confined to `mem.rs`. |
 | `kernel` | Architecture HAL (`arch/x86_64`, `arch/aarch64`, `arch/riscv64` stub) and kernel binary. Both `x86_64` and `aarch64` boot SMP and run full userspace/systest suites (`x86_64` includes VT-d IOMMU + interrupt remapping; `aarch64` uses GICv3 + ITS). |
 | `libsys` | Typed userspace syscall wrappers, `IpcBuffer`, and monotonic clock. |
-| `boot-uefi` | `no_std` UEFI loader for `x86_64` and `aarch64`: loads kernel + ramdisk + cmdline, applies KASLR, validates memory map, preserves warm-reset crash record, hands over `BootInfo`. |
+| `boot-uefi` | `no_std` UEFI loader for `x86_64` and `aarch64`: loads kernel + ramdisk + cmdline and boots them only when `SILICA\BOOT.SIG` is the signature of exactly those three by the keys the loader was built with (`SILICA_BOOT_KEYS`; a loader built with none boots nothing) at an epoch no lower than the highest this machine has booted (`SilicaBootEpoch`); measures the command line (PCR 8) and the signed statement (PCR 9) into the TPM; keeps the machine's secret sealed in the TPM to PCRs 4, 7 and 11 and extends PCR 11 once it is out, so nothing after the loader can ask for it; applies KASLR, validates memory map, preserves warm-reset crash record, hands over `BootInfo`. |
 | `roottest` | In-OS kernel test and micro-benchmark root task (`tests/inos-{x86_64,aarch64}.txt`). |
 
 ## Key Entry Points

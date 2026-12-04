@@ -13,7 +13,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 kernel-core = { path = ".." }
 silica-abi = { path = "../../abi" }
-silica-formats = { path = "../../formats" }
+silica-formats = { path = "../../formats", features = ["sign"] }
 
 [[bin]]
 name = "syscalls"
@@ -39,6 +39,13 @@ bench = false
 [[bin]]
 name = "ramdisk"
 path = "fuzz_targets/ramdisk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bootsig"
+path = "fuzz_targets/bootsig.rs"
 test = false
 doc = false
 bench = false

@@ -223,3 +223,64 @@ fn responses_are_read_within_their_bounds() {
     c.bytes(&[0; cmd::MAX]);
     assert_eq!(c.finish().err(), Some(Error::TooLarge));
 }
+
+impl cmd::Transport for Tpm {
+    fn run(&mut self, command: &[u8], answer: &mut [u8; cmd::MAX]) -> Result<usize, Error> {
+        self.sock.write_all(command).map_err(|_| Error::Malformed)?;
+        let mut head = [0u8; 10];
+        self.sock.read_exact(&mut head).map_err(|_| Error::Malformed)?;
+        let n = u32::from_be_bytes([head[2], head[3], head[4], head[5]]) as usize;
+        let rest = answer.get_mut(..n).ok_or(Error::Malformed)?;
+        rest[..10].copy_from_slice(&head);
+        self.sock.read_exact(&mut rest[10..]).map_err(|_| Error::Malformed)?;
+        Ok(n)
+    }
+}
+
+/// What the loader and the driver both do, whole: a secret sealed to PCRs
+/// opens while they stand, never after, never changed, never elsewhere,
+/// and the TPM is left with nothing loaded each time.
+#[test]
+fn sealed_to_the_machine_as_it_is() {
+    let (Some(mut a), Some(mut b)) = (Tpm::start("seal-a"), Tpm::start("seal-b")) else { return };
+    a.ok(cmd::startup(), cmd::ST_NO_SESSIONS);
+    b.ok(cmd::startup(), cmd::ST_NO_SESSIONS);
+    let (mut a, mut b) = (cmd::Tpm::new(a), cmd::Tpm::new(b));
+    let mask = 1 << 4 | 1 << 7 | 1 << 11;
+    let secret = [0xa5u8; 32];
+    let (mut blob, mut out) = ([0u8; 512], [0u8; cmd::SECRET_MAX]);
+    let n = a.seal(mask, &secret, &[1; 16], &mut blob).unwrap();
+    let blob = &blob[..n];
+    assert!(!blob.windows(8).any(|w| w == &secret[..8]));
+    assert_eq!(a.unseal(blob, &[2; 16], &mut out), Ok(32));
+    assert_eq!(out[..32], secret);
+    let loaded = |t: &mut cmd::Tpm<Tpm>| {
+        [cmd::HT_TRANSIENT, cmd::HT_LOADED_SESSION].map(|kind| {
+            let n = t.run(cmd::handles(kind)).unwrap();
+            cmd::parse_handles(&t.answer[..n]).unwrap().1
+        })
+    };
+    assert_eq!(loaded(&mut a), [0, 0], "keys or sessions were left in the TPM");
+    // No room for the secret, no room for the blob, no secret, no PCR.
+    assert_eq!(a.unseal(blob, &[2; 16], &mut out[..31]), Err(Error::TooLarge));
+    assert_eq!(a.seal(mask, &secret, &[1; 16], &mut [0; 64]), Err(Error::TooLarge));
+    assert_eq!(a.seal(mask, &[], &[1; 16], &mut [0; 512]), Err(Error::TooLarge));
+    assert_eq!(a.seal(0, &secret, &[1; 16], &mut [0; 512]), Err(Error::TooLarge));
+    assert_eq!(a.seal(1 << 24, &secret, &[1; 16], &mut [0; 512]), Err(Error::TooLarge));
+    // Changed anywhere, cut anywhere: never the secret.
+    for at in 0..blob.len() {
+        let mut bad = blob.to_vec();
+        bad[at] ^= 1 << (at % 8);
+        assert!(a.unseal(&bad, &[2; 16], &mut out).is_err(), "byte {at} changed");
+        assert!(a.unseal(&blob[..at], &[2; 16], &mut out).is_err(), "cut at {at}");
+    }
+    assert_eq!(loaded(&mut a), [0, 0], "refused blobs left keys or sessions in the TPM");
+    // Another machine's TPM.
+    assert!(b.unseal(blob, &[2; 16], &mut out).is_err());
+    // Once the loader has closed the door (PCR 11 extended), not this boot.
+    assert_eq!(a.unseal(blob, &[2; 16], &mut out), Ok(32));
+    a.done(cmd::pcr_extend(11, &[7; 32]), cmd::ST_SESSIONS).unwrap();
+    let after = a.unseal(blob, &[2; 16], &mut out);
+    assert!(after.is_err_and(|e| e.policy()), "{after:?}");
+    assert_eq!(loaded(&mut a), [0, 0]);
+}

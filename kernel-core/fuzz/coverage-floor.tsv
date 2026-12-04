@@ -1,5 +1,6 @@
 target	edges
 acpi	186
+bootsig	503
 elf	263
 ramdisk	308
 syscalls	1764

@@ -8,3 +8,8 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# Making keys and signatures (the image build's tool); the loader and the
+# kernel are built without: they verify.
+sign = []

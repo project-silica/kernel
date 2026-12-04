@@ -14,6 +14,7 @@
 #![no_main]
 
 mod efi;
+mod trust;
 
 #[cfg_attr(target_arch = "x86_64", path = "arch/x86_64.rs")]
 #[cfg_attr(target_arch = "aarch64", path = "arch/aarch64.rs")]
@@ -542,6 +543,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *const efi::SystemTable)
     }
     let (kfile, klen) = boot.read(root, "SILICA\\KERNEL.ELF", efi::MEM_LOADER_DATA).unwrap_or_else(|| fail("SILICA\\KERNEL.ELF not found"));
     let ramdisk = boot.read(root, "SILICA\\RAMDISK.IMG", efi::MEM_LOADER_DATA).unwrap_or((0, 0));
+    let signature = boot.read(root, "SILICA\\BOOT.SIG", efi::MEM_LOADER_DATA).unwrap_or((0, 0));
     let t_files = arch::counter();
     // Refused here, once the command line said whether a harness hears the
     // status (the loader is built for plain x86-64 and Armv8.0, so reading
@@ -553,13 +555,45 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *const efi::SystemTable)
         stop()
     }
 
+    // Nothing of the three files is acted on (but the harness's word
+    // above) until they are what this loader's keys signed, and no older
+    // than this machine has booted.
+    // SAFETY: each is a file just read into loader memory, of that length
+    // (none: no bytes), not written again.
+    let bytes =
+        |f: (u64, u64)| unsafe { core::slice::from_raw_parts(if f.1 == 0 { ptr::dangling() } else { f.0 as *const u8 }, f.1 as usize) };
+    let (epoch, statement) = trust::verify(bytes(signature), bytes((kfile, klen)), bytes(ramdisk), bytes(cmdline));
+    trust::not_before(rt, epoch);
+    // What boots, into the machine's TPM: a quote from the running system
+    // then says which command line and which signed statement it is.
+    let mut tpm = trust::tpm(&boot);
+    if let Some(tpm) = &mut tpm {
+        trust::measure(tpm, 8, bytes(cmdline), "silica: command line");
+        trust::measure(tpm, 9, statement, "silica: boot statement");
+    }
+    let t_trust = arch::counter();
+
     // Entropy and time, while the firmware can still be asked.
     let (seed, entropy_sources) = gather_entropy(&boot);
-    // This machine's secret, from the firmware (made the first time),
-    // given to the service manager in the boot archive in memory alone.
-    // Made to last only from a seed with a trusted source in it.
+    // This machine's secret, given to the service manager in the boot
+    // archive in memory alone. Made to last only from a seed with a
+    // trusted source in it. With a TPM it is the TPM's to release, to this
+    // loader on this firmware alone (`trust`); without, the firmware keeps
+    // it for whichever loader asks.
     let mut secret = [0u8; 32];
-    machine_secret(rt, &seed, entropy_sources != 0, &mut secret);
+    match &mut tpm {
+        Some(tpm) => {
+            if trust::machine_secret(tpm, rt, &seed, entropy_sources != 0, &mut secret) == trust::Secret::Kept {
+                // What a loader on this machine kept before it had a TPM to
+                // ask is not left for another loader to read.
+                // SAFETY: runtime services are valid while boot services
+                // run; the name is NUL-terminated.
+                let _ = unsafe { ((*rt).set_variable)(SECRET_VARIABLE.as_ptr(), &efi::SILICA_VARIABLES, 0, 0, ptr::null()) };
+            }
+        }
+        None => machine_secret(rt, &seed, entropy_sources != 0, &mut secret),
+    }
+    drop(tpm);
     let ramdisk = boot_archive(&boot, ramdisk, &mut secret);
     silica_formats::blake2s::zero(&mut secret);
     let t_entropy = arch::counter();
@@ -721,7 +755,8 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *const efi::SystemTable)
         }
     }
     // Where the loader's time went, in counter ticks (the kernel says the
-    // counter's rate): finding the volume, reading the files, entropy, the
+    // counter's rate): finding the volume, reading the files, checking and
+    // measuring them, entropy and the machine's secret, the
     // wall clock, laying out the kernel, and the firmware's own exit (on a
     // virtual machine of eight processors most of the boot: it parks the
     // other processors).
@@ -730,8 +765,10 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *const efi::SystemTable)
     print_u64(t_open.wrapping_sub(loader_tsc));
     print(", files ");
     print_u64(t_files.wrapping_sub(t_open));
+    print(", trust ");
+    print_u64(t_trust.wrapping_sub(t_files));
     print(", entropy ");
-    print_u64(t_entropy.wrapping_sub(t_files));
+    print_u64(t_entropy.wrapping_sub(t_trust));
     print(", wall clock ");
     print_u64(wall_tsc.wrapping_sub(t_entropy));
     print(", layout ");
