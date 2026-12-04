@@ -1665,8 +1665,14 @@ fn kmain_on_cpu(entered: u64, bi: BootInfo) -> ! {
     // The I/O APIC and local APIC stay with the kernel, and so do the
     // IOMMUs' registers: from here on a device reaches only what a driver
     // maps for it.
-    let mut reserved = [(0u64, 0u64); 17];
-    reserved[0] = (0xFEC0_0000, 0xFEF0_0000);
+    // Between them lie the TPM's registers (0xFED4_0000, five localities
+    // of 4 KiB: TCG PC Client Platform TPM Profile, 6.2), which are a
+    // device for a driver like any other: the kernel has no use for them
+    // after the loader's measurements, and kept, no program could seal
+    // to the machine or attest it.
+    let mut reserved = [(0u64, 0u64); 18];
+    reserved[0] = (0xFEC0_0000, 0xFED4_0000);
+    reserved[1] = (0xFED4_5000, 0xFEF0_0000);
     let t_iommu = rdtsc();
     if Cmdline(cmdline).get("iommu") != Some(b"off") {
         iommu::init(&bi, &k.phys, table, &mut reserved);
