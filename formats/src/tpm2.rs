@@ -493,3 +493,147 @@ pub fn parse_handles(buf: &[u8]) -> Result<([u32; 8], usize), Error> {
     }
     Ok((out, n.min(8)))
 }
+
+/// How commands reach a TPM: its registers (the driver), the firmware
+/// (the loader), a socket (the tests).
+pub trait Transport {
+    /// Send `command` and wait for its answer, read into `answer`; its
+    /// length. An answer longer than `answer`, or none, is
+    /// [`Error::Malformed`].
+    fn run(&mut self, command: &[u8], answer: &mut [u8; MAX]) -> Result<usize, Error>;
+}
+
+/// A sealed secret outside the TPM: `"TPM2"`, the PCR mask (u32,
+/// little-endian), then the object's private and public parts, each after
+/// its length (u16, little-endian). Nothing in it is secret in the clear.
+pub const BLOB_MAGIC: [u8; 4] = *b"TPM2";
+/// The longest secret sealed.
+pub const SECRET_MAX: usize = 128;
+
+/// A TPM behind a transport, with the one buffer its answers are read
+/// into (wiped when it goes).
+pub struct Tpm<T: Transport> {
+    /// How it is reached.
+    pub transport: T,
+    /// The last answer.
+    pub answer: [u8; MAX],
+}
+
+impl<T: Transport> Drop for Tpm<T> {
+    fn drop(&mut self) {
+        crate::blake2s::zero(&mut self.answer);
+    }
+}
+
+impl<T: Transport> Tpm<T> {
+    /// A TPM reached through `transport`.
+    pub fn new(transport: T) -> Tpm<T> {
+        Tpm { transport, answer: [0; MAX] }
+    }
+
+    /// Send `command`; the answer is `self.answer[..n]`.
+    pub fn run(&mut self, mut command: Command) -> Result<usize, Error> {
+        let bytes = command.finish()?;
+        let n = self.transport.run(bytes, &mut self.answer)?;
+        if n > MAX { Err(Error::Malformed) } else { Ok(n) }
+    }
+
+    /// A command whose answer has nothing to read but its success.
+    pub fn done(&mut self, command: Command, tag: u16) -> Result<(), Error> {
+        let n = self.run(command)?;
+        Response::new(&self.answer[..n], tag, 0).map(|_| ())
+    }
+
+    /// Unload `handle`; a TPM that will not is left with it.
+    pub fn flush(&mut self, handle: u32) {
+        let _ = self.done(flush_context(handle), ST_NO_SESSIONS);
+    }
+
+    /// The storage key, loaded: the parent of sealed objects, the same at
+    /// every boot of this TPM.
+    fn storage_key(&mut self) -> Result<u32, Error> {
+        let n = self.run(create_primary(RH_OWNER, false))?;
+        Ok(parse_create_primary(&self.answer[..n])?.0)
+    }
+
+    /// A session whose policy is "the PCRs in `mask` are as they are now".
+    fn session(&mut self, trial: bool, mask: u32, nonce: &[u8; 16]) -> Result<u32, Error> {
+        let n = self.run(start_session(trial, nonce))?;
+        let session = parse_start_session(&self.answer[..n])?;
+        if let Err(e) = self.done(policy_pcr(session, mask), ST_NO_SESSIONS) {
+            self.flush(session);
+            return Err(e);
+        }
+        Ok(session)
+    }
+
+    /// Seal `secret` (1 to [`SECRET_MAX`] bytes) to the values the PCRs in
+    /// `mask` have now: the blob, written to `blob`; its length.
+    /// `nonce` need not be secret, only not reused.
+    pub fn seal(&mut self, mask: u32, secret: &[u8], nonce: &[u8; 16], blob: &mut [u8]) -> Result<usize, Error> {
+        if secret.is_empty() || secret.len() > SECRET_MAX || mask == 0 || mask >> PCRS != 0 {
+            return Err(Error::TooLarge);
+        }
+        let trial = self.session(true, mask, nonce)?;
+        let digest = self.run(policy_get_digest(trial)).and_then(|n| parse_policy_get_digest(&self.answer[..n]));
+        self.flush(trial);
+        let digest = digest?;
+        let parent = self.storage_key()?;
+        // The answer is copied out before the next command overwrites it.
+        let made = self.run(create_sealed(parent, &digest, secret)).and_then(|n| {
+            let (private, public) = parse_create(&self.answer[..n])?;
+            let len = 8 + 2 + private.len() + 2 + public.len();
+            let out = blob.get_mut(..len).ok_or(Error::TooLarge)?;
+            out[..4].copy_from_slice(&BLOB_MAGIC);
+            out[4..8].copy_from_slice(&mask.to_le_bytes());
+            let mut at = 8;
+            for part in [private, public] {
+                out[at..at + 2].copy_from_slice(&(part.len() as u16).to_le_bytes());
+                out[at + 2..at + 2 + part.len()].copy_from_slice(part);
+                at += 2 + part.len();
+            }
+            Ok(len)
+        });
+        self.flush(parent);
+        made
+    }
+
+    /// The secret of `blob`, into `secret`; its length. Refused by the
+    /// TPM ([`Error::policy`], or its refusal to load the object) when the
+    /// PCRs are not those sealed to, the blob was changed, or it is
+    /// another TPM's. A blob that is not one is [`Error::Malformed`].
+    pub fn unseal(&mut self, blob: &[u8], nonce: &[u8; 16], secret: &mut [u8]) -> Result<usize, Error> {
+        fn sized<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+            let (n, tail) = rest.split_first_chunk::<2>().ok_or(Error::Malformed)?;
+            let (part, tail) = tail.split_at_checked(u16::from_le_bytes(*n) as usize).ok_or(Error::Malformed)?;
+            *rest = tail;
+            Ok(part)
+        }
+        let (head, mut rest) = blob.split_first_chunk::<8>().ok_or(Error::Malformed)?;
+        let mask = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+        let (private, public) = (sized(&mut rest)?, sized(&mut rest)?);
+        if head[..4] != BLOB_MAGIC || !rest.is_empty() || mask == 0 || mask >> PCRS != 0 {
+            return Err(Error::Malformed);
+        }
+        let parent = self.storage_key()?;
+        let loaded = self.run(load(parent, private, public)).and_then(|n| parse_load(&self.answer[..n]));
+        self.flush(parent);
+        let object = loaded?;
+        let r = self.session(false, mask, nonce).and_then(|session| {
+            let r = self.run(unseal(object, session)).and_then(|n| {
+                let s = parse_unseal(&self.answer[..n])?;
+                secret.get_mut(..s.len()).ok_or(Error::TooLarge)?.copy_from_slice(s);
+                Ok(s.len())
+            });
+            // The session ended with a command that used it; one that was
+            // refused left it.
+            if r.is_err() {
+                self.flush(session);
+            }
+            r
+        });
+        self.flush(object);
+        crate::blake2s::zero(&mut self.answer);
+        r
+    }
+}

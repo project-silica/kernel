@@ -267,3 +267,27 @@ pub const MEM_MMIO: u32 = 11;
 pub const MEM_MMIO_PORT: u32 = 12;
 /// EFI_MEMORY_RUNTIME: the firmware keeps the range for its runtime services.
 pub const MEMORY_RUNTIME: u64 = 1 << 63;
+
+/// EFI_TCG2_PROTOCOL_GUID.
+pub const TCG2: Guid = Guid(0x607F_766C, 0x7455, 0x42BE, [0x93, 0x0B, 0xE4, 0xD7, 0x6D, 0xB2, 0x72, 0x0F]);
+
+/// EFI_TCG2_PROTOCOL (TCG EFI Protocol Specification, family 2.0, section
+/// 6): the firmware's way to the machine's TPM while boot services run.
+#[repr(C)]
+pub struct Tcg2 {
+    /// GetCapability(This, ProtocolCapability).
+    pub get_capability: unsafe extern "efiapi" fn(*mut Tcg2, *mut u8) -> Status,
+    get_event_log: usize,
+    /// HashLogExtendEvent(This, Flags, DataToHash, DataToHashLen, Event):
+    /// the data is hashed into the event's PCR in every active bank and
+    /// the event added to the log.
+    pub hash_log_extend_event: unsafe extern "efiapi" fn(*mut Tcg2, u64, u64, u64, *const u8) -> Status,
+    /// SubmitCommand(This, InputSize, Input, OutputSize, Output): one TPM
+    /// command, its answer.
+    pub submit_command: unsafe extern "efiapi" fn(*mut Tcg2, u32, *const u8, u32, *mut u8) -> Status,
+}
+
+/// EFI_TCG2_BOOT_HASH_ALG_SHA256, in a capability's active PCR banks.
+pub const TCG2_SHA256: u32 = 2;
+/// EV_IPL: what a loader measures (TCG PC Client Platform Firmware Profile).
+pub const EV_IPL: u32 = 0x0D;
