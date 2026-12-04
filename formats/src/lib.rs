@@ -10,6 +10,8 @@
 
 pub mod acpi;
 pub mod blake2s;
+pub mod boot_sig;
+pub mod ed25519;
 pub mod elf;
 pub mod font;
 pub mod ramdisk;

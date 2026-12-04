@@ -25,6 +25,7 @@ use kernel_core::boot::{BOOT_MAGIC, BOOT_VERSION, BootInfo, KERNEL_BASE, PHYS_MA
 use kernel_core::elf::{Elf, PF_W, PF_X};
 use silica_abi::root::{ENTROPY_CPU, ENTROPY_FIRMWARE};
 use silica_formats::blake2s::Blake2s;
+use silica_formats::{boot_sig, ed25519};
 
 const PAGE: u64 = 4096;
 const HUGE: u64 = 2 << 20;
@@ -504,6 +505,64 @@ const MAP_BYTES: u64 = 256 * 1024;
 /// the 64 MiB block above stays whole for a service that needs it.
 const CRASH_AT: [u64; 3] = [0x0300_0000, 0x0380_0000, 0x03C0_0000];
 
+/// Verified boot: verify `SILICA\BOOT.SIG` (Ed25519 over BLAKE2s of kernel and
+/// ramdisk). Fails closed if the signature is invalid or if a production key is
+/// compiled in (`SILICA_BOOT_PUBKEY`) and `SILICA\BOOT.SIG` is missing.
+fn verify_boot_signature(kernel: (u64, u64), ramdisk: (u64, u64), sig_file: Option<(u64, u64)>) {
+    let compiled_key =
+        option_env!("SILICA_BOOT_PUBKEY").map(|s| boot_sig::parse_hex_pubkey(s).unwrap_or_else(|| fail("SILICA_BOOT_PUBKEY is malformed")));
+    let Some((sig_ptr, sig_len)) = sig_file else {
+        if compiled_key.is_some() {
+            fail("SILICA\\BOOT.SIG missing");
+        }
+        return;
+    };
+    let pubkey = compiled_key.unwrap_or_else(|| ed25519::public_key(&boot_sig::DEV_SEED));
+    // SAFETY: `kernel` was read into `kernel.1` loader pages above and is immutable.
+    let kbytes = unsafe { core::slice::from_raw_parts(kernel.0 as *const u8, kernel.1 as usize) };
+    let rbytes = if ramdisk.1 == 0 {
+        &[][..]
+    } else {
+        // SAFETY: `ramdisk` was read into `ramdisk.1` loader pages above and is immutable.
+        unsafe { core::slice::from_raw_parts(ramdisk.0 as *const u8, ramdisk.1 as usize) }
+    };
+    // SAFETY: `sig_file` was read into `sig_len` loader pages above and is immutable.
+    let sbytes = unsafe { core::slice::from_raw_parts(sig_ptr as *const u8, sig_len as usize) };
+    if !boot_sig::verify(&pubkey, kbytes, rbytes, sbytes) {
+        fail("boot signature invalid");
+    }
+}
+
+/// Measured boot: extend TPM 2.0 PCRs via `EFI_TCG2_PROTOCOL` when present.
+/// PCR 8 = kernel, PCR 9 = ramdisk, PCR 10 = cmdline.
+fn measure_boot(boot: &Boot, kernel: (u64, u64), ramdisk: (u64, u64), cmdline: (u64, u64)) {
+    let Some(tcg2) = boot.locate::<efi::Tcg2>(&efi::TCG2) else {
+        return;
+    };
+    let extend = |pcr: u32, data: (u64, u64), label: &[u8]| {
+        if data.1 == 0 {
+            return;
+        }
+        // EFI_TCG2_EVENT (packed): u32 Size, u32 HeaderSize(14), u16 HeaderVersion(1),
+        // u32 PCRIndex, u32 EventType, followed by `label`.
+        let mut buf = [0u8; 64];
+        let n = label.len().min(buf.len() - 18);
+        let total = (18 + n) as u32;
+        buf[0..4].copy_from_slice(&total.to_le_bytes());
+        buf[4..8].copy_from_slice(&14u32.to_le_bytes());
+        buf[8..10].copy_from_slice(&1u16.to_le_bytes());
+        buf[10..14].copy_from_slice(&pcr.to_le_bytes());
+        buf[14..18].copy_from_slice(&efi::EV_IPL.to_le_bytes());
+        buf[18..18 + n].copy_from_slice(&label[..n]);
+        // SAFETY: `tcg2` is a valid EFI_TCG2_PROTOCOL pointer while boot services run;
+        // `data.0..data.0+data.1` and `buf` are valid for the duration of the call.
+        let _ = unsafe { ((*tcg2).hash_log_extend_event)(tcg2, 0, data.0, data.1, buf.as_ptr()) };
+    };
+    extend(8, kernel, b"silica:kernel");
+    extend(9, ramdisk, b"silica:ramdisk");
+    extend(10, cmdline, b"silica:cmdline");
+}
+
 /// UEFI image entry point.
 // SAFETY: `efi_main` is the entry symbol the UEFI target's linker expects;
 // only the firmware calls it.
@@ -542,6 +601,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *const efi::SystemTable)
     }
     let (kfile, klen) = boot.read(root, "SILICA\\KERNEL.ELF", efi::MEM_LOADER_DATA).unwrap_or_else(|| fail("SILICA\\KERNEL.ELF not found"));
     let ramdisk = boot.read(root, "SILICA\\RAMDISK.IMG", efi::MEM_LOADER_DATA).unwrap_or((0, 0));
+    let boot_sig_file = boot.read(root, "SILICA\\BOOT.SIG", efi::MEM_LOADER_DATA);
     let t_files = arch::counter();
     // Refused here, once the command line said whether a harness hears the
     // status (the loader is built for plain x86-64 and Armv8.0, so reading
@@ -552,6 +612,12 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *const efi::SystemTable)
         print(", which Silica requires\r\n");
         stop()
     }
+    // Verified boot: check Ed25519 signature over KERNEL.ELF + RAMDISK.IMG
+    // whenever SILICA\BOOT.SIG is present or a production key is compiled in.
+    verify_boot_signature((kfile, klen), ramdisk, boot_sig_file);
+    // Measured boot: extend TPM2 PCRs 8 (kernel), 9 (ramdisk), 10 (cmdline)
+    // via EFI_TCG2_PROTOCOL when the firmware exposes a TPM 2.0 device.
+    measure_boot(&boot, (kfile, klen), ramdisk, cmdline);
 
     // Entropy and time, while the firmware can still be asked.
     let (seed, entropy_sources) = gather_entropy(&boot);

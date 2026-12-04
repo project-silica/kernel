@@ -29,6 +29,8 @@ pub const GOP: Guid = Guid(0x9042_A9DE, 0x23DC, 0x4A38, [0x96, 0xFB, 0x7A, 0xDE,
 pub const RNG: Guid = Guid(0x3152_BCA5, 0xEADE, 0x433D, [0x86, 0x2E, 0xC0, 0x1C, 0xDC, 0x29, 0x1F, 0x44]);
 /// EFI_ACPI_20_TABLE_GUID.
 pub const ACPI2: Guid = Guid(0x8868_E871, 0xE4F1, 0x11D3, [0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81]);
+/// EFI_TCG2_PROTOCOL_GUID (TCG EFI Protocol Specification 2.0).
+pub const TCG2: Guid = Guid(0x607F_766C, 0x7455, 0x42BE, [0x93, 0x0B, 0xE4, 0xD7, 0x6D, 0xB2, 0x72, 0x0F]);
 
 /// EFI_SYSTEM_TABLE.
 #[repr(C)]
@@ -230,6 +232,18 @@ pub struct Rng {
     /// GetRNG(This, Algorithm, ValueLength, Value).
     pub get_rng: unsafe extern "efiapi" fn(*mut Rng, *const Guid, usize, *mut u8) -> Status,
 }
+
+/// EFI_TCG2_PROTOCOL (up to HashLogExtendEvent).
+#[repr(C)]
+pub struct Tcg2 {
+    get_capability: usize,
+    get_event_log: usize,
+    /// HashLogExtendEvent(This, Flags, DataToHash, DataToHashLen, EfiTcgEvent).
+    pub hash_log_extend_event: unsafe extern "efiapi" fn(*mut Tcg2, u64, u64, u64, *const u8) -> Status,
+}
+
+/// EV_IPL: Initial Program Loader event type for measured boot.
+pub const EV_IPL: u32 = 0x0000_000D;
 
 /// EfiConventionalMemory and the types free after ExitBootServices.
 pub const MEM_LOADER_CODE: u32 = 1;
