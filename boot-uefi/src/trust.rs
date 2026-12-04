@@ -29,7 +29,7 @@ use silica_formats::blake2s::{Blake2s, zero};
 use silica_formats::{bootsig, tpm2};
 
 /// The public keys of whoever may sign what this loader boots (`build.rs`).
-static KEYS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/boot.keys"));
+pub static KEYS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/boot.keys"));
 
 /// The PCRs the machine's secret is sealed to.
 const SEALED_TO: u32 = 1 << 4 | 1 << 7 | 1 << 11;
@@ -98,12 +98,18 @@ fn set(rt: *const efi::RuntimeServices, name: &[u16], data: &[u8]) -> bool {
 /// statement of exactly `kernel`, `archive` and `cmdline`; and the
 /// statement. Anything else ends the boot, with the reason.
 pub fn verify<'a>(file: &'a [u8], kernel: &[u8], archive: &[u8], cmdline: &[u8]) -> (u64, &'a [u8]) {
+    check(file, kernel, archive, cmdline).unwrap_or_else(|why| fail(why))
+}
+
+/// [`verify`], saying why instead of stopping: for a system slot, whose
+/// refusal leaves the other one to boot.
+pub fn check<'a>(file: &'a [u8], kernel: &[u8], archive: &[u8], cmdline: &[u8]) -> Result<(u64, &'a [u8]), &'static str> {
     let Ok(keys) = <&[u8; bootsig::KEYS]>::try_from(KEYS) else {
-        fail("this loader was built without keys, and boots nothing");
+        return Err("this loader was built without keys, and boots nothing");
     };
     match bootsig::verify(keys, file, kernel, archive, cmdline) {
-        Ok(epoch) => (epoch, &file[..bootsig::STATEMENT]),
-        Err(e) => fail(e.text()),
+        Ok(epoch) => Ok((epoch, &file[..bootsig::STATEMENT])),
+        Err(e) => Err(e.text()),
     }
 }
 
@@ -112,27 +118,40 @@ pub fn verify<'a>(file: &'a [u8], kernel: &[u8], archive: &[u8], cmdline: &[u8])
 /// keep nothing: the signature still stands, and a machine whose variable
 /// store fails must still start.
 pub fn not_before(rt: *const efi::RuntimeServices, epoch: u64) {
+    if too_old(rt, epoch) {
+        crate::stop()
+    }
+    keep_epoch(rt, epoch);
+}
+
+/// Whether `epoch` is below the highest this machine has booted (said).
+pub fn too_old(rt: *const efi::RuntimeServices, epoch: u64) -> bool {
     let mut kept = [0u8; 8];
     match get(rt, &EPOCH, &mut kept) {
-        Kept::Ours(8) => {
-            let kept = u64::from_le_bytes(kept);
-            if epoch < kept {
-                print("ERROR: loader: this image is of epoch ");
-                print_u64(epoch);
-                print(", and this machine has booted epoch ");
-                print_u64(kept);
-                print(": an image that old is not booted again\r\n");
-                crate::stop()
-            }
-            if epoch == kept {
-                return;
-            }
+        Kept::Ours(8) if epoch < u64::from_le_bytes(kept) => {
+            print("ERROR: loader: this image is of epoch ");
+            print_u64(epoch);
+            print(", and this machine has booted epoch ");
+            print_u64(u64::from_le_bytes(kept));
+            print(": an image that old is not booted again\r\n");
+            true
         }
+        _ => false,
+    }
+}
+
+/// Keep `epoch` as the highest this machine has booted, when it is higher
+/// than what is kept. Not done for a system slot on trial: a trial that
+/// never comes up leaves the machine able to boot the one before it.
+pub fn keep_epoch(rt: *const efi::RuntimeServices, epoch: u64) {
+    let mut kept = [0u8; 8];
+    match get(rt, &EPOCH, &mut kept) {
+        Kept::Ours(8) if epoch <= u64::from_le_bytes(kept) => return,
         Kept::Unreadable => {
             print("WARNING: loader: the firmware could not say which epoch this machine has booted\r\n");
             return;
         }
-        Kept::Ours(_) | Kept::Other | Kept::Nothing => {}
+        _ => {}
     }
     // Epoch 0 is where every machine starts: nothing to keep.
     if epoch != 0 && !set(rt, &EPOCH, &epoch.to_le_bytes()) {
