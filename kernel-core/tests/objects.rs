@@ -5,7 +5,7 @@ use kernel_core::elf::Elf;
 use kernel_core::hal::Hal as _;
 use kernel_core::thread::{INACTIVE, RECEIVING, REPLY, RUNNABLE, SENDING};
 use silica_abi::root::*;
-use silica_abi::{Error, FAULT_LABEL, FAULT_RESUME, Fault, KEEP, MsgInfo, NONBLOCK, ObjectType as T, Rights, Syscall as S};
+use silica_abi::{Error, FAULT_LABEL, FAULT_RESUME, Fault, KEEP, MsgInfo, NONBLOCK, ObjectType as T, Rights, SAME, Syscall as S};
 use support::*;
 
 const FREE: u64 = 2000; // first slot the tests use
@@ -2226,4 +2226,45 @@ fn inspect_says_whether_derived_capabilities_exist() {
     m.ok(S::CapDelete, [FREE + 2, 0, 0, 0, 0, 0]);
     assert!(!derived(&m, FREE), "every derived capability is gone");
     assert!(!derived(&m, FREE + 3));
+}
+
+#[test]
+fn a_thread_made_by_a_program_reports_its_faults_where_the_program_does() {
+    let m = Machine::new(16);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Endpoint, 0, FREE, 1);
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 1, FREE, 15, 5, 0]);
+    // `t`, the program's first thread, faults to FREE + 1 (badge 5); the
+    // program holds nothing it could fault to itself once that copy goes.
+    let t = m.spawn(ut, FREE + 2);
+    m.ok(S::ThreadConfigure, [FREE + 2, KEEP, KEEP, FREE + 1, KEEP, 0]);
+    m.ok(S::CapDelete, [FREE + 1, 0, 0, 0, 0, 0]);
+    m.retype(ut, T::Thread, 0, FREE + 3, 1);
+    // `t` gives its new thread its own fault endpoint, CapSpace and
+    // address space; a thread given its own keeps it.
+    let r = m.sys_as(t, S::ThreadConfigure, [FREE + 3, SAME, SAME, SAME, KEEP, 0]);
+    assert_eq!(r.status, 0);
+    assert_eq!(m.sys_as(t, S::ThreadConfigure, [FREE + 2, KEEP, KEEP, SAME, KEEP, 0]).status, 0);
+    let u = m.cap(FREE + 3).unwrap().obj;
+    let (ut_view, tv) = (m.k.thread_view(u), m.k.thread_view(t));
+    for i in 0..3 {
+        assert_eq!(m.k.view(ut_view.slots[i]).map(|v| v.cap), m.k.view(tv.slots[i]).map(|v| v.cap), "field {i}");
+    }
+    // Only `u` and the root take turns from here.
+    m.ok(S::ThreadControl, [FREE + 2, 0, 0, 0, 0, 0]);
+    m.ok(S::ThreadControl, [FREE + 3, 2, silica_abi::root::SLOT_CONTEXT, 0, 0, 0]);
+    m.ok(S::ThreadStart, [FREE + 3, 0x40_0000, 0, 0, 1, 0]);
+    while m.k.current() != u {
+        m.sys(S::Yield, [0; 6]);
+    }
+    m.k.fault(Fault::Page, 0xdead_b000, 6);
+    m.k.schedule();
+    let r = m.sys(S::Recv, [FREE, 0, 0, 0, 0, 0]);
+    assert!(!r.blocked);
+    let info = MsgInfo(m.arg(m.root, 1));
+    assert_eq!((m.arg(m.root, 0), info.label()), (5, FAULT_LABEL + Fault::Page as u64), "the program's badge");
+    // The root task has no fault endpoint: its own is nothing, and SAME
+    // clears the field.
+    m.ok(S::ThreadConfigure, [FREE + 3, KEEP, KEEP, SAME, KEEP, 0]);
+    assert_eq!(m.k.view(m.k.thread_view(u).slots[2]).map(|v| v.cap), None);
 }

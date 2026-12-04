@@ -61,3 +61,97 @@ core::arch::global_asm!(
     "call silica_main",
     "ud2",
 );
+
+// The thread block (`crate::block`): the thread pointer is the FS base,
+// which the kernel keeps for each thread and the thread sets itself
+// (WRFSBASE, which the kernel enables on every processor that has it, as
+// every one the user target's x86-64-v3 names does). Its word 0 is the
+// pointer itself, as the ELF TLS ABI has it (variant II: thread-local data
+// ends there), and the block's words follow it.
+
+/// Where block word `i` is, from the thread pointer.
+pub const BLOCK_WORD: [isize; 2] = [8, 16];
+/// Bytes of the block below and from the thread pointer.
+pub const BLOCK_BELOW: usize = 0;
+pub const BLOCK_ABOVE: usize = 24;
+
+/// The calling thread's thread pointer (0: none yet).
+pub fn thread_pointer() -> usize {
+    let tp: usize;
+    // SAFETY: reading the FS base changes nothing.
+    unsafe { asm!("rdfsbase {}", out(reg) tp, options(nomem, nostack, preserves_flags)) }
+    tp
+}
+
+/// Set the calling thread's thread pointer.
+///
+/// # Safety
+/// `tp` must be a block `block_init` wrote, which stays while the thread
+/// runs, with the thread-local data the thread's code expects below it.
+pub unsafe fn set_thread_pointer(tp: usize) {
+    // SAFETY: the caller vouches for the block; an address WRFSBASE does
+    // not accept (not canonical) faults the thread, nothing else.
+    unsafe { asm!("wrfsbase {}", in(reg) tp, options(nostack, preserves_flags)) }
+}
+
+/// Write a block at `tp` (the pointer itself first, then the words).
+///
+/// # Safety
+/// `tp .. tp + BLOCK_ABOVE` must be memory the caller owns.
+pub unsafe fn block_init(tp: usize, words: [usize; 2]) {
+    let p = tp as *mut usize;
+    // SAFETY: the caller owns the block's bytes.
+    unsafe {
+        p.write(tp);
+        for (w, at) in words.iter().zip(BLOCK_WORD) {
+            p.byte_offset(at).write(*w);
+        }
+    }
+}
+
+/// Block word `i` of the calling thread.
+pub fn block_word(i: usize) -> usize {
+    let v: usize;
+    // SAFETY: a read through the FS base, of the block every thread of a
+    // program has from its start (`silica_rt` sets it before anything
+    // reads it); `i` is 0 or 1 (the match), inside the block.
+    unsafe {
+        match i {
+            0 => asm!("mov {}, qword ptr fs:[8]", out(reg) v, options(nostack, readonly, preserves_flags)),
+            _ => asm!("mov {}, qword ptr fs:[16]", out(reg) v, options(nostack, readonly, preserves_flags)),
+        }
+    }
+    v
+}
+
+// A thread a program starts (`crate::thread_start` at this code): its first
+// argument is a record of three words at its stack's top: the thread
+// pointer, the function and its argument. The thread sets its pointer and
+// calls the function, which never returns.
+#[cfg(target_os = "silica")]
+core::arch::global_asm!(
+    ".section .text.silica_thread_entry, \"ax\"",
+    ".global silica_thread_entry",
+    "silica_thread_entry:",
+    "xor ebp, ebp",
+    "mov rax, [rdi]",
+    "wrfsbase rax",
+    "mov rax, [rdi + 8]",
+    "mov rdi, [rdi + 16]",
+    "and rsp, -16",
+    "call rax",
+    "ud2",
+);
+
+/// Where a thread a program starts begins (`silica_thread_entry`).
+#[cfg(target_os = "silica")]
+pub fn thread_entry() -> usize {
+    unsafe extern "C" {
+        fn silica_thread_entry();
+    }
+    silica_thread_entry as *const () as usize
+}
+#[cfg(not(target_os = "silica"))]
+pub fn thread_entry() -> usize {
+    0
+}

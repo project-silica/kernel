@@ -105,7 +105,7 @@ pub enum Syscall {
     Unmap = 11,
     /// `a0` thread (write), `a1` CapSpace, `a2` address space, `a3` fault
     /// endpoint, `a4` IPC buffer frame. [`KEEP`] leaves a field unchanged, 0
-    /// clears it. Each capability must carry the use the thread makes of
+    /// clears it, [`SAME`] gives the thread the calling thread's own. Each capability must carry the use the thread makes of
     /// it: read and write on the CapSpace, the address space and the IPC
     /// buffer (running in them is full use of their slots and mappings),
     /// write on the fault endpoint (faults are sent through it); `NoRights`
@@ -403,6 +403,12 @@ pub const THREAD_THROTTLED: u64 = 5;
 pub const LISTEN_SHIFT: u32 = 32;
 /// `ThreadConfigure`: leave this field as it is.
 pub const KEEP: u64 = u64::MAX;
+/// `ThreadConfigure`: give the thread what the calling thread has in this
+/// field (its capability, badge and rights, or nothing). How a program's
+/// threads report their faults where its first one does, through an
+/// endpoint the program does not hold: it cannot send what looks like a
+/// fault, and cannot choose where its threads' faults go.
+pub const SAME: u64 = u64::MAX - 1;
 /// `Send`: flag in `a0` asking not to block.
 pub const NONBLOCK: u64 = 1 << 63;
 /// `Call`: the call's time limit, in microseconds, is in `a0` from this
