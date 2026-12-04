@@ -41,7 +41,9 @@ mod mldsa_tests {
             openssl(&["pkey", "-in", &p("k.pem"), "-pubout", "-outform", "DER", "-out", &p("pub.der")]);
             let der = std::fs::read(p("pub.der")).unwrap();
             let key: [u8; mldsa::PUBLIC_KEY] = der[der.len() - mldsa::PUBLIC_KEY..].try_into().unwrap();
-            let msg: Vec<u8> = (0..(round as usize * 977)).map(|i| (i * 31 + round as usize) as u8).collect();
+            // Never empty: OpenSSL 3.5's pkeyutl cannot sign an empty file
+            // ("Could not allocate 0 bytes for oneshot sign/verify buffer").
+            let msg: Vec<u8> = (0..(1 + round as usize * 977)).map(|i| (i * 31 + round as usize) as u8).collect();
             std::fs::write(p("msg"), &msg).unwrap();
             let ctx = ["", "silica boot v2", "c"][round as usize % 3];
             let hexctx: std::string::String = ctx.bytes().map(|b| std::format!("{b:02x}")).collect();
@@ -86,10 +88,13 @@ mod mldsa_sign_tests {
         }
         let dir = std::env::temp_dir().join(std::format!("mldsa-sign-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // The empty message, here alone (OpenSSL 3.5's tool does not take one).
+        let empty = sign::sign(&[1; 32], b"", &[]).unwrap();
+        assert!(mldsa::verify(&sign::public_key(&[1; 32]), b"", &[b""], &empty));
         for round in 0..8u8 {
             let seed = [round.wrapping_mul(37) ^ 0x5c; 32];
             let key = sign::public_key(&seed);
-            let msg: std::vec::Vec<u8> = (0..(round as usize * 301)).map(|i| (i * 7) as u8).collect();
+            let msg: std::vec::Vec<u8> = (0..(1 + round as usize * 301)).map(|i| (i * 7) as u8).collect();
             let ctx: &[u8] = if round % 2 == 0 { b"silica boot v2" } else { b"" };
             let sig = sign::sign(&seed, ctx, &[&msg]).unwrap();
             assert_eq!(sig, sign::sign(&seed, ctx, &[&msg]).unwrap());
@@ -197,7 +202,7 @@ mod ed25519_tests {
         let p = |n: &str| String::from(dir.join(n).to_str().unwrap());
         let run = |args: &[&str]| Command::new("openssl").args(args).output().unwrap().status.success();
         for round in 0..16u8 {
-            let msg: Vec<u8> = (0..(round as usize * 131)).map(|i| (i * 13 + 1) as u8).collect();
+            let msg: Vec<u8> = (0..(1 + round as usize * 131)).map(|i| (i * 13 + 1) as u8).collect();
             std::fs::write(p("msg"), &msg).unwrap();
             // Theirs, verified here.
             assert!(run(&["genpkey", "-algorithm", "ED25519", "-out", &p("k.pem")]));
