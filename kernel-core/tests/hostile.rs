@@ -888,6 +888,58 @@ fn a_flood_beside_idle_processors_pays_the_whole_time_it_holds_every_lock() {
     );
 }
 
+/// One entry that held every lock for long (another processor slow to let
+/// go of its own: a virtual processor the host was not running) leaves its
+/// context owing many times its burst. The context waits until what it
+/// owes has come back at its share's rate, once: before, each wait earned
+/// one burst at most and the rest of the time waited was forgotten, so the
+/// call was held back again and again, each time for what was still owed
+/// (an entry of 200 ms on eight processors kept its program waiting five
+/// minutes, not sixteen seconds; `systest` on a busy host, 2026-12-04).
+#[test]
+fn a_context_that_owes_many_bursts_waits_for_them_once() {
+    use kernel_core::smp::{GLOBAL_BURST_NS, GLOBAL_SHARE};
+    use kernel_core::thread::THROTTLED;
+    use silica_abi::{SCHED_DEFAULT_WEIGHT, SCHED_FAIR};
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
+    let (ut, _) = m.big_untyped();
+    m.spawn(ut, FREE + 20);
+    m.move_to(FREE + 20, 1);
+    m.settle(1);
+    m.on(0);
+    m.retype(ut, T::SchedContext, 0, FREE, 1);
+    m.ok(S::SchedConfigure, [FREE, SCHED_FAIR, SCHED_DEFAULT_WEIGHT, 0, 0, SLOT_SCHED]);
+    let slow = m.spawn(ut, FREE + 2);
+    m.ok(S::ThreadControl, [FREE + 2, 2, FREE, 0, 0, 0]);
+    m.retype(ut, T::Endpoint, 0, FREE + 4, 1);
+    // One call that takes every lock, each reading of the clock during it
+    // eight bursts later than the last.
+    let step = 8 * GLOBAL_BURST_NS;
+    let before = m.k.hal.now.get();
+    m.k.hal.now_step.set(step);
+    let r = m.sys_as(slow, S::CapCopy, [SLOT_CAPSPACE, FREE + 5, FREE + 4, 15, 0, 0]);
+    m.k.hal.now_step.set(0);
+    assert!(!r.blocked && r.status == 0, "{:?}", Error::result(r.status));
+    let held = m.k.hal.now.get() - before;
+    // Its next is held back.
+    let r = m.sys_as(slow, S::CapDelete, [FREE + 5, 0, 0, 0, 0, 0]);
+    assert!(r.blocked && m.k.thread_view(slow).state == THROTTLED, "a context owing {} us was not held back", held / 1000);
+    // What it owes is at most the time the clock moved, and comes back in
+    // that time over its share of two processors.
+    let from = m.k.hal.now.get();
+    m.k.hal.now.set(from + held * 1000 * 2 / GLOBAL_SHARE + 1);
+    m.tick();
+    assert_eq!(m.k.thread_view(slow).state, RUNNABLE);
+    let r = m.sys_as(slow, S::CapDelete, [FREE + 5, 0, 0, 0, 0, 0]);
+    assert!(
+        !r.blocked && r.status == 0,
+        "a context that owed {} us and waited {} ms for all of it was held back again",
+        held / 1000,
+        (m.k.hal.now.get() - from) / 1_000_000
+    );
+    m.k.check_runqueues().unwrap();
+}
+
 /// Binding takes a thread to its context's processor (the context's
 /// capability is the authority to), fair or reserved, and a context with
 /// threads bound keeps its processor. When a context's last capability
