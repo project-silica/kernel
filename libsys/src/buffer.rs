@@ -89,6 +89,15 @@ impl IpcBuffer {
         unsafe { self.at(IPC_RECV + i * 8).write_volatile(slot) }
     }
 
+    /// The slot capability number `i` of a received message goes to (as
+    /// [`IpcBuffer::accept`] set it; the kernel only reads it). Each thread
+    /// has its buffer, so this is the thread's own record of its slots.
+    pub fn accepted(&self, i: usize) -> u64 {
+        assert!(i < MsgInfo::MAX_CAPS);
+        // SAFETY: as for `word`.
+        unsafe { self.at(IPC_RECV + i * 8).read_volatile() }
+    }
+
     /// Kernel-written object types of the capabilities received in the last
     /// message: byte `i` (`0..4`) holds `ObjectType as u8`.
     pub fn received_types(&self) -> u64 {

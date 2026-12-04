@@ -6,7 +6,7 @@ use crate::mem::{Paddr, Phys};
 use crate::smp::Held;
 use crate::thread::{INACTIVE, IPC_CALL, IPC_GRANT, RUNNABLE, Thread};
 use core::cell::Cell;
-use silica_abi::{CALL_SLOT, CALL_TIMEOUT_SHIFT, Error, KEEP, MsgInfo, NONBLOCK, ObjectType, PAGE_BITS, Rights, Syscall};
+use silica_abi::{CALL_SLOT, CALL_TIMEOUT_SHIFT, Error, KEEP, MsgInfo, NONBLOCK, ObjectType, PAGE_BITS, Rights, SAME, Syscall};
 
 /// How a syscall handler finished.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -721,9 +721,16 @@ impl<H: Hal> Kernel<H> {
                 let need = [rw, rw, Rights::WRITE, rw];
                 // Validate everything before changing anything.
                 let mut src = [0; 4];
+                let mine = Thread::embedded_slots(t);
                 for i in 0..4 {
                     let arg = a[i + 1];
                     if arg == KEEP || arg == 0 {
+                        continue;
+                    }
+                    // The caller's own: allowed for what it is, as it was
+                    // when the caller was given it.
+                    if arg == SAME {
+                        src[i] = mine[i];
                         continue;
                     }
                     let (s, cap) = self.ccap(t, arg, want[i], need[i])?;
@@ -745,7 +752,8 @@ impl<H: Hal> Kernel<H> {
                 }
                 let slots = Thread::embedded_slots(th.obj);
                 for i in 0..4 {
-                    if a[i + 1] == KEEP {
+                    // A thread given its own keeps it.
+                    if a[i + 1] == KEEP || (a[i + 1] == SAME && th.obj == t) {
                         continue;
                     }
                     self.delete(slots[i]);
