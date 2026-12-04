@@ -1211,12 +1211,19 @@ static ROUNDS: AtomicU64 = AtomicU64::new(0);
 static UNDERWAY: AtomicU64 = AtomicU64::new(0);
 static LOST: AtomicU64 = AtomicU64::new(0);
 static RETRIES: AtomicU64 = AtomicU64::new(0);
+/// Whether the clients may stop once they have made their round trips:
+/// not while the revoker still has revokes to make. The test asks for a
+/// number of revokes during the run, and how many fit beside a fixed
+/// number of round trips was up to how the host scheduled the processors
+/// (a busy host starved the revoker's and the test failed with nothing
+/// wrong: `tools/test.sh --full`, twice on 2026-12-04).
+static ENOUGH: AtomicU64 = AtomicU64::new(1);
 
 extern "C" fn stress_client(arg: u64) -> ! {
     let ep = Cap(SHARED[3].load(SeqCst));
     let want = arg & 0xFFFF_FFFF;
     let (mut done, mut told) = (0u64, 0u64);
-    while done < want {
+    while done < want || ENOUGH.load(SeqCst) == 0 {
         // Round trips done, told every 1024 (a retry is not one).
         if done % 1024 == 0 && done > 0 && done != told {
             UNDERWAY.fetch_add(1024, SeqCst);
@@ -1280,6 +1287,7 @@ fn smp_stress(rounds: u64, revoke: bool) -> T {
     UNDERWAY.store(0, SeqCst);
     LOST.store(0, SeqCst);
     RETRIES.store(0, SeqCst);
+    ENOUGH.store(u64::from(!revoke), SeqCst);
     // Server and client share processor 1 (the fast, local path); a second
     // client calls from processor 2 (the cross-processor path).
     let threads = [
@@ -1311,6 +1319,9 @@ fn smp_stress(rounds: u64, revoke: bool) -> T {
             unsafe { cap_delete(Cap(lent)) }.map_err(|_| "revoke")?;
             cap_derive(SPACE, lent, master, Rights::ALL, 0).map_err(|_| "grant again")?;
             revokes += 1;
+            if revokes >= 1000 {
+                ENOUGH.store(1, SeqCst);
+            }
             // A revoke fails the calls in flight through the capability
             // (spec/ARCHITECTURE.md section 6, IPC). Revoking again before
             // any call could finish would starve the clients by design, so
@@ -1335,7 +1346,7 @@ fn smp_stress(rounds: u64, revoke: bool) -> T {
         return Err("fewer than 100 calls were cut off by a revoke: the abort path was not exercised");
     }
     if revoke {
-        println!("smp_revoke: {total} round trips, {revokes} revokes, {} calls cut off and retried", RETRIES.load(SeqCst));
+        println!("smp_revoke: {} round trips, {revokes} revokes, {} calls cut off and retried", ROUNDS.load(SeqCst), RETRIES.load(SeqCst));
     }
     Ok(())
 }
