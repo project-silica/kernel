@@ -611,20 +611,29 @@ impl<H: Hal> Kernel<H> {
     fn global_share(&self, me: &Cpu, sc: &crate::sched::SchedCtx, now: u64) -> Option<u64> {
         let n = self.ncpu() as u128;
         // A context never charged starts with the burst; configuring it
-        // again does not refill it.
+        // again does not refill it. What is in hand never exceeds the
+        // burst; what was earned while it owed is all counted against the
+        // debt (capped as well, a wait earned one burst and the rest of it
+        // was forgotten: a context owing k bursts waited for k, then k - 1,
+        // and so on, k^2 / 2 of them).
         let earned = if sc.global_at.get() == 0 {
-            GLOBAL_BURST_NS as u128
+            GLOBAL_BURST_NS as i128
         } else {
-            (now.saturating_sub(sc.global_at.get()) as u128 * GLOBAL_SHARE as u128 / (1000 * n)).min(GLOBAL_BURST_NS as u128)
+            (now.saturating_sub(sc.global_at.get()) as u128 * GLOBAL_SHARE as u128 / (1000 * n)) as i128
         };
-        let budget = (sc.global_budget.get() + earned as i64).min(GLOBAL_BURST_NS as i64);
+        let budget = (sc.global_budget.get() as i128 + earned).min(GLOBAL_BURST_NS as i128) as i64;
         sc.global_at.set(now);
         sc.global_budget.set(budget);
         if budget > 0 {
             me.global_from.set(now);
             return None;
         }
-        Some(((-budget) as u128 * 1000 * n / GLOBAL_SHARE as u128) as u64 + 1)
+        // Until one nanosecond is in hand, the division rounded up: a wait
+        // of exactly this long leaves the context let through (rounded
+        // down it could leave it owing nothing and having nothing, to wait
+        // a nanosecond at a time, each earning none).
+        let owed = 1 - budget as i128;
+        Some((owed as u128 * 1000 * n).div_ceil(GLOBAL_SHARE as u128).min(u64::MAX as u128) as u64)
     }
 
     #[cold]
