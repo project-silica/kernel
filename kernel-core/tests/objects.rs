@@ -5,7 +5,7 @@ use kernel_core::elf::Elf;
 use kernel_core::hal::Hal as _;
 use kernel_core::thread::{INACTIVE, RECEIVING, REPLY, RUNNABLE, SENDING};
 use silica_abi::root::*;
-use silica_abi::{Error, FAULT_LABEL, FAULT_RESUME, Fault, KEEP, MsgInfo, NONBLOCK, ObjectType as T, Rights, Syscall as S};
+use silica_abi::{Error, FAULT_LABEL, FAULT_RESUME, Fault, KEEP, MsgInfo, NONBLOCK, ObjectType as T, Rights, SAME, Syscall as S};
 use support::*;
 
 const FREE: u64 = 2000; // first slot the tests use
@@ -350,9 +350,9 @@ fn call_and_reply_carry_message_badge_and_buffer_words() {
     m.sys(S::Call, [FREE, MsgInfo::new(1, 10).0, 1, 2, 3, 4]);
     assert_eq!(MsgInfo(m.arg(t, 1)).words(), 4);
     // The descriptor's fields do not run into each other at their limits.
-    let full = MsgInfo::with_caps(0xABCD, 500, 4);
-    assert_eq!((full.label(), full.words(), full.caps()), (0xABCD, 500, 4));
-    assert_eq!(MsgInfo::with_caps(1, 1023, 7).words(), 500);
+    let full = MsgInfo::with_caps(0xABCD, 1000, 4);
+    assert_eq!((full.label(), full.words(), full.caps()), (0xABCD, 1000, 4));
+    assert_eq!(MsgInfo::with_caps(1, 1023, 7).words(), 1000);
     assert_eq!(MsgInfo::with_caps(1, 1023, 7).caps(), 4);
 }
 
@@ -535,11 +535,11 @@ fn thread_configure_validates_before_changing_anything() {
     let m = Machine::new(16);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::Thread, 0, FREE, 1);
-    m.retype(ut, T::Frame, 13, FREE + 1, 1);
+    m.retype(ut, T::Frame, 12, FREE + 1, 1);
     let t = m.cap(FREE).unwrap().obj;
     assert_eq!(m.err(S::ThreadConfigure, [FREE, SLOT_CAPSPACE, SLOT_THREAD, 0, 0, 0]), Error::WrongType);
     assert!(m.k.view(m.k.thread_view(t).slots[0]).is_none(), "nothing was configured");
-    assert_eq!(m.err(S::ThreadConfigure, [FREE, KEEP, KEEP, KEEP, FREE + 1, 0]), Error::BadArg, "IPC buffer is one page");
+    assert_eq!(m.err(S::ThreadConfigure, [FREE, KEEP, KEEP, KEEP, FREE + 1, 0]), Error::BadArg, "IPC buffer is two pages");
     m.ok(S::ThreadConfigure, [FREE, SLOT_CAPSPACE, SLOT_ASPACE, KEEP, SLOT_IPCBUF, 0]);
     assert_eq!(m.k.view(m.k.thread_view(t).slots[3]).unwrap().cap.ty, T::Frame);
     m.ok(S::ThreadConfigure, [FREE, 0, KEEP, KEEP, KEEP, 0]);
@@ -1091,7 +1091,7 @@ fn pair_with_buffers() -> (Machine, u64, u64, u64) {
     m.retype(ut, T::Endpoint, 0, FREE, 1);
     m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 1, FREE, 3, 0, 0]);
     let t = m.spawn(ut, FREE + 2);
-    m.retype(ut, T::Frame, 12, FREE + 3, 1);
+    m.retype(ut, T::Frame, 13, FREE + 3, 1);
     m.ok(S::ThreadConfigure, [FREE + 2, KEEP, KEEP, KEEP, FREE + 3, 0]);
     let (rb, tb) = (m.cap(SLOT_IPCBUF).unwrap().obj, m.cap(FREE + 3).unwrap().obj);
     (m, t, rb, tb)
@@ -1147,6 +1147,50 @@ fn a_message_passes_capabilities_derived_duplicated_or_moved() {
     assert!(m.sys(S::Call, [FREE + 1, 0, 0, 0, 0, 0]).blocked);
     m.sys_as(t, S::ReplyRecv, [0, MsgInfo::with_caps(2, 0, 1).0, 0, 0, 0, 0]);
     assert_eq!(MsgInfo(m.arg(m.root, 1)).caps(), 1);
+    assert!(slot(FREE + 50).is_some());
+}
+
+#[test]
+fn a_reply_mints_a_badged_narrower_capability_and_a_moved_one_is_cleared_from_the_senders_list() {
+    use silica_abi::{IPC_BADGES, IPC_CAP_MINT, IPC_CAP_MOVE, IPC_CAP_RIGHTS_SHIFT, IPC_CAPS, IPC_RECV};
+    let (m, t, rb, tb) = pair_with_buffers();
+    let slot = |i| m.k.view(m.k.slot_addr(&m.cs, i).unwrap());
+    let call = |caps: usize, entry: u64, badge: u64| {
+        poke(&m, tb, IPC_CAPS, 0, entry);
+        poke(&m, tb, IPC_BADGES, 0, badge);
+        assert!(m.sys_as(t, S::Recv, [FREE, 0, 0, 0, 0, 0]).blocked);
+        assert!(m.sys(S::Call, [FREE + 1, 0, 0, 0, 0, 0]).blocked);
+        m.sys_as(t, S::ReplyRecv, [0, MsgInfo::with_caps(2, 0, caps).0, 0, 0, 0, 0]);
+        MsgInfo(m.arg(m.root, 1)).caps()
+    };
+    // The server answers with a capability to its endpoint that only
+    // sends and passes, badged 0x55: no slot of its own, no CapCopy.
+    poke(&m, rb, IPC_RECV, 0, FREE + 50);
+    let mint = FREE | IPC_CAP_MINT << 60 | u64::from(Rights::WRITE.0 | Rights::GRANT.0) << IPC_CAP_RIGHTS_SHIFT;
+    assert_eq!(call(1, mint, 0x55), 1);
+    let got = slot(FREE + 50).unwrap();
+    assert_eq!((got.cap.ty, got.cap.badge, got.cap.rights.0), (T::Endpoint, 0x55, Rights::WRITE.0 | Rights::GRANT.0));
+    assert_eq!(got.depth, slot(FREE).unwrap().depth, "minted: beside the sender's, not under it");
+    assert_eq!(m.k.phys.read_word(tb + IPC_CAPS as u64), mint, "a minted entry stays: the sender's capability is still there");
+    // Rights are narrowed, never added; a badged capability is not badged again.
+    poke(&m, rb, IPC_RECV, 0, FREE + 51);
+    let wide = (FREE + 50) | IPC_CAP_MINT << 60 | u64::from(Rights::ALL.0) << IPC_CAP_RIGHTS_SHIFT;
+    assert_eq!(call(1, wide, 0), 1);
+    assert_eq!(slot(FREE + 51).unwrap().cap.rights.0, Rights::WRITE.0 | Rights::GRANT.0);
+    assert_eq!(slot(FREE + 51).unwrap().cap.badge, 0x55);
+    poke(&m, rb, IPC_RECV, 0, FREE + 52);
+    assert_eq!(call(1, wide, 0x66), 0, "badging a badged capability fails, as CapCopy does");
+    assert!(slot(FREE + 52).is_none());
+    // A moved capability's entry is cleared: the sender knows it went.
+    let moved = (FREE + 51) | IPC_CAP_MOVE << 60;
+    assert_eq!(call(1, moved, 0), 1);
+    assert_eq!(m.k.phys.read_word(tb + IPC_CAPS as u64), 0);
+    assert!(slot(FREE + 51).is_none() && slot(FREE + 52).is_some());
+    // One the receiver had no slot for stays, and so does its entry.
+    poke(&m, rb, IPC_RECV, 0, FREE + 52);
+    let stuck = (FREE + 50) | IPC_CAP_MOVE << 60;
+    assert_eq!(call(1, stuck, 0), 0);
+    assert_eq!(m.k.phys.read_word(tb + IPC_CAPS as u64), stuck);
     assert!(slot(FREE + 50).is_some());
 }
 
@@ -2226,4 +2270,45 @@ fn inspect_says_whether_derived_capabilities_exist() {
     m.ok(S::CapDelete, [FREE + 2, 0, 0, 0, 0, 0]);
     assert!(!derived(&m, FREE), "every derived capability is gone");
     assert!(!derived(&m, FREE + 3));
+}
+
+#[test]
+fn a_thread_made_by_a_program_reports_its_faults_where_the_program_does() {
+    let m = Machine::new(16);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Endpoint, 0, FREE, 1);
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 1, FREE, 15, 5, 0]);
+    // `t`, the program's first thread, faults to FREE + 1 (badge 5); the
+    // program holds nothing it could fault to itself once that copy goes.
+    let t = m.spawn(ut, FREE + 2);
+    m.ok(S::ThreadConfigure, [FREE + 2, KEEP, KEEP, FREE + 1, KEEP, 0]);
+    m.ok(S::CapDelete, [FREE + 1, 0, 0, 0, 0, 0]);
+    m.retype(ut, T::Thread, 0, FREE + 3, 1);
+    // `t` gives its new thread its own fault endpoint, CapSpace and
+    // address space; a thread given its own keeps it.
+    let r = m.sys_as(t, S::ThreadConfigure, [FREE + 3, SAME, SAME, SAME, KEEP, 0]);
+    assert_eq!(r.status, 0);
+    assert_eq!(m.sys_as(t, S::ThreadConfigure, [FREE + 2, KEEP, KEEP, SAME, KEEP, 0]).status, 0);
+    let u = m.cap(FREE + 3).unwrap().obj;
+    let (ut_view, tv) = (m.k.thread_view(u), m.k.thread_view(t));
+    for i in 0..3 {
+        assert_eq!(m.k.view(ut_view.slots[i]).map(|v| v.cap), m.k.view(tv.slots[i]).map(|v| v.cap), "field {i}");
+    }
+    // Only `u` and the root take turns from here.
+    m.ok(S::ThreadControl, [FREE + 2, 0, 0, 0, 0, 0]);
+    m.ok(S::ThreadControl, [FREE + 3, 2, silica_abi::root::SLOT_CONTEXT, 0, 0, 0]);
+    m.ok(S::ThreadStart, [FREE + 3, 0x40_0000, 0, 0, 1, 0]);
+    while m.k.current() != u {
+        m.sys(S::Yield, [0; 6]);
+    }
+    m.k.fault(Fault::Page, 0xdead_b000, 6);
+    m.k.schedule();
+    let r = m.sys(S::Recv, [FREE, 0, 0, 0, 0, 0]);
+    assert!(!r.blocked);
+    let info = MsgInfo(m.arg(m.root, 1));
+    assert_eq!((m.arg(m.root, 0), info.label()), (5, FAULT_LABEL + Fault::Page as u64), "the program's badge");
+    // The root task has no fault endpoint: its own is nothing, and SAME
+    // clears the field.
+    m.ok(S::ThreadConfigure, [FREE + 3, KEEP, KEEP, SAME, KEEP, 0]);
+    assert_eq!(m.k.view(m.k.thread_view(u).slots[2]).map(|v| v.cap), None);
 }

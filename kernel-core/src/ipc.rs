@@ -153,10 +153,8 @@ impl<H: Hal> Kernel<H> {
         if words > MsgInfo::REG_WORDS {
             match buffers {
                 Some((src, dst)) => {
-                    for i in MsgInfo::REG_WORDS..words {
-                        let o = (i * 8) as u64;
-                        self.phys.word(dst + o).set(self.phys.word(src + o).get());
-                    }
+                    let o = (MsgInfo::REG_WORDS * 8) as u64;
+                    self.phys.copy_words(src + o, dst + o, words - MsgInfo::REG_WORDS);
                 }
                 None => words = MsgInfo::REG_WORDS,
             }
@@ -180,7 +178,13 @@ impl<H: Hal> Kernel<H> {
                     silica_abi::IPC_CAP_DUPLICATE => self.copy(s, d, Rights::ALL, 0, true).is_ok(),
                     silica_abi::IPC_CAP_MOVE if !self.slot(s).is_empty() && self.slot(d).is_empty() => {
                         self.move_slot(s, d);
+                        self.phys.word(src + silica_abi::IPC_CAPS as u64 + o).set(0);
                         true
+                    }
+                    silica_abi::IPC_CAP_MINT => {
+                        let rights = Rights((named >> silica_abi::IPC_CAP_RIGHTS_SHIFT & 0xF) as u8);
+                        let badge = self.phys.word(src + silica_abi::IPC_BADGES as u64 + o).get();
+                        self.copy(s, d, rights, badge, true).is_ok()
                     }
                     _ => false,
                 };
@@ -753,10 +757,8 @@ impl<H: Hal> Kernel<H> {
         if words > MsgInfo::REG_WORDS
             && let (Some(src), Some(dst)) = (self.ipc_buffer(from), self.ipc_buffer(to))
         {
-            for i in MsgInfo::REG_WORDS..words {
-                let o = (i * 8) as u64;
-                self.phys.word(dst + o).set(self.phys.word(src + o).get());
-            }
+            let o = (MsgInfo::REG_WORDS * 8) as u64;
+            self.phys.copy_words(src + o, dst + o, words - MsgInfo::REG_WORDS);
         }
         tt.regs[H::SYS].set(0);
     }

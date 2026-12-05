@@ -18,14 +18,38 @@ mod arch;
 
 mod buffer;
 
+/// The thread block: what each thread of a program keeps at its thread
+/// pointer (x86_64 FS base, aarch64 TPIDR_EL0), which the processor keeps
+/// for each thread (the kernel saves it with the thread's registers) and the
+/// thread sets itself, so a thread finds its own state without asking
+/// anyone. Two words: the address of the thread's IPC buffer
+/// ([`block::IPC_BUFFER`]) and one its runtime keeps ([`block::RUNTIME`]).
+/// Where they are from the pointer is the ELF TLS ABI's: thread-local data
+/// (`#[thread_local]`, C `_Thread_local`) goes beside the block, below it
+/// on x86_64 and above its reserved bytes on aarch64.
+pub mod block {
+    pub use crate::arch::{
+        BLOCK_ABOVE, BLOCK_BELOW, BLOCK_WORD as WORD_AT, block_init as init, set_thread_pointer as set, thread_entry, thread_pointer,
+    };
+    /// The word that holds the address of the thread's IPC buffer.
+    pub const IPC_BUFFER: usize = 0;
+    /// The word the thread's runtime keeps (`silica_rt`: its thread record).
+    pub const RUNTIME: usize = 1;
+    /// Word `i` of the calling thread's block.
+    pub fn word(i: usize) -> usize {
+        crate::arch::block_word(i)
+    }
+}
+
 pub use buffer::{IpcBuffer, Pass};
 use silica_abi::NONBLOCK;
 pub use silica_abi::Syscall;
 pub use silica_abi::root;
 pub use silica_abi::{
     ASPACE_IO, ASPACE_ISOLATED, Error, FAULT_FETCH, FAULT_LABEL, FAULT_MAP, FAULT_PRESENT, FAULT_RESUME, FAULT_WRITE, Fault,
-    IRQ_ACTIVE_LOW, IRQ_LEVEL, IRQ_LINES, IRQ_MSI, KEEP, LARGE_BITS, LISTEN_SHIFT, MsgInfo, ObjectType, PAGE_BITS, Rights, SCHED_DEADLINE,
-    SCHED_DEFAULT_WEIGHT, SCHED_FAIR, SCHED_MAX_WEIGHT, THREAD_INACTIVE, THREAD_RECEIVING, THREAD_REPLY, THREAD_RUNNABLE, THREAD_SENDING,
+    IPC_BUFFER_BITS, IRQ_ACTIVE_LOW, IRQ_LEVEL, IRQ_LINES, IRQ_MSI, KEEP, LARGE_BITS, LISTEN_SHIFT, MsgInfo, ObjectType, PAGE_BITS, Rights,
+    SAME, SCHED_DEADLINE, SCHED_DEFAULT_WEIGHT, SCHED_FAIR, SCHED_MAX_WEIGHT, THREAD_INACTIVE, THREAD_RECEIVING, THREAD_REPLY,
+    THREAD_RUNNABLE, THREAD_SENDING,
 };
 
 /// Platform API level (`spec/CI_RELEASE.md` section 7).
@@ -43,6 +67,8 @@ impl Cap {
     pub const NONE: Cap = Cap(0);
     /// `thread_configure`: leave the field as it is.
     pub const KEEP: Cap = Cap(KEEP);
+    /// `thread_configure`: what the calling thread has in the field.
+    pub const SAME: Cap = Cap(SAME);
 }
 
 /// A received message: up to four words in registers. Longer messages
@@ -339,7 +365,9 @@ pub fn cap_notice(watched: Cap, notification: Cap, notice: Cap, bits: u64) -> Re
 }
 
 /// Give a thread its CapSpace, address space, fault endpoint and IPC buffer
-/// frame. [`Cap::KEEP`] leaves a field unchanged; [`Cap::NONE`] clears it.
+/// frame. [`Cap::KEEP`] leaves a field unchanged; [`Cap::NONE`] clears it;
+/// [`Cap::SAME`] gives the thread what the calling thread has (a thread a
+/// program makes reports its faults where the program's first one does).
 pub fn thread_configure(thread: Cap, space: Cap, aspace: Cap, fault: Cap, ipc_buffer: Cap) -> Result<()> {
     sys(Syscall::ThreadConfigure, [thread.0, space.0, aspace.0, fault.0, ipc_buffer.0, 0]).map(|_| ())
 }

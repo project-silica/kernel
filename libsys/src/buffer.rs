@@ -1,9 +1,12 @@
-//! The IPC buffer: one page a thread shares with the kernel for the parts
+//! The IPC buffer: two pages a thread shares with the kernel for the parts
 //! of a message that do not fit in registers.
 #![allow(unsafe_code)]
 
-use crate::Cap;
-use silica_abi::{IPC_CAP_DERIVE, IPC_CAP_DUPLICATE, IPC_CAP_MOVE, IPC_CAPS, IPC_RECV, IPC_RECV_TYPES, MsgInfo};
+use crate::{Cap, Rights};
+use silica_abi::{
+    IPC_BADGES, IPC_CAP_DERIVE, IPC_CAP_DUPLICATE, IPC_CAP_MINT, IPC_CAP_MOVE, IPC_CAP_RIGHTS_SHIFT, IPC_CAP_SLOT, IPC_CAPS, IPC_RECV,
+    IPC_RECV_TYPES, MsgInfo,
+};
 
 /// How a capability is passed in a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,8 +16,13 @@ pub enum Pass {
     Lend,
     /// The receiver gets an independent duplicate.
     Duplicate,
-    /// The receiver gets the capability itself; the sender no longer has it.
+    /// The receiver gets the capability itself; the sender no longer has it
+    /// ([`IpcBuffer::kept`] says whether it went).
     Give,
+    /// The receiver gets a new capability beside the sender's, with only
+    /// these rights and this badge (`IPC_CAP_MINT`): `cap_duplicate` and
+    /// [`Pass::Give`] in one, made as the message is delivered.
+    Mint(Rights, u64),
 }
 
 /// A thread's IPC buffer.
@@ -33,15 +41,15 @@ impl IpcBuffer {
     }
 
     fn at(&self, byte: usize) -> *mut u64 {
-        debug_assert!(byte < 4096 && byte.is_multiple_of(8));
-        // SAFETY: inside the one page the constructor's caller vouched for.
+        debug_assert!(byte < 1 << silica_abi::IPC_BUFFER_BITS && byte.is_multiple_of(8));
+        // SAFETY: inside the buffer the constructor's caller vouched for.
         unsafe { self.0.add(byte / 8) }
     }
 
     /// Message word `i` (words 0..3 travel in registers instead).
     pub fn word(&self, i: usize) -> u64 {
         assert!(i < MsgInfo::MAX_WORDS);
-        // SAFETY: a word of the buffer page; the kernel writes it only while
+        // SAFETY: a word of the buffer; the kernel writes it only while
         // this thread is inside a system call.
         unsafe { self.at(i * 8).read_volatile() }
     }
@@ -57,7 +65,7 @@ impl IpcBuffer {
     pub fn copy_in(&self, offset: usize, bytes: &[u8]) {
         assert!(offset.checked_add(bytes.len()).is_some_and(|end| end <= MsgInfo::MAX_WORDS * 8));
         // SAFETY: the range was just checked to lie in the message area of
-        // the buffer page; `bytes` is ordinary memory elsewhere.
+        // the buffer; `bytes` is ordinary memory elsewhere.
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.0.cast::<u8>().add(offset), bytes.len()) }
     }
 
@@ -68,17 +76,47 @@ impl IpcBuffer {
         unsafe { core::ptr::copy_nonoverlapping(self.0.cast::<u8>().add(offset), out.as_mut_ptr(), out.len()) }
     }
 
+    /// The whole message area as bytes, to write a message where the kernel
+    /// takes it from (bytes 0..32 are the four words the registers carry,
+    /// read back with [`IpcBuffer::word`]).
+    ///
+    /// # Safety
+    /// While the slice lives nothing else reads or writes the buffer: no
+    /// other method of any copy of this `IpcBuffer`, and no system call by
+    /// this thread (the kernel writes the buffer during them).
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn message_bytes(&self) -> &mut [u8] {
+        // SAFETY: the message area of the buffer the constructor's caller
+        // vouched for, mapped read-write; the caller of this function
+        // promises it is used through this slice alone while it lives.
+        unsafe { core::slice::from_raw_parts_mut(self.0.cast::<u8>(), MsgInfo::MAX_WORDS * 8) }
+    }
+
     /// Name the capability to pass as number `i` of the next message that
     /// says it carries more than `i` capabilities.
     pub fn pass(&self, i: usize, cap: Cap, how: Pass) {
         assert!(i < MsgInfo::MAX_CAPS);
-        let mode = match how {
-            Pass::Lend => IPC_CAP_DERIVE,
-            Pass::Duplicate => IPC_CAP_DUPLICATE,
-            Pass::Give => IPC_CAP_MOVE,
+        let entry = match how {
+            Pass::Lend => IPC_CAP_DERIVE << 60,
+            Pass::Duplicate => IPC_CAP_DUPLICATE << 60,
+            Pass::Give => IPC_CAP_MOVE << 60,
+            Pass::Mint(rights, badge) => {
+                // SAFETY: as for `word`.
+                unsafe { self.at(IPC_BADGES + i * 8).write_volatile(badge) }
+                IPC_CAP_MINT << 60 | u64::from(rights.0 & 0xF) << IPC_CAP_RIGHTS_SHIFT
+            }
         };
         // SAFETY: as for `word`.
-        unsafe { self.at(IPC_CAPS + i * 8).write_volatile(cap.0 | mode << 60) }
+        unsafe { self.at(IPC_CAPS + i * 8).write_volatile(cap.0 & IPC_CAP_SLOT | entry) }
+    }
+
+    /// Whether capability number `i` of the last message sent, passed with
+    /// [`Pass::Give`], is still the sender's: the kernel clears the entry of
+    /// one it moved, and one the receiver had no slot for stays.
+    pub fn kept(&self, i: usize) -> bool {
+        assert!(i < MsgInfo::MAX_CAPS);
+        // SAFETY: as for `word`.
+        unsafe { self.at(IPC_CAPS + i * 8).read_volatile() != 0 }
     }
 
     /// Have capability number `i` of received messages put in the empty
@@ -87,6 +125,15 @@ impl IpcBuffer {
         assert!(i < MsgInfo::MAX_CAPS);
         // SAFETY: as for `word`.
         unsafe { self.at(IPC_RECV + i * 8).write_volatile(slot) }
+    }
+
+    /// The slot capability number `i` of a received message goes to (as
+    /// [`IpcBuffer::accept`] set it; the kernel only reads it). Each thread
+    /// has its buffer, so this is the thread's own record of its slots.
+    pub fn accepted(&self, i: usize) -> u64 {
+        assert!(i < MsgInfo::MAX_CAPS);
+        // SAFETY: as for `word`.
+        unsafe { self.at(IPC_RECV + i * 8).read_volatile() }
     }
 
     /// Kernel-written object types of the capabilities received in the last

@@ -133,6 +133,17 @@ impl Phys {
         unsafe { core::ptr::copy_nonoverlapping(core::ptr::from_ref(v), self.ptr(p).cast::<T>(), 1) }
     }
 
+    /// Copy the `words` 64-bit words at `src` to `dst` (user frames: an IPC
+    /// message between two threads' buffers, which may be one frame).
+    pub(crate) fn copy_words(&self, src: Paddr, dst: Paddr, words: usize) {
+        debug_assert!(src != 0 && dst != 0 && src.is_multiple_of(8) && dst.is_multiple_of(8));
+        // SAFETY: as for `word`: both ranges lie in live frames the kernel
+        // owns for as long as this entry runs, any bits are valid, and
+        // `copy` allows the ranges to overlap (two threads may share one
+        // buffer).
+        unsafe { core::ptr::copy(self.ptr(src).cast::<u64>(), self.ptr(dst).cast::<u64>(), words) }
+    }
+
     /// Read one 64-bit word at `p`.
     pub fn read_word(&self, p: Paddr) -> u64 {
         self.word(p).get()

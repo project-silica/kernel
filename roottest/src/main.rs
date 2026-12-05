@@ -641,8 +641,8 @@ static SERVER_BUFFER: AtomicU64 = AtomicU64::new(0);
 fn spawn_with_buffer(entry: extern "C" fn(u64) -> !, arg: u64) -> (Cap, usize) {
     let t = new(ObjectType::Thread, 0);
     let (_, stack) = memory();
-    let frame = new(ObjectType::Frame, 12);
-    let at = region(1 << 12);
+    let frame = new(ObjectType::Frame, IPC_BUFFER_BITS);
+    let at = region(1 << IPC_BUFFER_BITS);
     map(ASPACE, frame, at, RW).expect("map buffer");
     thread_configure(t, SPACE, ASPACE, Cap::NONE, frame).expect("configure");
     // SAFETY: `entry` is a function of this program; the stack was just mapped.
