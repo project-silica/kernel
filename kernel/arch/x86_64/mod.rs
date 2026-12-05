@@ -1458,9 +1458,9 @@ fn tsc_frequency(bi: &BootInfo, phys: &Phys) -> u64 {
             return if shift >= 0 { (hz >> shift) as u64 } else { (hz << -shift) as u64 };
         }
     }
-    // 3. Measure against the ACPI power-management timer (3.579545 MHz):
-    // the median of three 10 ms samples, each bounded (a timer that does
-    // not count is not waited for for ever: the next way is tried).
+    // 3. Measure against the ACPI power-management timer (3.579545 MHz),
+    // bounded (a timer that does not count is not waited for for ever: the
+    // next way is tried).
     if let Some(port) = acpi_pm_timer(bi, phys)
         && let Some(hz) = pm_timer_hz(port)
     {
@@ -2032,25 +2032,20 @@ pub(super) fn check_uncached(phys: &Phys, pa: u64, what: &str) {
 }
 
 /// The timestamp counter's frequency measured against the ACPI PM timer at
-/// `port`: the median of three samples of 10 ms (35,795 of its ticks), so
-/// one disturbed sample (a firmware interrupt, a host preempting a virtual
-/// processor) does not become the clock's error for the machine's life.
-/// `None` when the timer does not count: a sample that has taken 2^33 TSC
-/// ticks (seconds at any frequency) is given up.
+/// `port` (`kernel_core::x86::counter_hz`: samples of 10 ms, 35,795 of its
+/// ticks, whose ends are readings bracketed by the counter, so a host
+/// preempting the virtual processor between readings is not taken for
+/// time). `None` when the timer does not count: a sample that has taken
+/// 2^33 TSC ticks (seconds at any frequency) is given up.
 fn pm_timer_hz(port: u16) -> Option<u64> {
-    let read = || kernel().hal.port_io(port, 4, false, 0) & 0xFF_FFFF;
-    let mut samples = [0u64; 3];
-    for s in &mut samples {
-        let start = read();
-        let t0 = rdtsc();
-        while read().wrapping_sub(start) & 0xFF_FFFF < 35_795 {
-            if rdtsc().wrapping_sub(t0) > 1 << 33 {
-                klog!(kernel(), "kernel: the ACPI PM timer does not count; the timestamp counter is not measured against it");
-                return None;
-            }
-        }
-        *s = (rdtsc() - t0) * 100;
+    let read = || {
+        let before = rdtsc();
+        let at = kernel().hal.port_io(port, 4, false, 0) as u32;
+        (before, at, rdtsc())
+    };
+    let hz = kernel_core::x86::counter_hz(kernel_core::x86::PM_TIMER_HZ, 0xFF_FFFF, 35_795, 1 << 33, read);
+    if hz.is_none() {
+        klog!(kernel(), "kernel: the ACPI PM timer does not count; the timestamp counter is not measured against it");
     }
-    samples.sort_unstable();
-    Some(samples[1])
+    hz
 }
