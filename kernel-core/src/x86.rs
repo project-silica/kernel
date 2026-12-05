@@ -197,16 +197,23 @@ pub fn ecam_window_fits((base, first, last): (u64, u8, u8), limit: u64) -> bool 
 /// Compare a remote timestamp sampled between two local counter reads.
 /// Waiting for two distinct publications excludes a timestamp that was
 /// already sampled, but not yet published, at the first local read.
-/// A long scheduling delay makes the sample inconclusive.
+/// A long scheduling delay makes the sample inconclusive: no evidence
+/// either way. A sample judged against the counter is retried for a
+/// second ([`JUDGED_FOR`]); while none could be judged (a hypervisor that
+/// does not run this processor beside the publisher), for
+/// [`UNJUDGED_FOR`] seconds. Before, a second of inconclusive samples
+/// refused the processor as if its counter disagreed.
 pub fn counters_agree(mut local: impl FnMut() -> u64, mut published: impl FnMut() -> u64, hz: u64) -> bool {
     let start = local();
+    let mut judged = false;
+    let over = |now: u64, judged: bool| now.wrapping_sub(start) >= hz.saturating_mul(if judged { JUDGED_FOR } else { UNJUDGED_FOR });
     loop {
         let before = local();
         let mut sample = published();
         for _ in 0..2 {
             let previous = sample;
             while sample == previous {
-                if local().wrapping_sub(start) >= hz {
+                if over(local(), judged) {
                     return false;
                 }
                 core::hint::spin_loop();
@@ -215,14 +222,23 @@ pub fn counters_agree(mut local: impl FnMut() -> u64, mut published: impl FnMut(
         }
         let after = local();
         let elapsed = after.wrapping_sub(before);
-        if elapsed <= hz / 20_000 && sample.wrapping_sub(before) <= elapsed {
-            return true;
+        if elapsed <= hz / 20_000 {
+            if sample.wrapping_sub(before) <= elapsed {
+                return true;
+            }
+            judged = true;
         }
-        if after.wrapping_sub(start) >= hz {
+        if over(after, judged) {
             return false;
         }
     }
 }
+
+/// Seconds a processor whose counter was judged to disagree keeps trying.
+pub const JUDGED_FOR: u64 = 1;
+/// Seconds a processor that could never be judged keeps trying: what a
+/// crowded host may cost a boot, rather than a processor.
+pub const UNJUDGED_FOR: u64 = 10;
 
 /// VT-d fault event MSI registers `(fedata, feaddr, feuaddr)` targeting
 /// `apic_id` on `vector`. Under x2APIC Extended Interrupt Mode (`eime`),
