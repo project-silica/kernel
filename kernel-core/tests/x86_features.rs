@@ -52,6 +52,36 @@ fn comparing_counters_requires_a_fresh_sample_and_a_bounded_interval() {
     assert!(!check(0, u64::MAX), "a stopped publisher cannot hold boot forever");
 }
 
+/// A processor the hypervisor does not run beside the boot processor (a
+/// host with more virtual processors runnable than real ones) gets no
+/// window short enough to judge: that is no evidence its counter
+/// disagrees. Before, a second of such windows refused it, and a guest on
+/// a loaded host came up without it (a hosted runner, 2026-12-05: "could
+/// not verify timestamp synchronization on 1 processor(s)").
+#[test]
+fn windows_too_long_to_judge_do_not_refuse_a_processor() {
+    use core::cell::Cell;
+    use kernel_core::x86::counters_agree;
+    let hz = 100_000u64;
+    // In step with the boot processor throughout; for its first `crowded`
+    // ticks each read of its counter comes 10 ticks after the last (it is
+    // descheduled between any two), past the 5-tick window.
+    let check = |crowded: u64, offset: i64| {
+        let ticks = Cell::new(0u64);
+        counters_agree(
+            || {
+                ticks.set(ticks.get() + if ticks.get() < crowded { 10 } else { 1 });
+                ticks.get()
+            },
+            || ticks.get().wrapping_add_signed(offset),
+            hz,
+        )
+    };
+    assert!(check(2 * hz, 0), "two seconds crowded, then judged: it agrees");
+    assert!(!check(2 * hz, 40), "two seconds crowded, then judged: it disagrees");
+    assert!(!check(u64::MAX, 0), "never judged: refused, in the end");
+}
+
 #[test]
 fn a_processor_without_avx_avx2_or_nx_is_refused_by_name() {
     assert_eq!(check(cpu(&[(1, 2, 28)], &[])).missing, Some("AVX (x86-64-v3)"));

@@ -125,14 +125,19 @@ static ADMISSION: kernel_core::smp::Admission = kernel_core::smp::Admission::new
 /// already closed the count (said by `wait`).
 extern "C" fn ap_main(slot: usize) -> ! {
     // A processor whose counter disagrees is not admitted (said by `wait`).
+    // While it is being judged, the boot processor waits for it.
+    VERIFYING.fetch_add(1, Ordering::SeqCst);
     if !tsc_agrees() {
         TSC_REJECTED.fetch_add(1, Ordering::Relaxed);
+        VERIFYING.fetch_sub(1, Ordering::SeqCst);
         loop {
             // SAFETY: stopping this processor, touching nothing.
             unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }
         }
     }
-    let Some(index) = ADMISSION.admit() else {
+    let admitted = ADMISSION.admit();
+    VERIFYING.fetch_sub(1, Ordering::SeqCst);
+    let Some(index) = admitted else {
         loop {
             // SAFETY: stopping this processor, touching nothing.
             unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }
@@ -326,7 +331,8 @@ pub fn start(tsc_hz: u64) {
 /// which is what the root task is told. Waits while they keep arriving: a
 /// second with none arriving ends it (on hardware each takes well under a
 /// millisecond; an emulated machine of many processors takes longer, but
-/// steadily).
+/// steadily), unless one is still having its counter judged, which ends
+/// of itself (`kernel_core::x86::UNJUDGED_FOR`).
 pub fn wait(expected: usize, tsc_hz: u64) -> usize {
     let mut last = (ADMISSION.arrived(), rdtsc());
     while ADMISSION.arrived() + TSC_REJECTED.load(Ordering::Relaxed) + 1 < expected {
@@ -335,7 +341,7 @@ pub fn wait(expected: usize, tsc_hz: u64) -> usize {
         let now = (ADMISSION.arrived(), rdtsc());
         if now.0 != last.0 {
             last = now;
-        } else if now.1.wrapping_sub(last.1) > tsc_hz {
+        } else if now.1.wrapping_sub(last.1) > tsc_hz && VERIFYING.load(Ordering::SeqCst) == 0 {
             break;
         }
         core::hint::spin_loop();
@@ -387,6 +393,9 @@ fn tsc_agrees() -> bool {
 }
 /// Processors whose counters could not be verified before the deadline.
 static TSC_REJECTED: AtomicUsize = AtomicUsize::new(0);
+/// Processors whose counters are being compared with the boot processor's
+/// (`tsc_agrees`): the boot processor goes on publishing its own for them.
+static VERIFYING: AtomicUsize = AtomicUsize::new(0);
 
 /// The tops of a processor's NMI, double-fault and machine-check stacks,
 /// from the top of the last (`ApSlot::ist_top`, where its tables start).
