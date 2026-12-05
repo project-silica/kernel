@@ -63,6 +63,7 @@ impl Refused {
     }
 }
 
+#[cfg(any(test, feature = "sign"))]
 fn entry(bytes: &[u8]) -> [u8; 40] {
     let mut e = [0u8; 40];
     e[..8].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
@@ -70,9 +71,42 @@ fn entry(bytes: &[u8]) -> [u8; 40] {
     e
 }
 
+/// One of the three things a statement names: its length and its
+/// BLAKE2s-256.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub len: u64,
+    pub hash: [u8; 32],
+}
+
+/// What a boot signature states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Statement {
+    pub epoch: u64,
+    pub kernel: Piece,
+    pub archive: Piece,
+    pub cmdline: Piece,
+}
+
 /// The epoch of the statement in `file`, when `file` is a boot signature
 /// by `keys` of exactly this kernel image, boot archive and command line.
 pub fn verify(keys: &[u8; KEYS], file: &[u8], kernel: &[u8], archive: &[u8], cmdline: &[u8]) -> Result<u64, Refused> {
+    let s = statement(keys, file)?;
+    for (piece, bytes, what) in
+        [(s.kernel, kernel, Refused::Kernel), (s.archive, archive, Refused::Archive), (s.cmdline, cmdline, Refused::CommandLine)]
+    {
+        if piece.len != bytes.len() as u64 || piece.hash != Blake2s::new().update(bytes).finish() {
+            return Err(what);
+        }
+    }
+    Ok(s.epoch)
+}
+
+/// What `file` states, when it is a boot signature by `keys`: for whoever
+/// has the three pieces somewhere other than in memory at once (a slot
+/// just written, hashed as it is read back) and compares each with what
+/// is stated here.
+pub fn statement(keys: &[u8; KEYS], file: &[u8]) -> Result<Statement, Refused> {
     let file: &[u8; LEN] = file.try_into().map_err(|_| Refused::Format)?;
     let (statement, signatures) = file.split_at(STATEMENT);
     if statement[..12] != *MAGIC || statement[12..16] != VERSION.to_le_bytes() {
@@ -87,12 +121,9 @@ pub fn verify(keys: &[u8; KEYS], file: &[u8], kernel: &[u8], archive: &[u8], cmd
     if !(a & b) {
         return Err(Refused::Signature);
     }
-    for (at, bytes, what) in [(24, kernel, Refused::Kernel), (64, archive, Refused::Archive), (104, cmdline, Refused::CommandLine)] {
-        if statement[at..at + 40] != entry(bytes) {
-            return Err(what);
-        }
-    }
-    Ok(u64::from_le_bytes(statement[16..24].try_into().expect("8 bytes")))
+    let n = |at: usize| u64::from_le_bytes(statement[at..at + 8].try_into().expect("8 bytes"));
+    let piece = |at: usize| Piece { len: n(at), hash: statement[at + 8..at + 40].try_into().expect("32 bytes") };
+    Ok(Statement { epoch: n(16), kernel: piece(24), archive: piece(64), cmdline: piece(104) })
 }
 
 /// Signing: for the tool that builds an image.

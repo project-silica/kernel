@@ -14,6 +14,7 @@
 #![no_main]
 
 mod efi;
+mod slots;
 mod trust;
 
 #[cfg_attr(target_arch = "x86_64", path = "arch/x86_64.rs")]
@@ -64,6 +65,28 @@ fn print_u64(mut v: u64) {
         }
     }
     print(core::str::from_utf8(&b[i..]).unwrap_or("?"));
+}
+
+/// In a test image, whether a harness listens for the status of a failure:
+/// the command line says so (`exit=semihosting`, `exit=port`).
+fn harness(_cmdline: &[u8]) {
+    #[cfg(feature = "harness")]
+    HARNESS.store(
+        _cmdline.split(|b| b.is_ascii_whitespace()).any(|w| w == b"exit=semihosting" || w == b"exit=port"),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Refused once the command line said whether a harness hears the status
+/// (the loader is built for plain x86-64 and Armv8.0, so reading what
+/// boots first is safe on any processor of either).
+fn refuse_unsupported() {
+    if let Some(what) = arch::unsupported() {
+        print("ERROR: loader: this processor lacks ");
+        print(what);
+        print(", which Silica requires\r\n");
+        stop()
+    }
 }
 
 /// Report a fatal error and stop.
@@ -257,6 +280,15 @@ impl Tables<'_> {
 /// The boot archive's entry that carries the machine's secret to the
 /// service manager: added here, in memory, never on the boot volume.
 const SECRET_ENTRY: &str = "machine.secret";
+/// The boot archive's entry that says which system slot of an installed
+/// disk booted, and from which disk (`silica_formats::slots::Booted`).
+/// Added here like the secret: the slots service reads it.
+const SLOT_ENTRY: &str = silica_formats::slots::Booted::ENTRY;
+/// The boot archive's entry that holds the keys this loader boots only
+/// what they signed (`trust`): added here like the secret, so the system
+/// checks an update as its loader will, by the keys of the loader that
+/// booted it and no others.
+const KEYS_ENTRY: &str = "boot.keys";
 /// The UEFI variable that keeps it, UCS-2 and NUL-terminated.
 const SECRET_VARIABLE: [u16; 20] = {
     let name = b"SilicaMachineSecret";
@@ -338,8 +370,15 @@ fn machine_secret(rt: *const efi::RuntimeServices, seed: &[u8; 32], trusted: boo
 /// firmware's to give. An archive that does not pass the format's check is
 /// handed over unchanged, for the kernel to refuse and say why; the secret
 /// is then not added. No copy of the secret is made here but the archive's;
-/// the caller wipes `secret`.
-fn boot_archive(boot: &Boot, read: (u64, u64), secret: &mut [u8; 32]) -> (u64, u64) {
+/// the caller wipes `secret`. The loader's keys are added as [`KEYS_ENTRY`];
+/// `booted`, the slot of an installed disk that boots, as [`SLOT_ENTRY`]
+/// (an entry of either name in the archive read is dropped as well).
+fn boot_archive(
+    boot: &Boot,
+    read: (u64, u64),
+    secret: &mut [u8; 32],
+    booted: Option<[u8; silica_formats::slots::Booted::LEN]>,
+) -> (u64, u64) {
     use silica_formats::ramdisk;
     let as_ramdisk = |bytes: &[u8]| {
         let at = boot.pages(efi::MEM_SILICA_RAMDISK, bytes.len() as u64, "out of memory for the boot archive");
@@ -357,14 +396,16 @@ fn boot_archive(boot: &Boot, read: (u64, u64), secret: &mut [u8; 32]) -> (u64, u
     }
     // The entries, in scratch memory (the loader has no heap): written one
     // by one before they are read as a slice.
-    let n = ramdisk::entries(disk).count() + 1;
+    let n = ramdisk::entries(disk).count() + 3;
     let scratch =
         boot.pages(efi::MEM_LOADER_DATA, (n * core::mem::size_of::<(&str, &[u8])>()) as u64, "out of memory for the boot archive");
     let list = scratch as *mut (&str, &[u8]);
     let mut k = 0;
     for (name, data) in ramdisk::entries(disk) {
-        if name == SECRET_ENTRY {
-            print("WARNING: loader: the boot volume's archive has its own machine.secret, which is not used\r\n");
+        if [SECRET_ENTRY, SLOT_ENTRY, KEYS_ENTRY].contains(&name) {
+            print("WARNING: loader: the boot volume's archive has its own ");
+            print(name);
+            print(", which is not used\r\n");
             continue;
         }
         // SAFETY: `k < n` places, each the size of an entry, allocated above.
@@ -374,6 +415,14 @@ fn boot_archive(boot: &Boot, read: (u64, u64), secret: &mut [u8; 32]) -> (u64, u
     // SAFETY: as above.
     unsafe { list.add(k).write((SECRET_ENTRY, &secret[..])) };
     k += 1;
+    // SAFETY: as above.
+    unsafe { list.add(k).write((KEYS_ENTRY, trust::KEYS)) };
+    k += 1;
+    if let Some(b) = &booted {
+        // SAFETY: as above: one place more than the archive's entries.
+        unsafe { list.add(k).write((SLOT_ENTRY, &b[..])) };
+        k += 1;
+    }
     // SAFETY: the first `k` places were written above.
     let entries = unsafe { core::slice::from_raw_parts(list, k) };
     let made = ramdisk::archive_len(entries).map(|len| {
@@ -520,50 +569,47 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *const efi::SystemTable)
 
     let li: *mut efi::LoadedImage = boot.protocol(image, &efi::LOADED_IMAGE).unwrap_or_else(|| fail("no loaded-image protocol"));
     // SAFETY: the protocol pointer is valid while boot services run.
-    let fs: *mut efi::SimpleFs =
-        boot.protocol(unsafe { (*li).device }, &efi::SIMPLE_FS).unwrap_or_else(|| fail("boot volume has no file system"));
-    let mut root: *mut efi::File = ptr::null_mut();
-    // SAFETY: `fs` is a valid protocol instance.
-    if unsafe { ((*fs).open_volume)(fs, &mut root) } != efi::SUCCESS {
-        fail("cannot open the boot volume");
-    }
-    let t_open = arch::counter();
-    // The command line first: in a test image, whether a harness hears the
-    // status decides how every failure after this one ends (a missing kernel
-    // included).
-    let cmdline = boot.read(root, "SILICA\\CMDLINE.TXT", efi::MEM_LOADER_DATA).unwrap_or((0, 0));
-    #[cfg(feature = "harness")]
-    {
-        // SAFETY: the command line was read into `cmdline.1` bytes at `cmdline.0`.
-        let words = unsafe { core::slice::from_raw_parts(cmdline.0 as *const u8, cmdline.1 as usize) };
-        HARNESS.store(
-            words.split(|b| b.is_ascii_whitespace()).any(|w| w == b"exit=semihosting" || w == b"exit=port"),
-            core::sync::atomic::Ordering::Relaxed,
-        );
-    }
-    let (kfile, klen) = boot.read(root, "SILICA\\KERNEL.ELF", efi::MEM_LOADER_DATA).unwrap_or_else(|| fail("SILICA\\KERNEL.ELF not found"));
-    let ramdisk = boot.read(root, "SILICA\\RAMDISK.IMG", efi::MEM_LOADER_DATA).unwrap_or((0, 0));
-    let signature = boot.read(root, "SILICA\\BOOT.SIG", efi::MEM_LOADER_DATA).unwrap_or((0, 0));
-    let t_files = arch::counter();
-    // Refused here, once the command line said whether a harness hears the
-    // status (the loader is built for plain x86-64 and Armv8.0, so reading
-    // two files first is safe on any processor of either).
-    if let Some(what) = arch::unsupported() {
-        print("ERROR: loader: this processor lacks ");
-        print(what);
-        print(", which Silica requires\r\n");
-        stop()
-    }
-
-    // Nothing of the three files is acted on (but the harness's word
-    // above) until they are what this loader's keys signed, and no older
-    // than this machine has booted.
-    // SAFETY: each is a file just read into loader memory, of that length
-    // (none: no bytes), not written again.
+    let device = unsafe { (*li).device };
+    // SAFETY: each is memory the loader read and does not write again, of
+    // that length (none: no bytes).
     let bytes =
         |f: (u64, u64)| unsafe { core::slice::from_raw_parts(if f.1 == 0 { ptr::dangling() } else { f.0 as *const u8 }, f.1 as usize) };
-    let (epoch, statement) = trust::verify(bytes(signature), bytes((kfile, klen)), bytes(ramdisk), bytes(cmdline));
-    trust::not_before(rt, epoch);
+    // An installed disk boots one of its system slots (`slots`); anything
+    // else, the files on the loader's own volume.
+    let (cmdline, (kfile, klen), ramdisk, statement, booted, t_open, t_files) = match slots::find(&boot, device) {
+        Some(disk) => {
+            let t_open = arch::counter();
+            let l = disk.boot(&boot, rt);
+            refuse_unsupported();
+            (l.cmdline, l.kernel, l.archive, l.statement, Some(l.booted.encode()), t_open, arch::counter())
+        }
+        None => {
+            let fs: *mut efi::SimpleFs = boot.protocol(device, &efi::SIMPLE_FS).unwrap_or_else(|| fail("boot volume has no file system"));
+            let mut root: *mut efi::File = ptr::null_mut();
+            // SAFETY: `fs` is a valid protocol instance.
+            if unsafe { ((*fs).open_volume)(fs, &mut root) } != efi::SUCCESS {
+                fail("cannot open the boot volume");
+            }
+            let t_open = arch::counter();
+            // The command line first: in a test image, whether a harness
+            // hears the status decides how every failure after this one
+            // ends (a missing kernel included).
+            let cmdline = boot.read(root, "SILICA\\CMDLINE.TXT", efi::MEM_LOADER_DATA).unwrap_or((0, 0));
+            harness(bytes(cmdline));
+            let kernel =
+                boot.read(root, "SILICA\\KERNEL.ELF", efi::MEM_LOADER_DATA).unwrap_or_else(|| fail("SILICA\\KERNEL.ELF not found"));
+            let ramdisk = boot.read(root, "SILICA\\RAMDISK.IMG", efi::MEM_LOADER_DATA).unwrap_or((0, 0));
+            let signature = boot.read(root, "SILICA\\BOOT.SIG", efi::MEM_LOADER_DATA).unwrap_or((0, 0));
+            let t_files = arch::counter();
+            refuse_unsupported();
+            // Nothing of the three files is acted on (but the harness's
+            // word above) until they are what this loader's keys signed,
+            // and no older than this machine has booted.
+            let (epoch, statement) = trust::verify(bytes(signature), bytes(kernel), bytes(ramdisk), bytes(cmdline));
+            trust::not_before(rt, epoch);
+            (cmdline, kernel, ramdisk, statement, None, t_open, t_files)
+        }
+    };
     // What boots, into the machine's TPM: a quote from the running system
     // then says which command line and which signed statement it is.
     let mut tpm = trust::tpm(&boot);
@@ -594,7 +640,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *const efi::SystemTable)
         None => machine_secret(rt, &seed, entropy_sources != 0, &mut secret),
     }
     drop(tpm);
-    let ramdisk = boot_archive(&boot, ramdisk, &mut secret);
+    let ramdisk = boot_archive(&boot, ramdisk, &mut secret, booted);
     silica_formats::blake2s::zero(&mut secret);
     let t_entropy = arch::counter();
     let mut time = efi::Time::default();
