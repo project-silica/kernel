@@ -621,10 +621,13 @@ impl Error {
 /// (at most [`MsgInfo::MAX_WORDS`]), bits 10..12 the number of capabilities
 /// (at most [`MsgInfo::MAX_CAPS`]), bits 16..63 a label the kernel does not
 /// interpret. Words 0..3 travel in registers; the rest in the IPC buffer.
-/// A message is at most 4000 bytes, which is what an IDL message may be
-/// (`spec/IDL.md` section 3); anything larger belongs in a shared Frame.
+/// A message is at most 8000 bytes, which is what an IDL message may be
+/// (`spec/IDL.md` section 3): a page of data and the words of the call
+/// that moves it, so a 4 KiB read or write is one call. Anything larger
+/// belongs in a shared Frame.
 ///
-/// The IPC buffer is one page: message words 0..499 at byte 0; at
+/// The IPC buffer is two pages ([`IPC_BUFFER_BITS`]): message words 0..999
+/// at byte 0; at
 /// [`IPC_CAPS`] the capabilities a sender passes (a slot index with one of
 /// the `IPC_CAP_` modes in the top four bits); at [`IPC_RECV`] the slots, in
 /// the receiver's own CapSpace, that capabilities it is sent are put in.
@@ -642,7 +645,7 @@ impl MsgInfo {
     /// sender, so no sender can make a message look like one.
     pub const NOTIFIED: MsgInfo = MsgInfo(1 << 13);
     /// Most words in one message.
-    pub const MAX_WORDS: usize = 500;
+    pub const MAX_WORDS: usize = 1000;
     /// Most capabilities in one message.
     pub const MAX_CAPS: usize = 4;
     /// Words carried in registers.
@@ -672,21 +675,37 @@ impl MsgInfo {
     }
 }
 
+/// Size of a thread's IPC buffer frame, in bits: two pages.
+pub const IPC_BUFFER_BITS: u8 = 13;
 /// Byte offset in the IPC buffer of the capabilities being sent.
-pub const IPC_CAPS: usize = 4000;
+pub const IPC_CAPS: usize = 8000;
 /// Byte offset in the IPC buffer of the slots received capabilities go to.
-pub const IPC_RECV: usize = 4032;
+pub const IPC_RECV: usize = 8032;
 /// Byte offset in the IPC buffer of the kernel-written object types of
 /// received capabilities: byte `i` (`0..4`) holds `ObjectType as u8`.
-pub const IPC_RECV_TYPES: usize = 4064;
+pub const IPC_RECV_TYPES: usize = 8064;
+/// Byte offset in the IPC buffer of the badges of capabilities passed
+/// with [`IPC_CAP_MINT`]: word `i` (`0..4`) for entry `i` at [`IPC_CAPS`].
+pub const IPC_BADGES: usize = 8072;
 /// The slot index part of an entry at [`IPC_CAPS`].
-pub const IPC_CAP_SLOT: u64 = (1 << 60) - 1;
+pub const IPC_CAP_SLOT: u64 = (1 << 56) - 1;
+/// Where the rights of a capability passed with [`IPC_CAP_MINT`] are in
+/// its entry at [`IPC_CAPS`]: four bits, as [`Rights`].
+pub const IPC_CAP_RIGHTS_SHIFT: u32 = 56;
 /// Pass a capability derived from the sender's: the sender can revoke it.
 pub const IPC_CAP_DERIVE: u64 = 0;
 /// Pass an independent duplicate.
 pub const IPC_CAP_DUPLICATE: u64 = 1;
-/// Pass the capability itself; the sender no longer has it.
+/// Pass the capability itself; the sender no longer has it, and the
+/// kernel sets its entry at [`IPC_CAPS`] to 0, so the sender knows it went
+/// (a message whose receiver had no slot for it leaves it where it was).
 pub const IPC_CAP_MOVE: u64 = 2;
+/// Pass a new capability beside the sender's, as [`IPC_CAP_DUPLICATE`] does,
+/// with only the rights in the entry's bits from [`IPC_CAP_RIGHTS_SHIFT`]
+/// and the badge at [`IPC_BADGES`]: what `CapCopy` into a slot of the
+/// sender's own and then [`IPC_CAP_MOVE`] would pass (with `CapCopy`'s checks), without the slot or the two system calls. How a server hands out a capability
+/// badged for one object or one client.
+pub const IPC_CAP_MINT: u64 = 3;
 
 /// Label of a fault message, sent on behalf of a faulting thread to its
 /// fault endpoint as a call. Words: 0 instruction pointer, 1 fault address,

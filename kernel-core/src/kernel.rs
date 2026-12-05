@@ -734,7 +734,7 @@ impl<H: Hal> Kernel<H> {
                         continue;
                     }
                     let (s, cap) = self.ccap(t, arg, want[i], need[i])?;
-                    if i == 3 && (cap.bits != PAGE_BITS || cap.flags & FLAG_DEVICE != 0) {
+                    if i == 3 && (cap.bits != silica_abi::IPC_BUFFER_BITS || cap.flags & FLAG_DEVICE != 0) {
                         return Err(Error::BadArg);
                     }
                     // No thread runs in an address space made for devices.

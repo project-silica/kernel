@@ -135,7 +135,7 @@ impl<H: Hal> Kernel<H> {
 
         self.boot_retype(us, ObjectType::Thread, 0, &cs, SLOT_THREAD, 1)?;
         self.boot_retype(us, ObjectType::AddressSpace, AS_BITS, &cs, SLOT_ASPACE, 1)?;
-        self.boot_retype(us, ObjectType::Frame, PAGE_BITS, &cs, SLOT_IPCBUF, 1)?;
+        self.boot_retype(us, ObjectType::Frame, silica_abi::IPC_BUFFER_BITS, &cs, SLOT_IPCBUF, 1)?;
         self.boot_retype(us, ObjectType::SchedContext, 0, &cs, SLOT_CONTEXT, 1)?;
         let hw = |flags, end| Cap { ty: ObjectType::Hw, rights: Rights::ALL, bits: 0, flags, obj: 0, badge: end };
         if spec.ports {

@@ -362,7 +362,7 @@ impl Model {
                         continue;
                     }
                     let (s, cap) = self.typed(a[i + 1], want[i], need[i])?;
-                    if i == 3 && cap.bits != 12 {
+                    if i == 3 && cap.bits != silica_abi::IPC_BUFFER_BITS {
                         return Err(Error::BadArg);
                     }
                     src[i] = Some(s);
@@ -495,7 +495,7 @@ fn run(seed: u64, ops: u32) {
                 ]);
                 let bits = match ty {
                     T::Untyped => r.pick(&[12, 14, 16, 20, 22, 22, 5, d.bits as u64]),
-                    T::Frame => r.pick(&[12, 12, 12, 12, 13, 21, 21, 11]),
+                    T::Frame => r.pick(&[12, 12, 13, 13, 13, 21, 21, 11]),
                     T::CapSpace => r.pick(&[1, 2, 3, 3, 0]),
                     T::AddressSpace => r.pick(&[13, 14, 15, 16, 16, 12]),
                     _ => 0,

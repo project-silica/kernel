@@ -99,7 +99,7 @@ pub fn run(data: &[u8]) {
     }
     // Every thread has an IPC buffer, so messages can carry capabilities.
     for i in 0..3 {
-        m.retype(ut, T::Frame, 12, THREADS + 4 + i, 1);
+        m.retype(ut, T::Frame, silica_abi::IPC_BUFFER_BITS as u64, THREADS + 4 + i, 1);
         m.ok(S::ThreadConfigure, [THREADS + i, KEEP, KEEP, KEEP, THREADS + 4 + i, 0]);
     }
     // One of them starts out on the second processor.
