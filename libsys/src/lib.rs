@@ -332,6 +332,13 @@ pub fn map(aspace: Cap, frame: Cap, vaddr: usize, rights: Rights) -> Result<()> 
     sys(Syscall::Map, [aspace.0, frame.0, vaddr as u64, rights.0 as u64, 0, 0]).map(|_| ())
 }
 
+/// Map a non-executable device `frame` write-combining (`MAP_WRITE_COMBINE`)
+/// at `vaddr` in `aspace`, for linear framebuffers. Fails with `BadArg` for
+/// normal RAM, device IO spaces, or executable mappings.
+pub fn map_wc(aspace: Cap, frame: Cap, vaddr: usize, rights: Rights) -> Result<()> {
+    sys(Syscall::Map, [aspace.0, frame.0, vaddr as u64, rights.0 as u64 | silica_abi::MAP_WRITE_COMBINE, 0, 0]).map(|_| ())
+}
+
 /// Remove the mapping made through `frame`.
 ///
 /// # Safety

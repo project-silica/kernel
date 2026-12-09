@@ -12,7 +12,7 @@
 //! made, so an IOMMU that walks one level less can be pointed at it.
 
 use crate::cap::{FLAG_DEVICE, MAPPED, REAP_STEP};
-use crate::hal::Hal;
+use crate::hal::{Cache, Hal};
 use crate::kernel::Kernel;
 use crate::mem::{KObj, Paddr};
 use core::cell::Cell;
@@ -195,13 +195,23 @@ impl<H: Hal> Kernel<H> {
         if self.aspace(a).io.get() != 0 {
             return self.map_io(a, fs, vaddr, rights);
         }
-        self.map_with_lock::<false>(a, fs, vaddr, rights)
+        self.map_with_lock::<false, false>(a, fs, vaddr, rights)
+    }
+
+    /// Map a non-executable device frame write-combining (`MAP_WRITE_COMBINE`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn map_wc(&self, a: Paddr, fs: Paddr, vaddr: u64, rights: Rights) -> Result<(), Error> {
+        if self.aspace(a).io.get() != 0 {
+            return Err(Error::BadArg);
+        }
+        self.map_with_lock::<false, true>(a, fs, vaddr, rights)
     }
 
     #[cold]
     #[inline(never)]
     fn map_io(&self, a: Paddr, fs: Paddr, vaddr: u64, rights: Rights) -> Result<(), Error> {
-        self.map_with_lock::<true>(a, fs, vaddr, rights)
+        self.map_with_lock::<true, false>(a, fs, vaddr, rights)
     }
 
     /// Record that a thread on `cpu` uses address space `a` (under `go_global()` or boot).
@@ -217,7 +227,7 @@ impl<H: Hal> Kernel<H> {
     }
 
     #[inline(always)]
-    fn map_with_lock<const IO: bool>(&self, a: Paddr, fs: Paddr, vaddr: u64, rights: Rights) -> Result<(), Error> {
+    fn map_with_lock<const IO: bool, const WC: bool>(&self, a: Paddr, fs: Paddr, vaddr: u64, rights: Rights) -> Result<(), Error> {
         let shared = self.ncpu() > 1 && !self.global.get();
         if shared {
             let me = self.me();
@@ -231,7 +241,7 @@ impl<H: Hal> Kernel<H> {
             // to tell: it is told when every lock goes.)
             self.shoot_pending();
         }
-        let r = self.map_locked::<IO>(a, fs, vaddr, rights);
+        let r = self.map_locked::<IO, WC>(a, fs, vaddr, rights);
         if shared {
             self.structure.unlock();
         }
@@ -239,7 +249,7 @@ impl<H: Hal> Kernel<H> {
     }
 
     #[inline(always)]
-    fn map_locked<const IO: bool>(&self, a: Paddr, fs: Paddr, vaddr: u64, rights: Rights) -> Result<(), Error> {
+    fn map_locked<const IO: bool, const WC: bool>(&self, a: Paddr, fs: Paddr, vaddr: u64, rights: Rights) -> Result<(), Error> {
         let slot = self.slot(fs);
         let cap = slot.cap().ok_or(Error::BadCap)?;
         if slot.badge.get() & MAPPED != 0 {
@@ -257,6 +267,10 @@ impl<H: Hal> Kernel<H> {
             // W^X: no mapping is both writable and executable.
             return Err(if cap.rights.has(rights) { Error::BadArg } else { Error::NoRights });
         }
+        let device = cap.flags & FLAG_DEVICE != 0;
+        if WC && (IO || !device || rights.has(Rights::EXEC)) {
+            return Err(Error::BadArg);
+        }
         let (level, step) = self.leaf(cap.bits, IO);
         let size = 1u64 << cap.bits;
         let top = if IO { self.hal.io_top() } else { H::USER_TOP };
@@ -271,7 +285,13 @@ impl<H: Hal> Kernel<H> {
             return Err(Error::BadArg);
         }
         let first = self.check_map(a, vaddr, vaddr + size, level)?;
-        let device = cap.flags & FLAG_DEVICE != 0;
+        let cache = if WC {
+            Cache::WriteCombine
+        } else if device {
+            Cache::Device
+        } else {
+            Cache::Normal
+        };
         // Taken only now: live across the check, it cost the page fault
         // spills (measured).
         let h = self.aspace(a);
@@ -288,7 +308,7 @@ impl<H: Hal> Kernel<H> {
                 entry = self.phys.word(page + ((va >> (PAGE_BITS + 9 * child)) & 511) * 8);
             }
             let frame = cap.obj + i * step;
-            entry.set(if IO { H::io_pte_leaf(frame, rights, level) } else { H::pte_leaf(frame, rights, level, device) });
+            entry.set(if IO { H::io_pte_leaf(frame, rights, level) } else { H::pte_leaf(frame, rights, level, cache) });
         }
         if IO && h.attached.get() != 0 {
             self.hal.io_mapped(&self.phys, a + PAGE);

@@ -89,7 +89,9 @@ pub enum Syscall {
     CapDelete = 8,
     /// `a0` slot. Deletes every capability derived from this one.
     CapRevoke = 9,
-    /// `a0` address space, `a1` frame, `a2` virtual address, `a3` rights.
+    /// `a0` address space, `a1` frame, `a2` virtual address, `a3` rights
+    /// (low 4 bits) and optional [`MAP_WRITE_COMBINE`] (bit 8, permitted only
+    /// for non-executable device frames in user address spaces).
     /// In an address space made for devices ([`ASPACE_IO`]) the address is
     /// the one the attached devices use to reach the frame, `READ` lets them
     /// read it and `WRITE` write it; it must lie below the machine's
@@ -353,6 +355,11 @@ pub const IRQ_LEVEL: u64 = 1;
 pub const IRQ_ACTIVE_LOW: u64 = 2;
 /// `IrqBind` flag: a message-signalled interrupt (MSI, MSI-X).
 pub const IRQ_MSI: u64 = 4;
+/// `Map` flag (bit 8 of `a3`): map a device `Frame` write-combining (PAT
+/// entry 1 on x86_64, Normal Non-Cacheable on aarch64) instead of uncached,
+/// for linear framebuffers. Refused with `BadArg` on normal RAM, device IO
+/// spaces (`ASPACE_IO`), or executable mappings.
+pub const MAP_WRITE_COMBINE: u64 = 1 << 8;
 /// `Retype` of an AddressSpace, added to the size in bits: an address space
 /// for devices. Frames are mapped in it for the devices attached to it
 /// (`DeviceAttach`) to reach by DMA; no thread can run in it.

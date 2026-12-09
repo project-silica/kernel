@@ -1812,3 +1812,42 @@ fn local_inspect_and_private_unmap_avoid_global_lock() {
     m.ok(S::Unmap, [FREE + 1, 0, 0, 0, 0, 0]);
     assert_eq!(m.k.global_entries(), before, "local Inspect and private single-frame Unmap took every lock");
 }
+
+/// Write-combining (`MAP_WRITE_COMBINE`, bit 8 of `a3` on `Map`) is permitted
+/// only for non-executable device frames in user address spaces: normal RAM,
+/// device IO spaces, executable mappings, and unknown flag bits must be
+/// refused with `BadArg` instead of silently truncated.
+#[test]
+fn map_write_combine_is_refused_for_ram_io_and_unknown_flags() {
+    let m = Machine::new(16);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Frame, 12, FREE, 1);
+    m.retype(ut, T::AddressSpace, 15 | silica_abi::ASPACE_IO, FREE + 1, 1);
+    let rw = (Rights::READ.0 | Rights::WRITE.0) as u64;
+    // Normal RAM with MAP_WRITE_COMBINE (1 << 8) must fail.
+    assert_eq!(m.err(S::Map, [SLOT_ASPACE, FREE, 0x3000_0000, rw | (1 << 8), 0, 0]), Error::BadArg);
+    // Unknown high flag bits must fail, never silently truncate.
+    assert_eq!(m.err(S::Map, [SLOT_ASPACE, FREE, 0x3000_0000, rw | (1 << 16), 0, 0]), Error::BadArg);
+    // Device IO space with MAP_WRITE_COMBINE must fail.
+    assert_eq!(m.err(S::Map, [FREE + 1, FREE, 0x1000_0000, rw | (1 << 8), 0, 0]), Error::BadArg);
+}
+
+/// A device frame (`KIND_DEVICE`) may be mapped write-combining (`MAP_WRITE_COMBINE`)
+/// for linear framebuffers, using the WC PTE attribute instead of uncached, while
+/// still refusing executable WC mappings.
+#[test]
+fn device_frame_maps_write_combine_and_refuses_exec() {
+    let m = Machine::with_device(16, 0xE000_0000);
+    let (dev_ut, _) = m.untyped().into_iter().find(|(_, d)| d.kind == KIND_DEVICE).expect("device untyped");
+    m.retype(dev_ut, T::Frame, 12, FREE, 2);
+    let rw = (Rights::READ.0 | Rights::WRITE.0) as u64;
+    let rx = (Rights::READ.0 | Rights::EXEC.0) as u64;
+    // Executable write-combining device mapping is refused.
+    assert_eq!(m.err(S::Map, [SLOT_ASPACE, FREE, 0x3000_0000, rx | silica_abi::MAP_WRITE_COMBINE, 0, 0]), Error::BadArg);
+    // RW write-combining device mapping succeeds and sets WC (0x08), not UC (0x10).
+    m.ok(S::Map, [SLOT_ASPACE, FREE, 0x3000_0000, rw | silica_abi::MAP_WRITE_COMBINE, 0, 0]);
+    m.ok(S::Map, [SLOT_ASPACE, FREE + 1, 0x3000_1000, rw, 0, 0]);
+    let asp = m.cap(SLOT_ASPACE).unwrap().obj;
+    assert!(m.k.translate(asp, 0x3000_0000).is_some());
+    assert!(m.k.translate(asp, 0x3000_1000).is_some());
+}

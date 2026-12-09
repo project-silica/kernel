@@ -51,6 +51,7 @@ const REG_FPCTL: usize = 21;
 pub(super) const PTE_P: u64 = 1;
 pub(super) const PTE_W: u64 = 2;
 const PTE_U: u64 = 4;
+const PTE_PWT: u64 = 0x08;
 const PTE_PCD: u64 = 0x10;
 /// Accessed and dirty. The kernel sets them in every entry it writes: the
 /// processor sets a clear one itself on first use, with a microcode assist
@@ -173,7 +174,7 @@ impl Hal for X86 {
     fn pte_table(table: Paddr) -> u64 {
         table | PTE_P | PTE_W | PTE_U | PTE_A
     }
-    fn pte_leaf(frame: Paddr, rights: Rights, level: u8, device: bool) -> u64 {
+    fn pte_leaf(frame: Paddr, rights: Rights, level: u8, cache: kernel_core::hal::Cache) -> u64 {
         let mut e = frame | PTE_P | PTE_U | PTE_A;
         if rights.has(Rights::WRITE) {
             // Dirty only with write: a read-only entry marked dirty means a
@@ -186,8 +187,11 @@ impl Hal for X86 {
         if level == 1 {
             e |= PTE_PS;
         }
-        if device {
-            e |= PTE_PCD;
+        match cache {
+            kernel_core::hal::Cache::Normal => {}
+            kernel_core::hal::Cache::Device => e |= PTE_PCD,
+            // PAT entry 1 (PWT alone) is programmed to WC in `install_pat`.
+            kernel_core::hal::Cache::WriteCombine => e |= PTE_PWT,
         }
         e
     }

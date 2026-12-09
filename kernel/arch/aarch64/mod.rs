@@ -263,6 +263,8 @@ fn die() -> ! {
 
 const DEVICE_BASE: u64 = 0xFFFF_FF00_0000_0000;
 const ATTR_DEVICE: u64 = 1 << 2;
+/// MAIR_EL1 index 2 (`0x44`, Normal Non-Cacheable): write-combining framebuffers.
+const ATTR_WC: u64 = 2 << 2;
 const AF: u64 = 1 << 10;
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
@@ -690,7 +692,7 @@ impl Hal for Arm {
     fn pte_table(table: Paddr) -> u64 {
         table | 0b11
     }
-    fn pte_leaf(frame: Paddr, rights: Rights, level: u8, device: bool) -> u64 {
+    fn pte_leaf(frame: Paddr, rights: Rights, level: u8, cache: kernel_core::hal::Cache) -> u64 {
         // User memory: EL0 access, not global (tagged by address space),
         // never executable by the kernel.
         let mut e = frame | AF | NG | AP_EL0 | SH_INNER | PXN;
@@ -701,8 +703,10 @@ impl Hal for Arm {
         if !rights.has(Rights::EXEC) {
             e |= UXN;
         }
-        if device {
-            e |= ATTR_DEVICE;
+        match cache {
+            kernel_core::hal::Cache::Normal => {}
+            kernel_core::hal::Cache::Device => e |= ATTR_DEVICE,
+            kernel_core::hal::Cache::WriteCombine => e |= ATTR_WC,
         }
         e
     }

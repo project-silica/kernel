@@ -23,6 +23,17 @@ impl Watched {
     pub const NONE: Watched = Watched { at: core::ptr::null(), mask: 0, seen: 0 };
 }
 
+/// Memory cacheability attribute for a user page-table leaf entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cache {
+    /// Normal write-back cacheable RAM.
+    Normal,
+    /// Strongly ordered / uncached device MMIO registers.
+    Device,
+    /// Write-combining device memory (linear framebuffers).
+    WriteCombine,
+}
+
 /// Architecture operations and constants.
 pub trait Hal {
     /// Frame index of the instruction pointer.
@@ -66,7 +77,7 @@ pub trait Hal {
     /// A page-table entry pointing to the next-level table at `table`.
     fn pte_table(table: Paddr) -> u64;
     /// A leaf entry mapping `frame` at `level` (0: 4 KiB, 1: 2 MiB).
-    fn pte_leaf(frame: Paddr, rights: Rights, level: u8, device: bool) -> u64;
+    fn pte_leaf(frame: Paddr, rights: Rights, level: u8, cache: Cache) -> u64;
     /// Whether the entry maps or points to anything.
     fn pte_present(pte: u64) -> bool;
     /// Whether a present entry at `level` is a leaf.
@@ -84,7 +95,7 @@ pub trait Hal {
     /// A leaf entry of a device address space: devices may read `frame`,
     /// and write it with `Rights::WRITE`.
     fn io_pte_leaf(frame: Paddr, rights: Rights, level: u8) -> u64 {
-        Self::pte_leaf(frame, rights, level, false)
+        Self::pte_leaf(frame, rights, level, Cache::Normal)
     }
     /// One past the highest address a device address space translates; 0
     /// when the machine has no IOMMU the kernel drives.

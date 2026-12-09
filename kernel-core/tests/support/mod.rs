@@ -112,7 +112,7 @@ impl Hal for TestHal {
     fn pte_table(table: Paddr) -> u64 {
         table | 7
     }
-    fn pte_leaf(frame: Paddr, rights: Rights, level: u8, device: bool) -> u64 {
+    fn pte_leaf(frame: Paddr, rights: Rights, level: u8, cache: kernel_core::hal::Cache) -> u64 {
         let mut e = frame | 5;
         if rights.has(Rights::WRITE) {
             e |= 2;
@@ -123,8 +123,10 @@ impl Hal for TestHal {
         if level == 1 {
             e |= 0x80;
         }
-        if device {
-            e |= 0x10;
+        match cache {
+            kernel_core::hal::Cache::Normal => {}
+            kernel_core::hal::Cache::Device => e |= 0x10,
+            kernel_core::hal::Cache::WriteCombine => e |= 0x08,
         }
         e
     }
@@ -447,17 +449,23 @@ impl Machine {
 
     /// A machine with `cpus` processors; the root task runs on processor 0.
     pub fn with_cpus(mib: u64, cpus: usize) -> Machine {
-        Machine::build(mib, cpus, RAM_BASE)
+        Machine::build_with_device(mib, cpus, RAM_BASE, 0)
     }
 
     /// A machine whose usable memory starts at `from` (at or above
     /// `RAM_BASE`), as an aarch64 machine's starts at a large aligned
     /// address: what lies below is not described to the kernel.
     pub fn with_usable_from(mib: u64, from: u64) -> Machine {
-        Machine::build(mib, 1, from)
+        Machine::build_with_device(mib, 1, from, 0)
     }
 
-    fn build(mib: u64, cpus: usize, from: u64) -> Machine {
+    /// A machine with a device-memory region up to `device_top` (exposing
+    /// `KIND_DEVICE` untypeds to the root task for device-frame tests).
+    pub fn with_device(mib: u64, device_top: u64) -> Machine {
+        Machine::build_with_device(mib, 1, RAM_BASE, device_top)
+    }
+
+    fn build_with_device(mib: u64, cpus: usize, from: u64, device_top: u64) -> Machine {
         assert!(cpus <= TEST_CPUS, "the test machine has at most {TEST_CPUS} processors");
         let ram = Ram::new((mib << 20) as usize);
         let hal = TestHal {
@@ -503,7 +511,7 @@ impl Machine {
             elf: &elf,
             machine: 62,
             reserved: &[(0xA000, 0xD000), (0x3000, 0x6000), (0x5000, 0x8000)],
-            device_top: 0,
+            device_top,
             ports: true,
             ramdisk: [RAM_BASE + (mib << 20) - 0x4000, 0x4000],
             rsdp: 0,
