@@ -18,7 +18,7 @@ fn openssl_knows(algorithm: &str) -> bool {
 
 #[cfg(test)]
 mod mldsa_tests {
-    use crate::mldsa;
+    use silica_formats::mldsa;
     use std::borrow::ToOwned;
     use std::process::Command;
     use std::vec::Vec;
@@ -78,7 +78,7 @@ mod mldsa_tests {
 
 #[cfg(test)]
 mod mldsa_sign_tests {
-    use crate::mldsa::{self, sign};
+    use silica_formats::mldsa::{self, sign};
     use std::process::Command;
 
     #[test]
@@ -125,7 +125,7 @@ mod mldsa_sign_tests {
 
 #[cfg(test)]
 mod ed25519_tests {
-    use crate::ed25519::{self, sign};
+    use silica_formats::ed25519::{self, sign};
     use std::process::Command;
     use std::string::String;
     use std::vec::Vec;

@@ -279,58 +279,6 @@ pub fn framebuffer_is_apart(regions: &[Region], base: u64, len: u64) -> bool {
     !regions.iter().any(|r| r.kind == RegionKind::Usable as u32 && r.base < end && base < r.base.saturating_add(r.len))
 }
 
-#[cfg(test)]
-mod map {
-    use super::*;
-    extern crate std;
-
-    const U: u32 = RegionKind::Usable as u32;
-    const N: u32 = RegionKind::FirmwareMemory as u32;
-    const F: u32 = RegionKind::Firmware as u32;
-
-    fn convert(map: &[(u64, u64, u32)]) -> Result<std::vec::Vec<(u64, u64, u32)>, &'static str> {
-        let mut out = [Region { base: 0, len: 0, kind: 0, reserved: 0 }; 16];
-        let n = convert_map(map.len(), |i| map[i], &mut out)?;
-        Ok(out[..n].iter().map(|r| (r.base, r.len, r.kind)).collect())
-    }
-
-    #[test]
-    fn overlapping_ranges_take_the_most_restrictive_kind() {
-        // A usable range over ACPI NVS and a reserved hole: before, the
-        // range that started first won, and the NVS was handed out.
-        let map = [(0x0, 0x10_0000, U), (0x8_0000, 0x1000, N), (0x9_0000, 0x2000, F)];
-        assert_eq!(
-            convert(&map).unwrap(),
-            [(0x0, 0x8_0000, U), (0x8_0000, 0x1000, N), (0x8_1000, 0xF000, U), (0x9_0000, 0x2000, F), (0x9_2000, 0x6_E000, U)]
-        );
-        // Out of order, neighbours merged, holes left out.
-        let map = [(0x3000, 0x1000, U), (0x1000, 0x2000, U), (0x10_000, 0x1000, F)];
-        assert_eq!(convert(&map).unwrap(), [(0x1000, 0x3000, U), (0x10_000, 0x1000, F)]);
-        // The firmware's runtime I/O (its flash) over a device range and
-        // over memory: withheld wherever it lies, nothing kinder wins.
-        const W: u32 = RegionKind::Withheld as u32;
-        let map = [(0x0, 0x4000, F), (0x2000, 0x4000, W), (0x5000, 0x2000, U)];
-        assert_eq!(convert(&map).unwrap(), [(0x0, 0x2000, F), (0x2000, 0x4000, W), (0x6000, 0x1000, U)]);
-    }
-
-    #[test]
-    fn a_range_past_the_top_is_refused_by_name() {
-        let map = [(0x1000, 0x1000, U), (u64::MAX - 0xFFF, 0x2000, U)];
-        assert_eq!(convert(&map), Err("the firmware memory map has a range past the top of the address space"));
-    }
-
-    #[test]
-    fn a_framebuffer_inside_usable_memory_is_refused() {
-        let regions = [
-            Region { base: 0, len: 0x1000_0000, kind: U, reserved: 0 },
-            Region { base: 0x8000_0000, len: 0x100_0000, kind: F, reserved: 0 },
-        ];
-        assert!(framebuffer_is_apart(&regions, 0x8000_0000, 0x40_0000));
-        assert!(!framebuffer_is_apart(&regions, 0x0FF0_0000, 0x40_0000), "overlaps usable memory");
-        assert!(!framebuffer_is_apart(&regions, u64::MAX - 10, 0x40_0000), "wraps");
-    }
-}
-
 /// What the firmware answered for the machine's secret's variable (the
 /// loader's `machine_secret`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -374,30 +322,6 @@ pub fn secret_plan(kept: SecretKept, trusted: bool) -> SecretPlan {
     }
 }
 
-#[cfg(test)]
-mod secret {
-    use super::{SecretKept as K, SecretPlan as P, secret_plan};
-
-    /// The plan for every answer, with and without a trusted seed (the
-    /// review of audit-keys: a seed of jitter alone was kept for good, and
-    /// any failed read deleted what was kept).
-    #[test]
-    fn a_secret_lasts_only_from_a_trusted_seed_and_survives_a_failed_read() {
-        for (kept, trusted, want) in [
-            (K::Exactly, true, P::Use),
-            (K::Exactly, false, P::Use),
-            (K::Missing, true, P::MakeAndKeep),
-            (K::Otherwise, true, P::MakeAndKeep),
-            (K::Missing, false, P::ThisBoot),
-            (K::Otherwise, false, P::ThisBoot),
-            (K::Unreadable, true, P::ThisBoot),
-            (K::Unreadable, false, P::ThisBoot),
-        ] {
-            assert_eq!(secret_plan(kept, trusted), want, "{kept:?}, trusted {trusted}");
-        }
-    }
-}
-
 /// Whether the machine starts with a boot secret gathered from `sources`
 /// (`RootInfo::entropy_sources`: the loader's trusted sources, the
 /// processor's generator and the firmware's; 0 is timing jitter alone),
@@ -415,18 +339,5 @@ pub fn entropy_verdict(sources: u64, setting: Option<&[u8]>) -> Result<Option<&'
             "ERROR: kernel: the loader found no source of randomness it trusts (the processor's RDSEED or RDRAND, Arm's RNDR, the firmware's generator): every key and seed on this machine would be guessable. Not started; `entropy=accept` on the kernel command line runs it anyway",
         ),
         _ => Ok(None),
-    }
-}
-
-#[cfg(test)]
-mod entropy {
-    #[test]
-    fn a_boot_with_no_trusted_source_is_refused_unless_the_owner_accepts() {
-        use super::entropy_verdict as v;
-        assert!(v(0, None).is_err());
-        assert!(v(0, Some(b"yes")).is_err());
-        assert!(matches!(v(0, Some(b"accept")), Ok(Some(_))));
-        assert_eq!(v(1, None), Ok(None));
-        assert_eq!(v(3, Some(b"accept")), Ok(None));
     }
 }

@@ -1,7 +1,7 @@
 //! Every command, against a TPM: `swtpm`, started here on a socket. Where
 //! there is no `swtpm` the test says so and checks nothing (CI installs
 //! it).
-use crate::tpm2::{self as cmd, Command, Error};
+use silica_formats::tpm2::{self as cmd, Command, Error};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command as Process, Stdio};

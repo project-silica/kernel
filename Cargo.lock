@@ -226,6 +226,9 @@ version = "0.0.0"
 [[package]]
 name = "silica-formats"
 version = "0.0.0"
+dependencies = [
+ "silica-formats",
+]
 
 [[package]]
 name = "smallvec"
