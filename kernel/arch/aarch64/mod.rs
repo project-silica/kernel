@@ -1321,6 +1321,13 @@ extern "C" fn kmain(info: u64) -> ! {
     // before the root task is told how many there are.
     let cpus = if cpus > 1 { smp::launch(cpus) } else { 1 };
     k.set_cpu_count(cpus);
+    let mut cpu_llc = [0u16; silica_abi::root::MAX_CPUS];
+    for (i, dst) in cpu_llc.iter_mut().take(cpus).enumerate() {
+        let mpidr = gic::MPIDR[i].load(Ordering::Relaxed);
+        if mpidr != u64::MAX {
+            *dst = ((mpidr >> 8) & 0xFFFF) as u16;
+        }
+    }
     let spec = RootSpec {
         regions,
         elf: image,
@@ -1338,6 +1345,7 @@ extern "C" fn kmain(info: u64) -> ! {
         entropy_sources: bi.entropy_sources,
         cmdline: cmdline.0,
         cpus: cpus as u64,
+        cpu_llc: &cpu_llc[..cpus],
         last_panic,
     };
     if let Err(e) = k.boot_root(&spec) {

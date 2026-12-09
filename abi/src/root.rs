@@ -73,6 +73,8 @@ pub const ENTROPY_FIRMWARE: u64 = 1;
 pub const ENTROPY_CPU: u64 = 2;
 /// Most Untyped descriptors in a [`RootInfo`].
 pub const MAX_UNTYPED: usize = 1000;
+/// Most processors described in [`RootInfo::cpu_llc`].
+pub const MAX_CPUS: usize = 256;
 
 /// One Untyped capability handed to the root task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +167,9 @@ pub struct RootInfo {
     /// lines, the panic and its backtrace (the kernel says it whole on the
     /// console when it boots).
     pub last_panic: [u8; LAST_PANIC],
+    /// Last-level cache / cluster domain ID per logical processor (`0..cpus`).
+    /// Processors sharing a value share an LLC domain (0 when topology is flat).
+    pub cpu_llc: [u16; MAX_CPUS],
 }
 
 /// How much of the last boot's crash record [`RootInfo`] carries.

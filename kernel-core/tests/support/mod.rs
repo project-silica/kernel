@@ -514,6 +514,7 @@ impl Machine {
             entropy_sources: 0,
             cmdline: b"test=host",
             cpus: cpus as u64,
+            cpu_llc: &[],
             last_panic: &[],
         };
         k.set_cpu_count(cpus);

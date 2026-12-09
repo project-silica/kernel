@@ -437,7 +437,7 @@ impl<H: Hal> Kernel<H> {
             }
         } else {
             self.hal.tlb_flush(a + PAGE, vaddr, size);
-            self.shoot_later(a + PAGE);
+            self.shoot_later(a + PAGE, vaddr, size);
         }
         let (p, n) = (slot.mprev.get(), slot.mnext.get());
         if p != 0 {
@@ -776,13 +776,16 @@ impl<H: Hal> Kernel<H> {
         // This covers anything left to tell of that root (`shoot_later`).
         if self.me().shoot.get() == root {
             self.me().shoot.set(0);
+            self.me().shoot_lo.set(0);
+            self.me().shoot_hi.set(0);
         }
         if !H::KERNEL_IN_ROOT || self.ncpu() == 1 {
-            self.shoot_down(root);
+            self.shoot_down(root, 0, u64::MAX);
             return;
         }
         for (i, cpu) in self.others() {
             if cpu.runs_on(root) {
+                cpu.flush_hi.set(u64::MAX);
                 cpu.flush.set(true);
                 cpu.dirty.set(true);
                 cpu.leave.ask(root);
@@ -800,24 +803,32 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// A mapping of address space `root` was removed in this global entry
-    /// (every lock held): the other processors are told when the entry lets
-    /// go of the locks ([`Kernel::shoot_pending`], from `go_local`), once
-    /// for every mapping it removed in that space. Told at each mapping,
-    /// an unmap of many frames brought every processor running in the
-    /// space into the kernel, its translations dropped, once a frame, as
-    /// often as a program cared to ask (the 2026-11-27 audit: N3). Nothing
-    /// can come of the delay: the caller is still in its call, and nobody
-    /// else runs kernel code before the locks go. A second space's removal
-    /// tells the first's at once.
-    /// (With one processor nothing is told: `shoot_down` returns at once.)
     #[inline(always)]
-    fn shoot_later(&self, root: Paddr) {
+    fn shoot_later(&self, root: Paddr, vaddr: u64, size: u64) {
         debug_assert!(self.global.get() || self.ncpu() == 1, "a mapping removed without every lock");
-        let was = self.me().shoot.replace(root);
-        if was != 0 && was != root {
-            self.shoot_down(was);
+        let me = self.me();
+        let end = vaddr.saturating_add(size);
+        let was = me.shoot.get();
+        if was == root {
+            let hi = me.shoot_hi.get();
+            if hi != u64::MAX {
+                let lo = me.shoot_lo.get().min(vaddr);
+                let nh = hi.max(end);
+                if nh.saturating_sub(lo) <= 16 * PAGE {
+                    me.shoot_lo.set(lo);
+                    me.shoot_hi.set(nh);
+                } else {
+                    me.shoot_hi.set(u64::MAX);
+                }
+            }
+            return;
         }
+        if was != 0 {
+            self.shoot_down(was, me.shoot_lo.get(), me.shoot_hi.get());
+        }
+        me.shoot.set(root);
+        me.shoot_lo.set(vaddr);
+        me.shoot_hi.set(if size <= 16 * PAGE { end } else { u64::MAX });
     }
 
     /// Tell the other processors of what this global entry unmapped
@@ -827,7 +838,8 @@ impl<H: Hal> Kernel<H> {
         let me = self.me();
         let r = me.shoot.replace(0);
         if r != 0 {
-            self.shoot_down(r);
+            let (lo, hi) = (me.shoot_lo.replace(0), me.shoot_hi.replace(0));
+            self.shoot_down(r, lo, hi);
         }
         if me.reload.replace(false) {
             self.reload_others();
@@ -847,18 +859,32 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// Mappings of address space `root` were removed: no other processor
-    /// may go on using a cached translation. One that has it loaded is
-    /// brought into the kernel and starts over with nothing cached; the
-    /// others forget what they had.
-    fn shoot_down(&self, root: Paddr) {
+    /// Mappings `[lo, hi)` of address space `root` were removed: no other
+    /// processor may go on using a cached translation. Small ranges (`<= 16`
+    /// pages) flush selectively via `tlb_flush` without dropping unrelated
+    /// TLB entries; larger ranges or evictions (`hi == u64::MAX`) do a full reset.
+    fn shoot_down(&self, root: Paddr, lo: u64, hi: u64) {
         if self.ncpu() == 1 {
             return;
         }
+        let selective = hi != u64::MAX && hi > lo && hi.saturating_sub(lo) <= 16 * PAGE;
         for (i, cpu) in self.others() {
             if cpu.runs_on(root) {
+                if selective && (!cpu.flush.get() || (cpu.flush_root.get() == root && cpu.flush_hi.get() != u64::MAX)) {
+                    let (nlo, nhi) = if cpu.flush.get() { (cpu.flush_lo.get().min(lo), cpu.flush_hi.get().max(hi)) } else { (lo, hi) };
+                    if nhi.saturating_sub(nlo) <= 16 * PAGE {
+                        cpu.flush_root.set(root);
+                        cpu.flush_lo.set(nlo);
+                        cpu.flush_hi.set(nhi);
+                    } else {
+                        cpu.flush_hi.set(u64::MAX);
+                        cpu.dirty.set(true);
+                    }
+                } else {
+                    cpu.flush_hi.set(u64::MAX);
+                    cpu.dirty.set(true);
+                }
                 cpu.flush.set(true);
-                cpu.dirty.set(true);
                 self.hal.kick(i, true);
             } else {
                 self.hal.tlb_forget(root, i);

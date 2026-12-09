@@ -1670,7 +1670,7 @@ fn kmain_on_cpu(entered: u64, bi: BootInfo) -> ! {
     // device for a driver like any other: the kernel has no use for them
     // after the loader's measurements, and kept, no program could seal
     // to the machine or attest it.
-    let mut reserved = [(0u64, 0u64); 18];
+    let mut reserved = [(0u64, 0u64); 32];
     reserved[0] = (0xFEC0_0000, 0xFED4_0000);
     reserved[1] = (0xFED4_5000, 0xFEF0_0000);
     let t_iommu = rdtsc();
@@ -1744,6 +1744,29 @@ fn kmain_on_cpu(entered: u64, bi: BootInfo) -> ! {
     // firmware puts 64-bit device registers above all memory.
     let width = if cpuid(0x8000_0000, 0)[0] >= 0x8000_0008 { (cpuid(0x8000_0008, 0)[0] & 0xFF) as u64 } else { 36 };
     let top = regions.last().map_or(0, |r| r.base + r.len).max(1 << width.clamp(32, 46));
+    // Last-level cache sharing width from CPUID leaf 0x4 (max cache level).
+    let mut llc_shift = 0u32;
+    if cpuid(0, 0)[0] >= 4 {
+        let mut max_lvl = 0u32;
+        for sub in 0u32..16 {
+            let [eax, _, _, _] = cpuid(4, sub);
+            if eax & 0x1F == 0 {
+                break;
+            }
+            let lvl = (eax >> 5) & 7;
+            if lvl >= max_lvl {
+                max_lvl = lvl;
+                let sharing = ((eax >> 14) & 0xFFF) + 1;
+                llc_shift = sharing.next_power_of_two().trailing_zeros();
+            }
+        }
+    }
+    let mut cpu_llc = [0u16; silica_abi::root::MAX_CPUS];
+    for (i, dst) in cpu_llc.iter_mut().take(cpus).enumerate() {
+        if let Some(pc) = cpu::percpu_of(i) {
+            *dst = (pc.apic_id >> llc_shift) as u16;
+        }
+    }
     let spec = RootSpec {
         regions,
         elf: image,
@@ -1760,6 +1783,7 @@ fn kmain_on_cpu(entered: u64, bi: BootInfo) -> ! {
         entropy_sources: bi.entropy_sources,
         cmdline,
         cpus: cpus as u64,
+        cpu_llc: &cpu_llc[..cpus],
         last_panic,
     };
     if let Err(e) = k.boot_root(&spec) {

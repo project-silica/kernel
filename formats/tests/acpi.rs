@@ -271,3 +271,47 @@ mod iort_tests {
         assert_eq!(iort_its_device(&looping, 0, 7), None);
     }
 }
+
+#[cfg(test)]
+mod dmar_tests {
+    use silica_formats::acpi::{DmarRmrr, dmar_rmrr};
+
+    fn rmrr_entry(seg: u16, base: u64, limit: u64) -> Vec<u8> {
+        let mut e = vec![0u8; 24];
+        e[0..2].copy_from_slice(&1u16.to_le_bytes()); // Type 1: RMRR
+        e[2..4].copy_from_slice(&24u16.to_le_bytes());
+        e[6..8].copy_from_slice(&seg.to_le_bytes());
+        e[8..16].copy_from_slice(&base.to_le_bytes());
+        e[16..24].copy_from_slice(&limit.to_le_bytes());
+        e
+    }
+
+    #[test]
+    fn parses_rmrr_regions_by_segment_and_ignores_malformed() {
+        let mut t = vec![0u8; 48];
+        t[0..4].copy_from_slice(b"DMAR");
+        // Type 0 DRHD entry (skipped by dmar_rmrr)
+        let mut drhd = vec![0u8; 16];
+        drhd[2..4].copy_from_slice(&16u16.to_le_bytes());
+        t.extend_from_slice(&drhd);
+        // Valid segment 0 RMRR
+        t.extend_from_slice(&rmrr_entry(0, 0x7A00_0000, 0x7A0F_FFFF));
+        // Different segment (filtered out)
+        t.extend_from_slice(&rmrr_entry(1, 0x8000_0000, 0x8001_FFFF));
+        // Inverted range (ignored)
+        t.extend_from_slice(&rmrr_entry(0, 0x9000_0000, 0x8FFF_FFFF));
+        // Second valid segment 0 RMRR
+        t.extend_from_slice(&rmrr_entry(0, 0xB000_0000, 0xB000_3FFF));
+        let got: Vec<_> = dmar_rmrr(&t, 0).collect();
+        assert_eq!(
+            got,
+            [
+                DmarRmrr { segment: 0, base: 0x7A00_0000, limit: 0x7A0F_FFFF },
+                DmarRmrr { segment: 0, base: 0xB000_0000, limit: 0xB000_3FFF },
+            ]
+        );
+        for cut in 0..t.len() {
+            let _ = dmar_rmrr(&t[..cut], 0).count();
+        }
+    }
+}
