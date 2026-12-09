@@ -410,6 +410,7 @@ impl<H: Hal> Kernel<H> {
     /// Charge the time since the last charge to processor `cpu`'s account:
     /// to its context, and (fair) to its own standing among the context's
     /// threads, which share equally.
+    #[inline(never)]
     pub(crate) fn charge(&self, cpu: &Cpu, now: u64) {
         let ran = now.saturating_sub(cpu.since.get());
         cpu.since.set(now);
@@ -427,25 +428,37 @@ impl<H: Hal> Kernel<H> {
             return;
         }
         let sh = &sc.share;
-        let on_members = sh.top.top.get() == a || th.rq_up.get() != 0;
+        let solo = sh.first.get() == 0 || (cpu.fq_first.get() == s && cpu.fq_last.get() == s);
+        if cpu.cur.get() != a || sc.weight.get() != SCHED_DEFAULT_WEIGHT || !solo {
+            return self.charge_slow(cpu, s, a, ran);
+        }
+        th.vr.set(th.vr.get().wrapping_add(ran));
+        sh.vr.set(sh.vr.get().wrapping_add(ran));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn charge_slow(&self, cpu: &Cpu, s: Paddr, a: Paddr, ran: u64) {
+        let (th, sc) = (self.thread(a), self.sched(s));
+        let sh = &sc.share;
+        let on_members = cpu.cur.get() != a && (sh.top.top.get() == a || th.rq_up.get() != 0);
+        let members = Members(self, sh);
         if on_members {
-            let members = Members(self, sh);
             crate::order::remove(&members, a);
-            th.vr.set(th.vr.get().saturating_add(ran));
+        }
+        th.vr.set(th.vr.get().wrapping_add(ran));
+        if on_members {
             crate::order::insert(&members, a, false);
-        } else {
-            th.vr.set(th.vr.get().saturating_add(ran));
         }
         let delta = scaled(ran, sc.weight.get());
-        // A context in the processor's tree moves to its new place (alone
-        // there, it is in place whatever its key).
-        if sh.first.get() != 0 && !(cpu.fq_first.get() == s && cpu.fq_last.get() == s) {
-            let shares = Shares(self, cpu);
+        let move_share = sh.first.get() != 0 && !(cpu.fq_first.get() == s && cpu.fq_last.get() == s);
+        let shares = Shares(self, cpu);
+        if move_share {
             crate::order::remove(&shares, s);
-            sh.vr.set(sh.vr.get().saturating_add(delta));
+        }
+        sh.vr.set(if move_share { sh.vr.get().saturating_add(delta) } else { sh.vr.get().wrapping_add(delta) });
+        if move_share {
             crate::order::insert(&shares, s, false);
-        } else {
-            sh.vr.set(sh.vr.get().wrapping_add(delta));
         }
     }
 
