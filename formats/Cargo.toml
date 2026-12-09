@@ -13,3 +13,6 @@ workspace = true
 # Making keys and signatures (the image build's tool); the loader and the
 # kernel are built without: they verify.
 sign = []
+
+[dev-dependencies]
+silica-formats = { path = ".", features = ["sign"] }

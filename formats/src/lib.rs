@@ -24,9 +24,5 @@ pub mod pkgsig;
 pub mod ramdisk;
 pub mod sha512;
 pub mod shake;
-#[cfg(test)]
-mod sig_tests;
 pub mod slots;
 pub mod tpm2;
-#[cfg(test)]
-mod tpm2_tests;
