@@ -668,7 +668,15 @@ impl<H: Hal> Kernel<H> {
             Syscall::Map => {
                 let (_, asp) = self.ccap(t, a[0], ObjectType::AddressSpace, Rights::WRITE)?;
                 let (fs, _) = self.ccap(t, a[1], ObjectType::Frame, Rights::NONE)?;
-                self.map(asp.obj, fs, a[2], Rights(a[3] as u8))?;
+                if a[3] & !(Rights::ALL.0 as u64 | silica_abi::MAP_WRITE_COMBINE) != 0 {
+                    return Err(Error::BadArg);
+                }
+                let rights = Rights((a[3] & Rights::ALL.0 as u64) as u8);
+                if a[3] & silica_abi::MAP_WRITE_COMBINE != 0 {
+                    self.map_wc(asp.obj, fs, a[2], rights)?;
+                } else {
+                    self.map(asp.obj, fs, a[2], rights)?;
+                }
                 Ok(Exit::Done)
             }
             Syscall::Unmap => {

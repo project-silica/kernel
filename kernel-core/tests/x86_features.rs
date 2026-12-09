@@ -227,3 +227,27 @@ fn fault_msi_uses_extended_dest_id_with_eime() {
     assert_eq!(fault_msi(0x105, true, 0xF1), Some((0xF1, 0xFEE0_5000, 0x100)));
     assert_eq!(fault_msi(u32::MAX, true, 0xF1), None);
 }
+
+/// Tiger Lake-LP (Intel NUC11PAQ) exposes two segment-0 DRHDs: DRHD0 scoped
+/// explicitly to Iris Xe iGPU `00:02.0` and DRHD1 with `INCLUDE_PCI_ALL`
+/// covering xHCI (`00:14.0`), HDA (`00:1f.3`), NVMe, and I225-V behind root
+/// ports. Every segment-0 endpoint is covered while segment 1 remains excluded.
+#[test]
+fn tiger_lake_dual_drhd_covers_igpu_and_pch_devices() {
+    use kernel_core::x86::{MAX_PATH, Scope, covered};
+    let mut path = [(0u8, 0u8); MAX_PATH];
+    path[0] = (2, 0); // 00:02.0 iGPU
+    let igpu = Scope { sub: false, start_bus: 0, path, len: 1 };
+    let no_bridges = |_, _| None;
+    let id = |seg: u32, bus: u32, dev: u32, func: u32| seg << 16 | bus << 8 | dev << 3 | func;
+    // DRHD0 alone covers only iGPU 00:02.0.
+    assert!(covered(id(0, 0, 2, 0), false, &[igpu], no_bridges));
+    assert!(!covered(id(0, 0, 0x14, 0), false, &[igpu], no_bridges));
+    // With DRHD1 INCLUDE_PCI_ALL, iGPU + xHCI + HDA + bridged I225-V/NVMe are covered.
+    assert!(covered(id(0, 0, 2, 0), true, &[igpu], no_bridges));
+    assert!(covered(id(0, 0, 0x14, 0), true, &[igpu], no_bridges));
+    assert!(covered(id(0, 0, 0x1f, 3), true, &[igpu], no_bridges));
+    assert!(covered(id(0, 2, 0, 0), true, &[igpu], no_bridges));
+    // Segment 1 stays excluded until multi-segment VT-d lands.
+    assert!(!covered(id(1, 0, 0, 0), true, &[igpu], no_bridges));
+}

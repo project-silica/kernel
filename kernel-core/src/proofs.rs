@@ -64,7 +64,7 @@ impl Hal for ProofHal {
     fn pte_table(table: Paddr) -> u64 {
         table | 1
     }
-    fn pte_leaf(frame: Paddr, _: Rights, _: u8, _: bool) -> u64 {
+    fn pte_leaf(frame: Paddr, _: Rights, _: u8, _: crate::hal::Cache) -> u64 {
         frame | 1
     }
     fn pte_present(pte: u64) -> bool {
