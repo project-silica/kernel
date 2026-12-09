@@ -61,6 +61,8 @@ pub struct RootSpec<'a> {
     pub cmdline: &'a [u8],
     /// Number of processors.
     pub cpus: u64,
+    /// Last-level cache / cluster domain ID per logical processor (`0..cpus`).
+    pub cpu_llc: &'a [u16],
     /// The last boot's crash record, as the kernel found it (empty: none).
     pub last_panic: &'a [u8],
 }
@@ -282,6 +284,10 @@ impl<H: Hal> Kernel<H> {
         let last = &spec.last_panic[..spec.last_panic.len().min(silica_abi::root::LAST_PANIC)];
         put(offset_of!(RootInfo, last_panic_len), &[last.len() as u64]);
         self.phys.write_bytes(info + offset_of!(RootInfo, last_panic) as u64, last);
+        let llc_off = offset_of!(RootInfo, cpu_llc) as u64;
+        for (i, &id) in spec.cpu_llc.iter().take(silica_abi::root::MAX_CPUS).enumerate() {
+            self.phys.write_bytes(info + llc_off + (i * 2) as u64, &id.to_le_bytes());
+        }
 
         // The thread: its CapSpace, address space and IPC buffer, then go.
         let t = self.slot(slot(SLOT_THREAD)).obj.get();

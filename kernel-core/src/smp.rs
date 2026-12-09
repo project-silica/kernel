@@ -269,8 +269,16 @@ pub struct Cpu {
     pub(crate) pause_seen: Cell<(u64, u64)>,
     /// An address space whose mappings this global entry removed: the
     /// other processors are told once, when it lets go of every lock
-    /// ([`Kernel::go_local`]), not once a mapping (0: none).
+    /// ([`Kernel::go_local`]), not once a mapping (0: none), with the
+    /// bounding `[shoot_lo, shoot_hi)` range (`shoot_hi == u64::MAX`: full).
     pub(crate) shoot: Cell<Paddr>,
+    pub(crate) shoot_lo: Cell<u64>,
+    pub(crate) shoot_hi: Cell<u64>,
+    /// Selective TLB flush target queued for this processor by a remote
+    /// shootdown (`flush_hi == u64::MAX`: full flush + root reload).
+    pub(crate) flush_root: Cell<Paddr>,
+    pub(crate) flush_lo: Cell<u64>,
+    pub(crate) flush_hi: Cell<u64>,
     /// A capability to an address space went in this global entry: every
     /// other processor looks again at what it should have loaded, told
     /// once when the entry lets go of every lock.
@@ -332,6 +340,11 @@ impl Cpu {
             spins: core::sync::atomic::AtomicU64::new(0),
             pause_seen: Cell::new((0, 0)),
             shoot: Cell::new(0),
+            shoot_lo: Cell::new(0),
+            shoot_hi: Cell::new(0),
+            flush_root: Cell::new(0),
+            flush_lo: Cell::new(0),
+            flush_hi: Cell::new(0),
             reload: Cell::new(false),
         }
     }
@@ -497,9 +510,16 @@ impl<H: Hal> Kernel<H> {
 
     fn catch_up(&self, me: &Cpu) {
         if me.flush.replace(false) {
-            self.hal.tlb_reset();
-            me.forget_root();
-            me.dirty.set(true);
+            let root = me.flush_root.replace(0);
+            let lo = me.flush_lo.replace(0);
+            let hi = me.flush_hi.replace(0);
+            if hi != u64::MAX && hi > lo && root != 0 && me.loaded_root.get() == root {
+                self.hal.tlb_flush(root, lo, hi - lo);
+            } else {
+                self.hal.tlb_reset();
+                me.forget_root();
+                me.dirty.set(true);
+            }
         }
     }
 

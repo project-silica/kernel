@@ -1017,12 +1017,13 @@ fn unmapping_brings_a_processor_running_in_that_address_space_into_the_kernel() 
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::Frame, 12, FREE + 5, 1);
     m.ok(S::Map, [SLOT_ASPACE, FREE + 5, 0x3000_0000, 3, 0, 0]);
-    let kicks = m.k.hal.kicks.borrow().len();
+    let (kicks, flushes) = (m.k.hal.kicks.borrow().len(), m.k.hal.flushes.get());
     m.ok(S::Unmap, [FREE + 5, 0, 0, 0, 0, 0]);
     assert_eq!(m.k.hal.kicks.borrow()[kicks..], [(1, true)], "processor 1 runs a thread in the root address space");
     assert_eq!(m.k.hal.resets.get(), 0);
     m.settle(1);
-    assert_eq!(m.k.hal.resets.get(), 1, "it drops its cached translations before running user code again");
+    assert_eq!(m.k.hal.resets.get(), 0, "1-page shootdown flushes selectively without a full TLB reset");
+    assert_eq!(m.k.hal.flushes.get(), flushes + 2, "both processors flush the unmapped page");
     // An address space never bound to another processor unmaps locally without
     // taking every lock, kicking, or forgetting; one bound to a thread on
     // processor 1 that is not currently loaded there needs no interrupt, only
@@ -1540,6 +1541,32 @@ fn charge_reorders_queued_donor_in_schedctx() {
     // All runqueue AVL trees must remain ordered after charging.
     let _ = (cs, peer);
     m.k.check_runqueues().unwrap();
+}
+
+#[test]
+fn selective_tlb_shootdown_flushes_range_without_full_reset() {
+    let (m, _t1) = two_processors();
+    let (ut, _) = m.big_untyped();
+    // Map a single 4 KiB frame and a 2 MiB frame into the shared root address space.
+    m.on(0);
+    m.retype(ut, T::Frame, 12, FREE + 10, 1);
+    m.ok(S::Map, [SLOT_ASPACE, FREE + 10, 0x2000_0000, Rights::READ.0 as u64, 0, 0]);
+    m.retype(ut, T::Frame, 21, FREE + 11, 1);
+    m.ok(S::Map, [SLOT_ASPACE, FREE + 11, 0x4000_0000, Rights::READ.0 as u64, 0, 0]);
+    // Unmap the single 4 KiB page on CPU 0 -> CPU 1 processes selective flush, NOT full reset.
+    let flushes0 = m.k.hal.flushes.get();
+    let resets0 = m.k.hal.resets.get();
+    m.ok(S::Unmap, [FREE + 10, 0, 0, 0, 0, 0]);
+    m.on(1);
+    m.tick();
+    assert_eq!(m.k.hal.resets.get(), resets0, "1-page shootdown must not do a full TLB reset");
+    assert!(m.k.hal.flushes.get() >= flushes0 + 2, "both CPUs must flush the 1-page range");
+    // Unmap the 2 MiB (> 16 pages) frame on CPU 0 -> CPU 1 falls back to full TLB reset.
+    m.on(0);
+    m.ok(S::Unmap, [FREE + 11, 0, 0, 0, 0, 0]);
+    m.on(1);
+    m.tick();
+    assert_eq!(m.k.hal.resets.get(), resets0 + 1, "large >16-page shootdown must do a full TLB reset");
 }
 
 /// An address space made for devices: frames mapped in it are what the

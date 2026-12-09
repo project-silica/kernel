@@ -487,6 +487,18 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
     {
         *slot = (u, u + PAGE);
     }
+    // Firmware-managed DMA ranges (DMAR Type 1 RMRR: USB, iGPU, BMC): keep
+    // them out of usable RAM handed to userspace and log them on boot.
+    for rmrr in silica_formats::acpi::dmar_rmrr(dmar, 0) {
+        let lo = rmrr.base & !(PAGE - 1);
+        let hi = (rmrr.limit | (PAGE - 1)).saturating_add(1);
+        klog!(super::kernel(), "kernel: DMAR RMRR [{:#x}..={:#x}] reserved from usable RAM", rmrr.base, rmrr.limit);
+        if let Some(slot) = reserved.iter_mut().find(|r| r.1 == 0) {
+            *slot = (lo, hi);
+        } else {
+            klog!(super::kernel(), "kernel: WARNING: DMAR RMRR [{lo:#x}..{hi:#x}) exceeded reserved table capacity");
+        }
+    }
     s.top = 1 << mgaw.min(if s.four_levels { 48 } else { 39 });
     TOP.store(s.top, Ordering::Release);
     LARGE.store(s.large, Ordering::Release);

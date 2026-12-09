@@ -34,6 +34,12 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     for (segment, rid) in [(0, 0), (0, 0x0008), (0, 0xFFFF), (1, 0x0100), (u32::MAX, u32::MAX)] {
         let _ = acpi::iort_its_device(data, segment, rid);
     }
+    // The input as a DMAR table: RMRR regions for segments 0 and 1.
+    for seg in [0u16, 1] {
+        for r in acpi::dmar_rmrr(data, seg).take(64) {
+            assert!(r.base <= r.limit && r.segment == seg);
+        }
+    }
     // The input as an AML table (a DSDT or SSDT).
     for hid in [&b"ARMH0011"[..], b"PNP0A08", b"A"] {
         for r in acpi::devices(data, hid).take(256) {

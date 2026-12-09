@@ -357,3 +357,44 @@ pub fn mcfg_windows(mcfg: &[u8], segment: u16) -> impl Iterator<Item = (u64, u8,
             (base, e[10], e[11])
         })
 }
+
+/// One ACPI DMAR Reserved Memory Region Reporting (RMRR, type 1) entry:
+/// physical addresses `[base, limit]` (inclusive) that firmware-managed
+/// devices (USB, integrated GPU, BMC) may DMA into during and after handoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmarRmrr {
+    /// PCI segment group number.
+    pub segment: u16,
+    /// Lowest physical byte address of the reserved region.
+    pub base: u64,
+    /// Highest physical byte address of the reserved region (inclusive).
+    pub limit: u64,
+}
+
+/// Every valid DMAR RMRR (type 1) entry for PCI `segment` in `dmar`
+/// (Intel VT-d Architecture Specification §8.4). Truncated entries and
+/// inverted ranges (`limit < base`) are ignored without panicking.
+pub fn dmar_rmrr(dmar: &[u8], segment: u16) -> impl Iterator<Item = DmarRmrr> + '_ {
+    let mut o = 48usize;
+    core::iter::from_fn(move || {
+        while o + 4 <= dmar.len() {
+            let ty = u16::from_le_bytes([dmar[o], dmar[o + 1]]);
+            let len = u16::from_le_bytes([dmar[o + 2], dmar[o + 3]]) as usize;
+            if len < 4 || o.checked_add(len).is_none_or(|e| e > dmar.len()) {
+                o = dmar.len();
+                return None;
+            }
+            let e = &dmar[o..o + len];
+            o += len;
+            if ty == 1 && e.len() >= 24 {
+                let seg = u16::from_le_bytes([e[6], e[7]]);
+                let base = u64::from_le_bytes([e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]]);
+                let limit = u64::from_le_bytes([e[16], e[17], e[18], e[19], e[20], e[21], e[22], e[23]]);
+                if seg == segment && base <= limit {
+                    return Some(DmarRmrr { segment: seg, base, limit });
+                }
+            }
+        }
+        None
+    })
+}
