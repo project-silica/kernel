@@ -54,8 +54,12 @@ pub const GLOBAL_SHARE: u64 = crate::tuned(option_env!("SILICA_TUNE_GLOBAL_SHARE
 /// before its share holds it back: a program's start, the boot.
 pub const GLOBAL_BURST_NS: u64 = crate::tuned(option_env!("SILICA_TUNE_GLOBAL_BURST"), 5_000_000);
 
-/// Most processors the kernel will run.
+/// Most processors the kernel will run. Smaller under Miri (`TEST_CPUS` is 4)
+/// so host tests do not construct a 256 KiB `CpuTable` per `Machine::new`.
+#[cfg(not(miri))]
 pub const MAX_CPUS: usize = 256;
+#[cfg(miri)]
+pub const MAX_CPUS: usize = 8;
 
 /// How long one processor waits for another (its lock, its entry into the
 /// kernel, its leaving a root) before the machine stops, naming it. Every

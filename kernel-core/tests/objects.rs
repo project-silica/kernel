@@ -141,12 +141,13 @@ fn retype_checks_and_untyped_balances() {
 fn large_retype_is_preempted_and_restarted_without_repeating_work() {
     let m = Machine::new(16);
     let (ut, d) = m.big_untyped();
-    assert!(d.bits >= 22);
+    let bits: u64 = if cfg!(miri) { 15 } else { 22 };
+    assert!(d.bits as u64 >= bits);
     m.k.hal.pending.set(5);
-    m.retype(ut, T::Frame, 22, FREE, 1);
+    m.retype(ut, T::Frame, bits, FREE, 1);
     assert_eq!(m.k.hal.pending.get(), 0, "the retype polled for interrupts while zeroing");
     let f = m.cap(FREE).unwrap();
-    assert!(m.is_zero(f.obj, 1 << 22));
+    assert!(m.is_zero(f.obj, 1 << bits));
 }
 
 #[test]
@@ -1510,9 +1511,35 @@ fn a_revoked_ipc_buffer_is_not_written_by_its_thread() {
     support::fuzz::run(include_bytes!("../fuzz/corpus/syscalls/buffer-written-after-its-frame-was-revoked"));
 }
 
+#[cfg(not(miri))]
 #[test]
 fn runqueue_tree_stays_ordered_on_fuzz_reproducer() {
     support::fuzz::run(include_bytes!("../fuzz/corpus/syscalls/crash-078d37f9e5280a0b9d54a398b4041ffb032ff42b"));
+}
+
+#[test]
+fn charge_reorders_queued_donor_in_schedctx() {
+    let m = Machine::new(16);
+    let (ut, _) = m.big_untyped();
+    let cs = SLOT_CAPSPACE;
+    // Two peers in the same fair SchedContext plus a server on an endpoint.
+    m.retype(ut, T::Endpoint, 0, FREE, 1);
+    let ep = FREE;
+    let donor = m.spawn(ut, FREE + 1);
+    let peer = m.spawn(ut, FREE + 2);
+    let server = m.spawn(ut, FREE + 3);
+    // Server waits on the endpoint; donor calls it and lends its SchedContext.
+    m.sys_as(server, S::Recv, [ep, 0, 0, 0, 0, 0]);
+    m.sys_as(donor, S::Call, [ep, 0, 0, 0, 0, 0]);
+    // Advance time while server runs on donor's context, then reply so donor
+    // re-enters the SchedContext's Members AVL tree alongside peer and root.
+    m.k.hal.now.set(m.k.hal.now.get() + 5_000_000);
+    m.sys_as(server, S::ReplyRecv, [ep, 0, 0, 0, 0, 0]);
+    m.k.hal.now.set(m.k.hal.now.get() + 5_000_000);
+    m.tick();
+    // All runqueue AVL trees must remain ordered after charging.
+    let _ = (cs, peer);
+    m.k.check_runqueues().unwrap();
 }
 
 /// An address space made for devices: frames mapped in it are what the

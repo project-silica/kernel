@@ -13,8 +13,12 @@ use crate::mem::Paddr;
 use crate::vm::AsHeader;
 use silica_abi::{ASPACE_IO, ASPACE_ISOLATED, ASPACE_MIN_BITS, Error, ObjectType, PAGE_BITS, RETYPE_MAX, Rights};
 
-/// Bytes zeroed between checks for a pending interrupt.
+/// Bytes zeroed between checks for a pending interrupt. Smaller under Miri so
+/// preemption tests hit the pause boundary without zeroing 4 MiB in Miri.
+#[cfg(not(miri))]
 const ZERO_CHUNK: u64 = 1 << 18;
+#[cfg(miri)]
+const ZERO_CHUNK: u64 = 1 << 12;
 
 impl<H: Hal> Kernel<H> {
     /// Create `count` objects of type `ty` from the Untyped in slot `us`,
