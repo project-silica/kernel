@@ -1510,6 +1510,11 @@ fn a_revoked_ipc_buffer_is_not_written_by_its_thread() {
     support::fuzz::run(include_bytes!("../fuzz/corpus/syscalls/buffer-written-after-its-frame-was-revoked"));
 }
 
+#[test]
+fn runqueue_tree_stays_ordered_on_fuzz_reproducer() {
+    support::fuzz::run(include_bytes!("../fuzz/corpus/syscalls/crash-078d37f9e5280a0b9d54a398b4041ffb032ff42b"));
+}
+
 /// An address space made for devices: frames mapped in it are what the
 /// devices attached to it reach, a device reaches nothing before it is
 /// attached and nothing once the address space is gone, and removing a

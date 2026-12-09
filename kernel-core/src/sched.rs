@@ -426,8 +426,16 @@ impl<H: Hal> Kernel<H> {
             sc.remaining.set(sc.remaining.get().saturating_sub(ran));
             return;
         }
-        th.vr.set(th.vr.get().wrapping_add(ran));
         let sh = &sc.share;
+        let on_members = sh.top.top.get() == a || th.rq_up.get() != 0;
+        if on_members {
+            let members = Members(self, sh);
+            crate::order::remove(&members, a);
+            th.vr.set(th.vr.get().saturating_add(ran));
+            crate::order::insert(&members, a, false);
+        } else {
+            th.vr.set(th.vr.get().saturating_add(ran));
+        }
         let delta = scaled(ran, sc.weight.get());
         // A context in the processor's tree moves to its new place (alone
         // there, it is in place whatever its key).
