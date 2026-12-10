@@ -435,8 +435,9 @@ extern "rust-preserve-none" fn trap_user(vector: u64, err: u64) -> ! {
             unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags)) }
             // The x86 error code's present, write and fetch bits as the
             // ABI's architecture-neutral access bits.
-            let access =
-                (err & 1) * silica_abi::FAULT_PRESENT | (err >> 1 & 1) * silica_abi::FAULT_WRITE | (err >> 4 & 1) * silica_abi::FAULT_FETCH;
+            let access = ((err & 1) * silica_abi::FAULT_PRESENT)
+                | (((err >> 1) & 1) * silica_abi::FAULT_WRITE)
+                | (((err >> 4) & 1) * silica_abi::FAULT_FETCH);
             k.fault(Fault::Page, cr2, access);
         }
         6 => k.fault(Fault::Instruction, 0, 0),

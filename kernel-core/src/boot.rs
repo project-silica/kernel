@@ -194,6 +194,51 @@ impl RegionTable {
         }
         None
     }
+
+    /// Withhold any `Usable` or `Loader` memory overlapping `[lo, hi)` by
+    /// marking it `Withheld` so neither `carve` nor `boot_root` hands it out as
+    /// usable RAM (used for firmware-declared DMAR RMRR ranges). Returns
+    /// `false` if splitting a region would exceed table capacity.
+    pub fn reserve(&mut self, lo: u64, hi: u64) -> bool {
+        if lo >= hi {
+            return true;
+        }
+        let mut i = 0;
+        while i < self.n {
+            let r = self.r[i];
+            if r.kind != RegionKind::Usable as u32 && r.kind != RegionKind::Loader as u32 {
+                i += 1;
+                continue;
+            }
+            let r_end = r.base.saturating_add(r.len);
+            if r_end <= lo || r.base >= hi {
+                i += 1;
+                continue;
+            }
+            let cut_lo = r.base.max(lo);
+            let cut_hi = r_end.min(hi);
+            let parts = [
+                (r.base, cut_lo - r.base, r.kind),
+                (cut_lo, cut_hi - cut_lo, RegionKind::Withheld as u32),
+                (cut_hi, r_end - cut_hi, r.kind),
+            ];
+            let keep = parts.iter().filter(|p| p.1 != 0).count();
+            if self.n + keep - 1 > self.r.len() {
+                return false;
+            }
+            self.r.copy_within(i + 1..self.n, i + keep);
+            let mut j = i;
+            for (base, len, kind) in parts {
+                if len != 0 {
+                    self.r[j] = Region { base, len, kind, reserved: 0 };
+                    j += 1;
+                }
+            }
+            self.n = self.n + keep - 1;
+            i += keep;
+        }
+        true
+    }
 }
 
 impl Default for RegionTable {

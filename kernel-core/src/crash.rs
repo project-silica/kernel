@@ -182,9 +182,15 @@ impl Recorder {
             return;
         }
         begin(region);
-        let mut last = [0u8; 8192];
-        let n = tail(&mut last).min(last.len());
-        self.len.store(append(region, 0, &last[..n]), Ordering::Release);
+        // Copy the console tail directly into the crash region body rather
+        // than onto the panicking CPU's stack (an IST stack on an AP is small).
+        let n = if let Some(body) = region.get_mut(HEADER..) {
+            let cap = body.len().min(8192);
+            tail(&mut body[..cap]).min(cap)
+        } else {
+            0
+        };
+        self.len.store(n, Ordering::Release);
     }
 
     /// What the panic says goes into its record as well (`region` is asked

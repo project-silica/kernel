@@ -510,6 +510,31 @@ pub const BLOB_MAGIC: [u8; 4] = *b"TPM2";
 /// The longest secret sealed.
 pub const SECRET_MAX: usize = 128;
 
+/// Parse a sealed blob into its PCR mask, private part, and public part.
+fn parse_sealed_blob(blob: &[u8]) -> Result<(u32, &[u8], &[u8]), Error> {
+    fn sized<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+        let (n, tail) = rest.split_first_chunk::<2>().ok_or(Error::Malformed)?;
+        let (part, tail) = tail.split_at_checked(u16::from_le_bytes(*n) as usize).ok_or(Error::Malformed)?;
+        *rest = tail;
+        Ok(part)
+    }
+    let (head, mut rest) = blob.split_first_chunk::<8>().ok_or(Error::Malformed)?;
+    let mask = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+    let (private, public) = (sized(&mut rest)?, sized(&mut rest)?);
+    if head[..4] != BLOB_MAGIC || !rest.is_empty() || mask == 0 || mask >> PCRS != 0 {
+        return Err(Error::Malformed);
+    }
+    Ok((mask, private, public))
+}
+
+/// The PCR mask recorded in a well-formed sealed `blob`, or `None` when
+/// `blob` is malformed (wrong magic, invalid mask, truncated, or trailing
+/// bytes). Callers that require a specific policy mask must verify this
+/// matches before calling [`Tpm::unseal`].
+pub fn sealed_blob_pcr_mask(blob: &[u8]) -> Option<u32> {
+    parse_sealed_blob(blob).ok().map(|(mask, _, _)| mask)
+}
+
 /// A TPM behind a transport, with the one buffer its answers are read
 /// into (wiped when it goes).
 pub struct Tpm<T: Transport> {
@@ -603,18 +628,7 @@ impl<T: Transport> Tpm<T> {
     /// PCRs are not those sealed to, the blob was changed, or it is
     /// another TPM's. A blob that is not one is [`Error::Malformed`].
     pub fn unseal(&mut self, blob: &[u8], nonce: &[u8; 16], secret: &mut [u8]) -> Result<usize, Error> {
-        fn sized<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8], Error> {
-            let (n, tail) = rest.split_first_chunk::<2>().ok_or(Error::Malformed)?;
-            let (part, tail) = tail.split_at_checked(u16::from_le_bytes(*n) as usize).ok_or(Error::Malformed)?;
-            *rest = tail;
-            Ok(part)
-        }
-        let (head, mut rest) = blob.split_first_chunk::<8>().ok_or(Error::Malformed)?;
-        let mask = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
-        let (private, public) = (sized(&mut rest)?, sized(&mut rest)?);
-        if head[..4] != BLOB_MAGIC || !rest.is_empty() || mask == 0 || mask >> PCRS != 0 {
-            return Err(Error::Malformed);
-        }
+        let (mask, private, public) = parse_sealed_blob(blob)?;
         let parent = self.storage_key()?;
         let loaded = self.run(load(parent, private, public)).and_then(|n| parse_load(&self.answer[..n]));
         self.flush(parent);

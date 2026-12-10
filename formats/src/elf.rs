@@ -163,16 +163,24 @@ impl<'a> Elf<'a> {
         let f = self.file;
         let mut rela = 0u64;
         let mut relasz = 0u64;
+        let mut err: Option<ElfError> = None;
         for i in 0..self.phnum {
             let o = self.phoff + i * PHENT;
             if u32_at(f, o) != Some(PT_DYNAMIC) {
                 continue;
             }
             // The dynamic section: (tag, value) pairs inside the file.
-            let off = usize::try_from(u64_at(f, o + 8).unwrap_or(0)).unwrap_or(usize::MAX);
-            let len = usize::try_from(u64_at(f, o + 32).unwrap_or(0)).unwrap_or(usize::MAX);
+            let Some(off) = u64_at(f, o + 8).and_then(|v| usize::try_from(v).ok()) else {
+                err = Some(ElfError::Truncated);
+                break;
+            };
+            let Some(len) = u64_at(f, o + 32).and_then(|v| usize::try_from(v).ok()) else {
+                err = Some(ElfError::Truncated);
+                break;
+            };
             let Some(dynamic) = off.checked_add(len).and_then(|end| f.get(off..end)) else {
-                continue;
+                err = Some(ElfError::Truncated);
+                break;
             };
             for pair in dynamic.as_chunks::<16>().0 {
                 let (Some(tag), Some(val)) = (u64_at(pair, 0), u64_at(pair, 8)) else {
@@ -182,19 +190,42 @@ impl<'a> Elf<'a> {
                     0 => break,
                     7 => rela = val,
                     8 => relasz = val,
+                    // DT_RELAENT: every Elf64_Rela entry must be 24 bytes.
+                    9 if val != 24 => {
+                        err = Some(ElfError::BadSegment);
+                        break;
+                    }
+                    // DT_REL (17), DT_RELSZ (18), DT_RELRSZ (35), DT_RELR (36):
+                    // unsupported relocation formats must be rejected, not skipped.
+                    17 | 18 | 35 | 36 if val != 0 => {
+                        err = Some(ElfError::BadSegment);
+                        break;
+                    }
                     _ => {}
                 }
             }
+            if err.is_some() {
+                break;
+            }
         }
         // DT_RELA is a virtual address; find its file offset through the segments.
-        let table = self.segments().find_map(|s| {
-            let o = usize::try_from(rela.checked_sub(s.vaddr)?).ok()?;
-            s.data.get(o..o.checked_add(usize::try_from(relasz).ok()?)?)
-        });
-        let table = if relasz == 0 { Some(&f[..0]) } else { table };
+        let table: Result<&'a [u8], ElfError> = if let Some(e) = err {
+            Err(e)
+        } else if relasz == 0 {
+            Ok(&f[..0])
+        } else if !relasz.is_multiple_of(24) {
+            Err(ElfError::BadSegment)
+        } else {
+            self.segments()
+                .find_map(|s| {
+                    let o = usize::try_from(rela.checked_sub(s.vaddr)?).ok()?;
+                    s.data.get(o..o.checked_add(usize::try_from(relasz).ok()?)?)
+                })
+                .ok_or(ElfError::Truncated)
+        };
         let count = table.map_or(1, |t| t.len() / 24);
         (0..count).map(move |i| {
-            let t = table.ok_or(ElfError::Truncated)?;
+            let t = table?;
             let at = u64_at(t, i * 24).ok_or(ElfError::Truncated)?;
             let info = u64_at(t, i * 24 + 8).ok_or(ElfError::Truncated)?;
             let addend = u64_at(t, i * 24 + 16).ok_or(ElfError::Truncated)?;

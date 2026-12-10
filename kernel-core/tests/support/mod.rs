@@ -93,6 +93,8 @@ pub struct TestHal {
     pub io_large: Cell<bool>,
     pub attached: RefCell<std::collections::BTreeMap<u64, Paddr>>,
     pub io_flushes: Cell<u64>,
+    pub io_cleans: Cell<u64>,
+    pub icache_syncs: Cell<u64>,
 }
 
 const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
@@ -164,6 +166,14 @@ impl Hal for TestHal {
     fn io_flush(&self, _phys: &Phys, root: Paddr) {
         assert!(self.attached.borrow().values().any(|r| *r == root), "a flush for an address space no device uses");
         self.io_flushes.set(self.io_flushes.get() + 1);
+    }
+    fn io_clean(&self, _phys: &Phys, _pa: Paddr, len: usize) {
+        assert!(len > 0);
+        self.io_cleans.set(self.io_cleans.get() + 1);
+    }
+    fn sync_icache(&self, _phys: &Phys, _pa: Paddr, len: usize) {
+        assert!(len > 0);
+        self.icache_syncs.set(self.icache_syncs.get() + 1);
     }
     fn io_release(&self, _phys: &Phys, root: Paddr) {
         self.attached.borrow_mut().retain(|_, r| *r != root);
@@ -495,6 +505,8 @@ impl Machine {
             io_large: Cell::new(true),
             attached: RefCell::new(std::collections::BTreeMap::new()),
             io_flushes: Cell::new(0),
+            io_cleans: Cell::new(0),
+            icache_syncs: Cell::new(0),
         };
         let base = ram.ptr.wrapping_sub(RAM_BASE as usize);
         // SAFETY: every physical address the kernel is told about lies in

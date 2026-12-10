@@ -275,6 +275,9 @@ fn sealed_secret(
     };
     let mut opened = [0u8; tpm2::SECRET_MAX];
     let mut opens = |tpm: &mut tpm2::Tpm<Firmware>, blob: &[u8], n: u8, out: &mut [u8; 32]| {
+        if tpm2::sealed_blob_pcr_mask(blob) != Some(SEALED_TO) {
+            return false;
+        }
         let ok = tpm.unseal(blob, &nonce(n), &mut opened) == Ok(32);
         if ok {
             out.copy_from_slice(&opened[..32]);

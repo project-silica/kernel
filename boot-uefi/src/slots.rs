@@ -108,7 +108,7 @@ fn disk_of(boot: &Boot, device: efi::Handle) -> Option<Disk> {
     if m.present == 0 || m.logical_partition != 0 || !(512..=PAGE).contains(&block) || !block.is_power_of_two() {
         return None;
     }
-    Some(Disk { io, media: m.media_id, block, blocks: m.last_block + 1 })
+    Some(Disk { io, media: m.media_id, block, blocks: m.last_block.checked_add(1)? })
 }
 
 /// An installed disk: its boot state and its two slots.
@@ -157,13 +157,11 @@ pub fn find(boot: &Boot, device: efi::Handle) -> Option<Installed> {
     let mut n = 0;
     for e in gpt::entries(&h, table).ok()? {
         let Some(blocks) = e.blocks(&h) else { continue };
-        if *e.kind == slots::STATE_GUID
-            && state_at.is_none()
-            && blocks * disk.block >= slots::COPIES[1] + disk.block.max(slots::STATE as u64)
-        {
+        let bytes = blocks.checked_mul(disk.block)?;
+        if *e.kind == slots::STATE_GUID && state_at.is_none() && bytes >= slots::COPIES[1] + disk.block.max(slots::STATE as u64) {
             state_at = Some(e.first);
         } else if *e.kind == slots::SLOT_GUID && n < 2 {
-            found[n] = (e.first, blocks * disk.block);
+            found[n] = (e.first, bytes);
             n += 1;
         }
     }

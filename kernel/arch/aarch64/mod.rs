@@ -25,13 +25,56 @@ use cpu::{PerCpu, percpu};
 use kernel_core::Kernel;
 use kernel_core::boot::{BOOT_MAGIC, BOOT_VERSION, BootInfo, Cmdline, PHYS_MAP_BASE, Region, RegionKind, RegionTable};
 use kernel_core::hal::Hal;
-use kernel_core::lock::Presence;
 use kernel_core::mem::{Paddr, Phys};
 use kernel_core::root::RootSpec;
 use silica_abi::{FAULT_FETCH, FAULT_PRESENT, FAULT_WRITE, Fault, Rights};
 
 const BLOCK: u64 = 2 << 20;
 const STACK_SIZE: usize = 64 << 10;
+pub(super) const MAX_GICR_REGIONS: usize = 8;
+
+/// Smallest data/unified cache line size in bytes, from `CTR_EL0.DminLine`.
+pub(super) fn dcache_line_size() -> u64 {
+    let ctr: u64;
+    // SAFETY: reading the cache type register has no side effect.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) }
+    4u64 << ((ctr >> 16) & 0xF)
+}
+
+/// Clean `[va, va + len)` to the Point of Coherency (`dc cvac` + `dsb sy`).
+pub(super) fn clean_poc(va: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let line = dcache_line_size();
+    let mut a = va & !(line - 1);
+    let end = va.saturating_add(len);
+    while a < end {
+        // SAFETY: cleaning cache lines of kernel-owned memory to PoC.
+        unsafe { asm!("dc cvac, {}", in(reg) a, options(nostack, preserves_flags)) }
+        a = a.saturating_add(line);
+    }
+    // SAFETY: full-system data synchronization barrier.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) }
+}
+
+/// Clean and invalidate `[va, va + len)` to the Point of Coherency
+/// (`dc civac` + `dsb sy`), for non-coherent device/ITS tables.
+pub(super) fn clean_inv_poc(va: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let line = dcache_line_size();
+    let mut a = va & !(line - 1);
+    let end = va.saturating_add(len);
+    while a < end {
+        // SAFETY: cleaning and invalidating cache lines of kernel-owned memory to PoC.
+        unsafe { asm!("dc civac, {}", in(reg) a, options(nostack, preserves_flags)) }
+        a = a.saturating_add(line);
+    }
+    // SAFETY: full-system data synchronization barrier.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) }
+}
 
 /// The boot processor's stack.
 #[repr(C, align(4096))]
@@ -170,6 +213,9 @@ fn record(bytes: &[u8]) {
 /// stops with the record kept.
 fn after_panic() -> ! {
     RECORD.seal(crash_region());
+    if let Some(region) = crash_region() {
+        clean_poc(region.as_ptr() as u64, region.len() as u64);
+    }
     // A test image told that a harness listens stops for it to read.
     #[cfg(feature = "harness")]
     if harness::listens() {
@@ -195,11 +241,13 @@ fn last_panic(at: u64) -> &'static [u8] {
     // SAFETY: written once, by the boot processor, before the root task
     // reads the copy the kernel makes of it.
     let kept = unsafe { &mut *KEPT.0.get() };
-    RECORD.start(region, kept, |was, text| {
+    let out = RECORD.start(region, kept, |was, text| {
         let _ = write!(Out, "kernel: the last boot (boot {was}) ended in a panic; its record:\r\n");
         write_bytes(text);
         let _ = write!(Out, "\r\nkernel: end of the last boot's record\r\n");
-    })
+    });
+    clean_poc(region.as_ptr() as u64, region.len() as u64);
+    out
 }
 
 /// A panic is under way: a processor taking a kick stops for good.
@@ -208,19 +256,21 @@ static PANICKING: AtomicBool = AtomicBool::new(false);
 static STOPPED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Stop every other processor (the kick SGI, which they take while a panic
-/// is under way as a stop), then say how many did, so the kernel's state is
-/// not changed further behind the panic. GICv3 without pseudo-NMIs has no
-/// interrupt that reaches a processor with interrupts masked: one spinning
-/// in the kernel with them off does not stop, and the count says so.
-fn stop_others() {
+/// is under way as a stop) before touching the console or crash record, so
+/// live CPUs do not race on `CONSOLE` or mutate kernel state behind the panic.
+/// Returns `Some((stopped, total))` when there were other online processors.
+/// GICv3 without pseudo-NMIs has no interrupt that reaches a processor with
+/// interrupts masked: one spinning in the kernel with them off does not stop,
+/// and the count says so.
+fn stop_others() -> Option<(usize, usize)> {
     if PANICKING.swap(true, Ordering::AcqRel) {
-        return;
+        return None;
     }
     let tpidr: u64;
     // SAFETY: reading this processor's data pointer (0 before `install`).
     unsafe { asm!("mrs {}, tpidr_el1", out(reg) tpidr, options(nomem, nostack, preserves_flags)) }
     if tpidr == 0 {
-        return;
+        return None;
     }
     let me = percpu().index;
     let mut others = 0;
@@ -232,7 +282,7 @@ fn stop_others() {
         }
     }
     if others == 0 {
-        return;
+        return None;
     }
     // A bounded wait: each answers within microseconds if it can at all.
     for _ in 0..50_000_000u64 {
@@ -241,7 +291,7 @@ fn stop_others() {
         }
         core::hint::spin_loop();
     }
-    let _ = write!(Out, "kernel: {} of {others} other processors stopped\r\n", STOPPED.load(Ordering::Acquire));
+    Some((STOPPED.load(Ordering::Acquire), others))
 }
 
 /// Stop this processor for good (a test image first tells a listening
@@ -285,51 +335,58 @@ fn image_phys(v: u64) -> u64 {
     v - IMAGE[0].load(Ordering::Relaxed) + IMAGE[1].load(Ordering::Relaxed)
 }
 
-/// Map `[phys, phys + len)` of device registers at consecutive virtual
-/// addresses and return the address of `phys`.
-fn map_device_range(phys: u64, len: u64) -> Option<u64> {
-    let first = phys & !(BLOCK - 1);
-    let blocks = (phys + len.max(1)).div_ceil(BLOCK) - first / BLOCK;
-    let va = map_device(first)?;
-    // Each further block, new or mapped before, must follow at the next
-    // virtual block.
-    for b in 1..blocks {
-        if map_device(first + b * BLOCK)? != va + b * BLOCK {
-            return None;
+/// Ensure the device-window L1/L2 tables are linked into TTBR1's root.
+///
+/// # Safety
+/// Boot processor only, during boot.
+unsafe fn ensure_device_tables() {
+    // SAFETY: guaranteed by caller; TTBR1's root is the loader's table,
+    // mapped through the physical map.
+    unsafe {
+        let l1 = &mut *DEVICE_L1.0.get();
+        if l1[0] == 0 {
+            let root: u64;
+            asm!("mrs {}, ttbr1_el1", out(reg) root, options(nomem, nostack, preserves_flags));
+            l1[0] = image_phys(DEVICE_L2.0.get() as u64) | 0b11;
+            let root = (PHYS_MAP_BASE + (root & ADDR)) as *mut u64;
+            *root.add((DEVICE_BASE >> 39 & 511) as usize) = image_phys(DEVICE_L1.0.get() as u64) | 0b11;
         }
     }
-    Some(va + (phys - first))
+}
+
+/// Map `[phys, phys + len)` of device registers into a fresh contiguous range
+/// of virtual slots and return the virtual address of `phys`. Boot processor,
+/// boot only.
+fn map_device_range(phys: u64, len: u64) -> Option<u64> {
+    let first = phys & !(BLOCK - 1);
+    let end = phys.checked_add(len.max(1))?;
+    let blocks = end.div_ceil(BLOCK) - first / BLOCK;
+    if blocks == 0 || blocks > 512 {
+        return None;
+    }
+    let used = DEVICE_USED.load(Ordering::Relaxed);
+    if used.checked_add(blocks)? > 512 {
+        return None;
+    }
+    let base_slot = used as usize;
+    DEVICE_USED.store(used + blocks, Ordering::Relaxed);
+    // SAFETY: the tables are the boot processor's alone during boot, and
+    // `base_slot + blocks <= 512`.
+    unsafe {
+        ensure_device_tables();
+        let l2 = &mut *DEVICE_L2.0.get();
+        for b in 0..blocks as usize {
+            l2[base_slot + b] = (first + b as u64 * BLOCK) | 0b01 | ATTR_DEVICE | AF | PXN | UXN;
+        }
+        asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+    }
+    Some(DEVICE_BASE + base_slot as u64 * BLOCK + (phys - first))
 }
 
 /// Map the device registers at physical `phys` (with the rest of their
 /// 2 MiB block) and return their virtual address. Boot processor, boot only.
 fn map_device(phys: u64) -> Option<u64> {
-    let block = phys & !(BLOCK - 1);
-    // SAFETY: the tables are the boot processor's alone during boot, and
-    // TTBR1's root is the loader's table, mapped through the physical map.
-    unsafe {
-        let l2 = &mut *DEVICE_L2.0.get();
-        for (i, e) in l2.iter().enumerate().take(DEVICE_USED.load(Ordering::Relaxed) as usize) {
-            if *e & ADDR == block {
-                return Some(DEVICE_BASE + i as u64 * BLOCK + (phys - block));
-            }
-        }
-        let i = DEVICE_USED.fetch_add(1, Ordering::Relaxed) as usize;
-        if i >= 512 {
-            return None;
-        }
-        if i == 0 {
-            let root: u64;
-            asm!("mrs {}, ttbr1_el1", out(reg) root, options(nomem, nostack, preserves_flags));
-            let l1 = &mut *DEVICE_L1.0.get();
-            l1[0] = image_phys(DEVICE_L2.0.get() as u64) | 0b11;
-            let root = (PHYS_MAP_BASE + (root & ADDR)) as *mut u64;
-            *root.add((DEVICE_BASE >> 39 & 511) as usize) = image_phys(DEVICE_L1.0.get() as u64) | 0b11;
-        }
-        l2[i] = block | 0b01 | ATTR_DEVICE | AF | PXN | UXN;
-        asm!("dsb ishst", "isb", options(nostack, preserves_flags));
-        Some(DEVICE_BASE + i as u64 * BLOCK + (phys - block))
-    }
+    map_device_range(phys, 1)
 }
 
 /// The loader's table of memory regions (address, entries), recorded first
@@ -416,37 +473,64 @@ fn spcr_uart(rsdp: u64) -> Option<u64> {
     (t.len() >= 80 && matches!(kind, 0x03 | 0x0E) && space == 0 && base != 0).then_some(base)
 }
 
-/// What the MADT says about the GIC: the distributor, the redistributor
-/// region, and the boot processor's redistributor if it is given per
-/// processor instead.
+/// What the MADT says about the GIC: the distributor, up to `MAX_GICR_REGIONS`
+/// redistributor regions (or per-processor redistributors from GICC entries
+/// when no redistributor region exists), and the first ITS.
 struct Madt {
     gicd: u64,
-    gicr: (u64, u64),
+    gicr: [(u64, u64); MAX_GICR_REGIONS],
+    gicr_count: usize,
     /// The first ITS's registers (0: none).
     its: u64,
 }
 
 fn madt(rsdp: u64) -> Option<Madt> {
     let t = acpi_table(rsdp, b"APIC")?;
-    let mut m = Madt { gicd: 0, gicr: (0, 0), its: 0 };
+    let mut m = Madt { gicd: 0, gicr: [(0, 0); MAX_GICR_REGIONS], gicr_count: 0, its: 0 };
+    let mut gicc_gicr = [(0u64, 0u64); MAX_GICR_REGIONS];
+    let mut gicc_count = 0usize;
     let me = gic::my_affinity();
     for (kind, e) in madt_entries(t) {
         match kind {
             0x0C if e.len() >= 24 => m.gicd = t64(e, 8)?,
             0x0F if e.len() >= 20 && m.its == 0 => m.its = t64(e, 8)?,
-            0x0E if e.len() >= 16 => m.gicr = (t64(e, 4)?, t32(e, 12)? as u64),
-            // A GICC entry with its own redistributor, used when there is
-            // no redistributor region.
-            0x0B if e.len() >= 76 && m.gicr.0 == 0 && gic::affinity(t64(e, 68)?) == me => {
+            0x0E if e.len() >= 16 => {
+                let (base, len) = (t64(e, 4)?, t32(e, 12)? as u64);
+                if base != 0 && len != 0 && m.gicr_count < MAX_GICR_REGIONS {
+                    m.gicr[m.gicr_count] = (base, len);
+                    m.gicr_count += 1;
+                }
+            }
+            // Per-CPU redistributor addresses from GICC entries, used only
+            // when the MADT lists no Type 0x0E redistributor regions.
+            0x0B if e.len() >= 76 => {
                 let r = t64(e, 60)?;
                 if r != 0 {
-                    m.gicr = (r, 0x2_0000);
+                    let is_me = gic::affinity(t64(e, 68)?) == me;
+                    if is_me {
+                        if gicc_count == 0 {
+                            gicc_gicr[0] = (r, 0x2_0000);
+                            gicc_count = 1;
+                        } else if !gicc_gicr[..gicc_count].iter().any(|&(b, _)| b == r) {
+                            let idx = gicc_count.min(MAX_GICR_REGIONS - 1);
+                            gicc_gicr[idx] = gicc_gicr[0];
+                            gicc_gicr[0] = (r, 0x2_0000);
+                            gicc_count = (gicc_count + 1).min(MAX_GICR_REGIONS);
+                        }
+                    } else if gicc_count < MAX_GICR_REGIONS && !gicc_gicr[..gicc_count].iter().any(|&(b, _)| b == r) {
+                        gicc_gicr[gicc_count] = (r, 0x2_0000);
+                        gicc_count += 1;
+                    }
                 }
             }
             _ => {}
         }
     }
-    (m.gicd != 0 && m.gicr.0 != 0).then_some(m)
+    if m.gicr_count == 0 && gicc_count > 0 {
+        m.gicr[..gicc_count].copy_from_slice(&gicc_gicr[..gicc_count]);
+        m.gicr_count = gicc_count;
+    }
+    (m.gicd != 0 && m.gicr_count > 0).then_some(m)
 }
 
 // ---- faults and panics -------------------------------------------------------
@@ -499,6 +583,7 @@ static SLIDE: AtomicU64 = AtomicU64::new(0);
 
 /// The kernel panicked: say why, show where, stop.
 pub fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    let stopped = stop_others();
     record_panic();
     let _ = write!(Out, "\r\nPANIC: {}\r\n", info.message());
     if let Some(l) = info.location() {
@@ -509,12 +594,15 @@ pub fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     // SAFETY: reads the program counter and the frame pointer.
     unsafe { asm!("adr {}, .", "mov {}, x29", out(reg) pc, out(reg) fp, options(nomem, nostack)) }
     backtrace(pc, fp);
-    stop_others();
+    if let Some((got, total)) = stopped {
+        let _ = write!(Out, "kernel: {got} of {total} other processors stopped\r\n");
+    }
     after_panic()
 }
 
 /// An exception taken in the kernel (the only kind there is so far).
 extern "C" fn kernel_fault(esr: u64, elr: u64, far: u64, entry: u64, fp: u64) -> ! {
+    let stopped = stop_others();
     record_panic();
     let _ = write!(
         Out,
@@ -527,7 +615,9 @@ extern "C" fn kernel_fault(esr: u64, elr: u64, far: u64, entry: u64, fp: u64) ->
         SLIDE.load(Ordering::Relaxed)
     );
     backtrace(elr, fp);
-    stop_others();
+    if let Some((got, total)) = stopped {
+        let _ = write!(Out, "kernel: {got} of {total} other processors stopped\r\n");
+    }
     after_panic()
 }
 
@@ -724,6 +814,24 @@ impl Hal for Arm {
     fn init_root(&self, _phys: &Phys, _root: Paddr) {}
     /// Retyped memory is zero: all vector registers zero, FPCR default.
     fn init_thread(&self, _phys: &Phys, _thread: Paddr) {}
+
+    fn sync_icache(&self, phys: &Phys, pa: Paddr, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let start = phys.ptr(pa) as u64;
+        let end = start.saturating_add(len as u64);
+        let line = dcache_line_size();
+        let mut a = start & !(line - 1);
+        while a < end {
+            // SAFETY: cleaning a cache line of kernel-mapped physical RAM to PoU.
+            unsafe { asm!("dc cvau, {}", in(reg) a, options(nostack, preserves_flags)) }
+            a = a.saturating_add(line);
+        }
+        // SAFETY: order data-cache clean before inner-shareable I-cache invalidation
+        // and synchronize the instruction stream.
+        unsafe { asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack, preserves_flags)) }
+    }
 
     fn switch_thread(&self, phys: &Phys, from: Paddr, to: Paddr, root: Paddr) {
         let k = kernel();
@@ -1239,12 +1347,21 @@ extern "C" fn kmain(info: u64) -> ! {
         let _ = write!(Out, "ERROR: kernel: the ACPI MADT describes no GICv3 distributor and redistributor\r\n");
         die();
     };
-    let (Some(gicd), Some(gicr_region)) = (map_device_range(m.gicd, 0x1_0000), map_device_range(m.gicr.0, m.gicr.1)) else {
+    let Some(gicd) = map_device_range(m.gicd, 0x1_0000) else {
         let _ = write!(Out, "ERROR: kernel: the GIC does not fit the kernel's device window\r\n");
         die();
     };
+    let mut gicr_regions = [gic::GicrRegion { va: 0, phys: 0, len: 0 }; MAX_GICR_REGIONS];
+    for (dst, &(phys, len)) in gicr_regions.iter_mut().zip(m.gicr.iter()).take(m.gicr_count) {
+        let Some(va) = map_device_range(phys, len) else {
+            let _ = write!(Out, "ERROR: kernel: the GIC does not fit the kernel's device window\r\n");
+            die();
+        };
+        *dst = gic::GicrRegion { va, phys, len };
+    }
+    let gicr_slice = &gicr_regions[..m.gicr_count];
     gic::init_distributor(gicd);
-    let Some(gicr) = gic::find_redistributor(gicr_region, m.gicr.1, gic::my_affinity()) else {
+    let Some((gicr, gicr_phys)) = gic::find_redistributor(gicr_slice, gic::my_affinity()) else {
         let _ = write!(Out, "ERROR: kernel: no GIC redistributor for the boot processor\r\n");
         die();
     };
@@ -1261,7 +1378,7 @@ extern "C" fn kmain(info: u64) -> ! {
     table.fill(regions);
     let cpus = match cmdline.get("cpus") {
         Some(b"1") => 1,
-        _ => smp::prepare(bi.rsdp, table, (gicr_region, m.gicr.1)),
+        _ => smp::prepare(bi.rsdp, table, gicr_slice),
     };
     k.set_cpu_count(cpus);
     if !smp::psci_present() {
@@ -1269,14 +1386,13 @@ extern "C" fn kmain(info: u64) -> ! {
     }
     decide_isolation();
     // Message-signalled interrupts, through the ITS when there is one.
-    smp::GICR_PHYS_BASE.store(m.gicr.0, Ordering::Relaxed);
     let its_ok = m.its != 0
         && map_device_range(m.its, 0x2_0000)
             .is_some_and(|its| its::init(its, m.its, cpus, table, acpi_table(bi.rsdp, b"IORT"), |p| PHYS_MAP_BASE + p));
     if m.its != 0 && !its_ok {
         let _ = write!(Out, "kernel: the GIC's ITS cannot be used; devices have no message interrupts\r\n");
     }
-    its::enable_processor(0, gicr, m.gicr.0 + (gicr - gicr_region));
+    its::enable_processor(0, gicr, gicr_phys);
     let regions = table.as_slice();
 
     // Time: the generic timer's counter.
@@ -1310,7 +1426,22 @@ extern "C" fn kmain(info: u64) -> ! {
     let width = [32u32, 36, 40, 42, 44, 48, 52].get((parange & 0xF) as usize).copied().unwrap_or(48).min(48);
     let top = regions.last().map_or(0, |r| r.base + r.len).max(1 << width);
     let uart = spcr_uart(bi.rsdp).unwrap_or(0) & !0xFFF;
-    let reserved = [(m.gicd, m.gicd + 0x1_0000), (m.gicr.0, m.gicr.0 + m.gicr.1), (uart, uart + 0x1000), (m.its, m.its + 0x2_0000)];
+    let mut reserved = [(0u64, 0u64); 3 + MAX_GICR_REGIONS];
+    let mut res_n = 0;
+    reserved[res_n] = (m.gicd, m.gicd + 0x1_0000);
+    res_n += 1;
+    if uart != 0 {
+        reserved[res_n] = (uart, uart + 0x1000);
+        res_n += 1;
+    }
+    if m.its != 0 {
+        reserved[res_n] = (m.its, m.its + 0x2_0000);
+        res_n += 1;
+    }
+    for &(base, len) in &m.gicr[..m.gicr_count] {
+        reserved[res_n] = (base, base + len);
+        res_n += 1;
+    }
     match kernel_core::boot::entropy_verdict(bi.entropy_sources, cmdline.get("entropy")) {
         Err(why) => {
             let _ = write!(Out, "{why}\r\n");
@@ -1337,7 +1468,7 @@ extern "C" fn kmain(info: u64) -> ! {
         elf: image,
         machine: kernel_core::elf::EM_AARCH64,
         // The GIC and the kernel's console stay with the kernel.
-        reserved: &reserved,
+        reserved: &reserved[..res_n],
         device_top: top,
         ports: false,
         ramdisk: [bi.ramdisk, bi.ramdisk_len],

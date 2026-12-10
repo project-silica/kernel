@@ -102,9 +102,11 @@ pub fn init_distributor(gicd: u64) {
     for n in (SPI_BASE..SPI_BASE + spis).step_by(32) {
         let i = (n / 32) as u64 * 4;
         wr32(gicd + 0x180 + i, u32::MAX); // ICENABLER: disabled
-        wr32(gicd + 0x280 + i, u32::MAX); // ICPENDR
+        wr32(gicd + 0x280 + i, u32::MAX); // ICPENDR: clear pending
+        wr32(gicd + 0x380 + i, u32::MAX); // ICACTIVER: clear active
         wr32(gicd + 0x080 + i, u32::MAX); // IGROUPR: Group 1
     }
+    wait_rwp(gicd);
     for n in SPI_BASE..SPI_BASE + spis {
         // SAFETY: IPRIORITYR is byte-accessible.
         unsafe { core::ptr::write_volatile((gicd + 0x400 + n as u64) as *mut u8, PRIORITY) };
@@ -141,19 +143,24 @@ pub fn init_processor(cpu: usize, gicr: u64) {
     let sgi = gicr + 0x1_0000;
     wr32(sgi + 0x080, u32::MAX); // IGROUPR0: Group 1
     wr32(sgi + 0x180, u32::MAX); // ICENABLER0: all off
+    wait_until(|| rd32(gicr) & (1 << 3) == 0); // GICR_CTLR.RWP
+    wr32(sgi + 0x280, u32::MAX); // ICPENDR0: clear pending
+    wr32(sgi + 0x380, u32::MAX); // ICACTIVER0: clear active
     for n in 0..32u64 {
         // SAFETY: IPRIORITYR is byte-accessible.
         unsafe { core::ptr::write_volatile((sgi + 0x400 + n) as *mut u8, PRIORITY) };
     }
     wr32(sgi + 0x100, 1 << SGI_KICK | 1 << PPI_TIMER); // ISENABLER0
     // SAFETY: the CPU interface's system registers: system-register access
-    // on, every priority let through, Group 1 interrupts on.
+    // on, EOImode = 0 (ICC_EOIR1_EL1 both drops priority and deactivates),
+    // every priority let through, Group 1 interrupts on.
     unsafe {
         asm!(
             "mrs {t}, icc_sre_el1",
             "orr {t}, {t}, #1",
             "msr icc_sre_el1, {t}",
             "isb",
+            "msr icc_ctlr_el1, xzr",
             "msr icc_pmr_el1, {pmr}",
             "msr icc_bpr1_el1, xzr",
             "msr icc_igrpen1_el1, {one}",
@@ -166,19 +173,30 @@ pub fn init_processor(cpu: usize, gicr: u64) {
     }
 }
 
-/// The redistributor frame for `mpidr` inside `[base, base + len)`.
-pub fn find_redistributor(base: u64, len: u64, mpidr: u64) -> Option<u64> {
-    let mut at = base;
-    while at + 0x2_0000 <= base + len {
-        let typer = rd64(at + 0x8);
-        if typer >> 32 == affinity_for_typer(mpidr) {
-            return Some(at);
+/// One mapped GIC redistributor discovery region.
+#[derive(Clone, Copy)]
+pub struct GicrRegion {
+    pub va: u64,
+    pub phys: u64,
+    pub len: u64,
+}
+
+/// The redistributor frame `(va, phys)` for `mpidr` inside any of `regions`.
+pub fn find_redistributor(regions: &[GicrRegion], mpidr: u64) -> Option<(u64, u64)> {
+    for region in regions {
+        let mut at = region.va;
+        let end = region.va.saturating_add(region.len);
+        while at + 0x2_0000 <= end {
+            let typer = rd64(at + 0x8);
+            if typer >> 32 == affinity_for_typer(mpidr) {
+                return Some((at, region.phys + (at - region.va)));
+            }
+            if typer & 1 << 4 != 0 {
+                break; // GICR_TYPER.Last: end of this region
+            }
+            // GICv4 frames have two more 64 KiB pages (VLPI).
+            at += if typer & 1 << 1 != 0 { 0x4_0000 } else { 0x2_0000 };
         }
-        if typer & 1 << 4 != 0 {
-            return None; // GICR_TYPER.Last
-        }
-        // GICv4 frames have two more 64 KiB pages (VLPI).
-        at += if typer & 1 << 1 != 0 { 0x4_0000 } else { 0x2_0000 };
     }
     None
 }

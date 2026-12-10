@@ -65,3 +65,35 @@ fn a_boot_with_no_trusted_source_is_refused_unless_the_owner_accepts() {
     assert_eq!(entropy_verdict(1, None), Ok(None));
     assert_eq!(entropy_verdict(3, Some(b"accept")), Ok(None));
 }
+
+#[test]
+fn region_table_reserve_withholds_rmrr_from_usable_ram() {
+    use kernel_core::boot::RegionTable;
+    let mut table = RegionTable::new();
+    table.fill(&[
+        Region { base: 0x1000_0000, len: 0x1000_0000, kind: U, reserved: 0 },
+        Region { base: 0x8000_0000, len: 0x100_0000, kind: F, reserved: 0 },
+    ]);
+    // Reserving inside Firmware is a no-op on RegionTable.
+    assert!(table.reserve(0x8000_0000, 0x8010_0000));
+    assert_eq!(table.as_slice().len(), 2);
+    // Reserving an RMRR inside Usable splits it and marks the overlap Withheld.
+    assert!(table.reserve(0x1800_0000, 0x1900_0000));
+    let slices: Vec<_> = table.as_slice().iter().map(|r| (r.base, r.len, r.kind)).collect();
+    assert_eq!(
+        slices,
+        [
+            (0x1000_0000, 0x0800_0000, U),
+            (0x1800_0000, 0x0100_0000, RegionKind::Withheld as u32),
+            (0x1900_0000, 0x0700_0000, U),
+            (0x8000_0000, 0x0100_0000, F),
+        ]
+    );
+    // Reserving an already-withheld range is idempotent (allocates no extra slots).
+    assert!(table.reserve(0x1800_0000, 0x1900_0000));
+    let slices_after: Vec<_> = table.as_slice().iter().map(|r| (r.base, r.len, r.kind)).collect();
+    assert_eq!(slices_after, slices);
+    // Carving cannot land inside the withheld RMRR range.
+    let carved = table.carve(0x0100_0000, 0x1000, 0x1800_0000, 0x1900_0000);
+    assert_eq!(carved, None);
+}

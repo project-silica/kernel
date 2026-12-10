@@ -22,7 +22,8 @@
 //! more than one ITS.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel_core::boot::RegionTable;
 use kernel_core::lock::Lock;
 use kernel_core::smp::MAX_CPUS;
@@ -48,9 +49,10 @@ struct State {
     /// The ITS's registers (virtual) and its translation register (physical).
     base: u64,
     translater: u64,
-    /// The LPI property table (virtual) and its physical address.
+    /// The LPI property table (virtual), physical address, and byte length.
     props: u64,
     props_phys: u64,
+    props_len: u64,
     /// Each processor's pending table (physical), 64 KiB each.
     pending: u64,
     /// The command queue (virtual, physical) and where the next command goes.
@@ -67,8 +69,12 @@ struct State {
     /// target the ITS wants for it (a physical address or a processor number).
     collections: [bool; MAX_CPUS],
     pta: bool,
-    /// What each message line is mapped as: the device (u64::MAX: nothing).
+    /// True if the ITS forced Shareability to Non-shareable on any BASER or CBASER.
+    non_coherent: bool,
+    /// What each message line is mapped as: the device (u64::MAX: nothing)
+    /// and the target processor index.
     line_device: [u64; LINES],
+    line_cpu: [usize; LINES],
     /// The DeviceIDs the device table covers (from 0), and the firmware's
     /// I/O Remapping Table, which maps a PCI requester ID to its DeviceID
     /// (none: the identity, for segment 0 only).
@@ -85,6 +91,7 @@ static STATE: Racy = Racy(UnsafeCell::new(State {
     translater: 0,
     props: 0,
     props_phys: 0,
+    props_len: 0,
     pending: 0,
     queue: 0,
     queue_phys: 0,
@@ -95,7 +102,9 @@ static STATE: Racy = Racy(UnsafeCell::new(State {
     itt_owner: [u64::MAX; DEVICES],
     collections: [false; MAX_CPUS],
     pta: false,
+    non_coherent: false,
     line_device: [u64::MAX; LINES],
+    line_cpu: [0; LINES],
     devices: 0,
     iort: None,
 }));
@@ -104,6 +113,8 @@ static LOCK: Lock = Lock::new();
 pub static GICR_PHYS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Set once the ITS is in use.
 static READY: AtomicU64 = AtomicU64::new(0);
+/// Set if any redistributor forced `GICR_PROPBASER` Shareability to `00` (non-coherent).
+static PROPS_NON_COHERENT: AtomicBool = AtomicBool::new(false);
 
 fn rd64(a: u64) -> u64 {
     // SAFETY: an ITS or redistributor register in the device window.
@@ -132,6 +143,31 @@ fn barrier() {
 /// keep the inner cacheability in bits 61:59, the redistributors' in 9:7.
 const CACHE: u64 = 0b111 << 59 | 0b01 << 10;
 const CACHE_R: u64 = 0b111 << 7 | 0b01 << 10;
+/// Non-shareable, Inner Non-cacheable fallback when hardware forces
+/// Shareability `[11:10]` to `00` (non-coherent ITS or redistributor).
+const CACHE_NC: u64 = 0b001 << 59;
+const CACHE_R_NC: u64 = 0b001 << 7;
+
+/// Bounded wait (up to 100 ms) for `GITS_CTLR.Quiescent` (bit 31 == 1).
+fn wait_quiescent(base: u64) -> bool {
+    let (t0, limit) = (super::counter(), (super::counter_frequency() / 10).max(1));
+    while rd32(base) & (1 << 31) == 0 {
+        if super::counter().wrapping_sub(t0) > limit {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+/// Clear `Valid` on all `GITS_BASERn` registers on init failure so nothing
+/// half-programmed stays active.
+fn clear_basers(base: u64) {
+    for n in 0..8u64 {
+        let reg = base + 0x100 + n * 8;
+        wr64(reg, rd64(reg) & !(1 << 63));
+    }
+}
 
 /// Whether the ITS is in use: message lines exist.
 pub fn ready() -> bool {
@@ -153,6 +189,13 @@ pub fn init(base: u64, phys: u64, cpus: usize, table: &mut RegionTable, iort: Op
     if typer & 1 == 0 || dev_bits < 16 {
         return false; // no physical LPIs, or too few device identities for PCI
     }
+    // Disable the ITS and wait for Quiescent (bit 31) before programming
+    // GITS_BASERn and GITS_CBASER.
+    wr32(base, rd32(base) & !1);
+    if !wait_quiescent(base) {
+        let _ = write!(super::Out, "kernel: GIC ITS did not become quiescent after disable (GITS_CTLR {:#x})\r\n", rd32(base));
+        return false;
+    }
     // Everything carved in one go, each piece aligned for what reads it.
     let props_len = (1u64 << ID_BITS) - LPI_BASE as u64;
     let (Some(props), Some(pending), Some(queue)) = (
@@ -168,9 +211,9 @@ pub fn init(base: u64, phys: u64, cpus: usize, table: &mut RegionTable, iort: Op
         // SAFETY: memory just carved for the kernel, mapped by the physical map.
         unsafe { core::ptr::write_bytes(virt(p) as *mut u8, 0, len as usize) };
     }
-    (s.base, s.translater, s.props, s.props_phys, s.pending) = (base, phys + 0x1_0040, virt(props), props, pending);
+    (s.base, s.translater, s.props, s.props_phys, s.props_len, s.pending) = (base, phys + 0x1_0040, virt(props), props, props_len, pending);
     (s.queue, s.queue_phys, s.itt, s.itt_phys) = (virt(queue), queue, virt(itt), itt);
-    // The device and collection tables, flat, in 4 KiB pages.
+    // The device and collection tables, flat, probing hardware-supported page sizes (4K/16K/64K).
     for n in 0..8u64 {
         let reg = base + 0x100 + n * 8;
         let v = rd64(reg);
@@ -183,21 +226,62 @@ pub fn init(base: u64, phys: u64, cpus: usize, table: &mut RegionTable, iort: Op
             4 => cpus.next_power_of_two() as u64,
             _ => continue,
         };
-        let pages = (entries * entry).div_ceil(PAGE).max(1);
-        if pages > 256 {
+        let mut chosen = None;
+        for (ps_code, ps_bytes) in [(0u64, 4096u64), (1, 16384), (2, 65536)] {
+            let pages = (entries * entry).div_ceil(ps_bytes).max(1);
+            if pages > 256 {
+                continue;
+            }
+            // Probe whether hardware accepts this page size while Valid = 0.
+            wr64(reg, (v & (7 << 56 | 0x1F << 48)) | (ps_code << 8));
+            if (rd64(reg) >> 8) & 3 == ps_code {
+                chosen = Some((ps_code, ps_bytes, pages));
+                break;
+            }
+        }
+        let Some((ps_code, ps_bytes, pages)) = chosen else {
+            let _ =
+                write!(super::Out, "kernel: GIC ITS BASER{n} (type {kind}) has no supported flat page size for {entries} x {entry} B\r\n");
+            clear_basers(base);
+            return false;
+        };
+        let total = pages * ps_bytes;
+        let Some(t) = table.carve(total, 1 << 16, 1 << 20, u64::MAX) else {
+            clear_basers(base);
+            return false;
+        };
+        let t_va = virt(t);
+        // SAFETY: as above.
+        unsafe { core::ptr::write_bytes(t_va as *mut u8, 0, total as usize) };
+        // For 64 KiB pages, PA[51:48] is encoded in bits [15:12] of GITS_BASERn.
+        let pa_field = if ps_code == 2 { (t & 0x0000_FFFF_FFFF_0000) | ((t >> 36) & 0xF000) } else { t & 0x0000_FFFF_FFFF_F000 };
+        let base_bits = 1 << 63 | (v & (7 << 56 | 0x1F << 48)) | pa_field | (ps_code << 8) | (pages - 1);
+        wr64(reg, base_bits | CACHE);
+        let got = rd64(reg);
+        if got & (1 << 63) == 0 || (got >> 8) & 3 != ps_code {
+            let _ = write!(super::Out, "kernel: GIC ITS BASER{n} rejected page size code {ps_code} (readback {got:#x})\r\n");
+            clear_basers(base);
             return false;
         }
-        let Some(t) = table.carve(pages * PAGE, 1 << 16, 1 << 20, u64::MAX) else { return false };
-        // SAFETY: as above.
-        unsafe { core::ptr::write_bytes(virt(t) as *mut u8, 0, (pages * PAGE) as usize) };
-        // Valid, the type and entry size as they were, 4 KiB pages, the size.
-        wr64(reg, 1 << 63 | CACHE | (v & (7 << 56 | 0x1F << 48)) | t | (pages - 1));
-        if rd64(reg) >> 8 & 3 != 0 {
-            return false; // the ITS does not take 4 KiB pages
+        // If hardware forced Shareability [11:10] to 00 (non-coherent), fall
+        // back to Non-Cacheable encoding and flush the zeroed table to PoC.
+        if (got >> 10) & 3 == 0 {
+            s.non_coherent = true;
+            super::clean_inv_poc(t_va, total);
+            wr64(reg, base_bits | CACHE_NC);
         }
     }
-    wr64(base + 0x80, 1 << 63 | CACHE | queue); // GITS_CBASER: one page
+    wr64(base + 0x80, 1 << 63 | CACHE | queue); // GITS_CBASER: one 4 KiB page
+    if (rd64(base + 0x80) >> 10) & 3 == 0 {
+        s.non_coherent = true;
+        super::clean_inv_poc(s.queue, PAGE);
+        wr64(base + 0x80, 1 << 63 | CACHE_NC | queue);
+    }
+    if s.non_coherent {
+        super::clean_inv_poc(s.itt, s.itt_size * DEVICES as u64);
+    }
     wr64(base + 0x88, 0); // GITS_CWRITER
+    barrier();
     wr32(base, rd32(base) | 1); // GITS_CTLR.Enabled
     READY.store(1, Ordering::Release);
     true
@@ -217,28 +301,62 @@ pub fn enable_processor(cpu: usize, gicr: u64, gicr_phys: u64) {
     // SAFETY: written by the boot processor before any other runs.
     let s = unsafe { &*STATE.0.get() };
     wr64(gicr + 0x70, s.props_phys | CACHE_R | (ID_BITS as u64 - 1)); // GICR_PROPBASER
-    wr64(gicr + 0x78, s.pending + cpu as u64 * 0x1_0000 | CACHE_R | 1 << 62); // GICR_PENDBASER, zeroed
+    if (rd64(gicr + 0x70) >> 10) & 3 == 0 {
+        PROPS_NON_COHERENT.store(true, Ordering::Release);
+        super::clean_inv_poc(s.props, s.props_len);
+        wr64(gicr + 0x70, s.props_phys | CACHE_R_NC | (ID_BITS as u64 - 1));
+    }
+    let pend_pa = s.pending + cpu as u64 * 0x1_0000;
+    wr64(gicr + 0x78, pend_pa | CACHE_R | 1 << 62); // GICR_PENDBASER, zeroed
+    if (rd64(gicr + 0x78) >> 10) & 3 == 0 {
+        super::clean_inv_poc(super::PHYS_MAP_BASE + pend_pa, 0x1_0000);
+        wr64(gicr + 0x78, pend_pa | CACHE_R_NC | 1 << 62);
+    }
     barrier();
     wr32(gicr, rd32(gicr) | 1); // GICR_CTLR.EnableLPIs
 }
 
-/// Queue one command and wait until the ITS has done it.
-fn command(s: &mut State, words: [u64; 4]) {
+/// Clean or synchronize the LPI property byte for `n` so redistributors see it.
+fn sync_prop(s: &State, n: usize) {
+    if s.non_coherent || PROPS_NON_COHERENT.load(Ordering::Acquire) {
+        super::clean_inv_poc(s.props + n as u64, 1);
+    } else {
+        barrier();
+    }
+}
+
+/// Queue one command and wait until the ITS has done it. Returns `false` if
+/// the ITS command queue is stalled (`GITS_CREADR.Stalled`) or times out.
+fn command(s: &mut State, words: [u64; 4]) -> bool {
+    if rd64(s.base + 0x90) & 1 != 0 {
+        return false;
+    }
     let at = s.write;
     for (i, w) in words.iter().enumerate() {
         // SAFETY: a slot of the command queue, the kernel's own memory.
         unsafe { core::ptr::write_volatile((s.queue + at + i as u64 * 8) as *mut u64, *w) };
     }
-    s.write = (at + 32) % PAGE;
-    barrier();
-    wr64(s.base + 0x88, s.write);
+    let next = (at + 32) % PAGE;
+    if s.non_coherent {
+        super::clean_inv_poc(s.queue + at, 32);
+    } else {
+        barrier();
+    }
+    s.write = next;
+    wr64(s.base + 0x88, next);
     for _ in 0..10_000_000 {
-        if rd64(s.base + 0x90) & 0xF_FFE0 == s.write {
-            return;
+        let creadr = rd64(s.base + 0x90);
+        if creadr & 1 != 0 {
+            let _ = write!(super::Out, "kernel: GIC ITS command queue stalled (GITS_CREADR {creadr:#x})\r\n");
+            return false;
+        }
+        if creadr & 0xF_FFE0 == next {
+            return true;
         }
         core::hint::spin_loop();
     }
-    panic!("the GIC ITS does not take commands");
+    let _ = write!(super::Out, "kernel: GIC ITS command queue timed out\r\n");
+    false
 }
 
 /// The redistributor target of processor `cpu` in a command.
@@ -250,9 +368,10 @@ fn target(s: &State, cpu: usize) -> Option<u64> {
     Some(if s.pta { phys } else { (rd64(super::gic::GICR[cpu].load(Ordering::Relaxed) + 0x8) >> 8 & 0xFFFF) << 16 })
 }
 
-fn sync(s: &mut State, cpu: usize) {
-    if let Some(t) = target(s, cpu) {
-        command(s, [0x05, 0, t, 0]);
+fn sync(s: &mut State, cpu: usize) -> bool {
+    match target(s, cpu) {
+        Some(t) => command(s, [0x05, 0, t, 0]),
+        None => true,
     }
 }
 
@@ -295,22 +414,31 @@ pub fn release(line: usize) {
     LOCK.unlock();
 }
 
-/// Take line `n`'s mapping away (DISCARD), and its device's translation
-/// table when no other line uses it (MAPD, not valid), freeing the slot.
+/// Take line `n`'s mapping away (INV after disabling in property table, then
+/// DISCARD), and its device's translation table when no other line uses it
+/// (MAPD, not valid), syncing with the redistributor before freeing the slot.
 fn unmap_line(s: &mut State, n: usize) {
     let old = s.line_device[n];
     if old == u64::MAX {
         return;
     }
-    command(s, [0x0F | old << 32, n as u64, 0, 0]);
-    s.line_device[n] = u64::MAX;
+    let old_cpu = s.line_cpu[n];
     // SAFETY: the property table's byte for this LPI, the kernel's memory.
     unsafe { core::ptr::write_volatile((s.props + n as u64) as *mut u8, PRIORITY) };
+    sync_prop(s, n);
+    // INV while the ITT entry still exists so the redistributor drops its cached enable bit.
+    let inv_ok = command(s, [0x0C | old << 32, n as u64, 0, 0]);
+    let discard_ok = inv_ok && command(s, [0x0F | old << 32, n as u64, 0, 0]);
+    s.line_device[n] = u64::MAX;
     if !s.line_device.contains(&old)
         && let Some(slot) = s.itt_owner.iter().position(|o| *o == old)
     {
-        command(s, [0x08 | old << 32, 0, 0, 0]);
-        s.itt_owner[slot] = u64::MAX;
+        let mapd_ok = discard_ok && command(s, [0x08 | old << 32, 0, 0, 0]);
+        if mapd_ok && sync(s, old_cpu) {
+            s.itt_owner[slot] = u64::MAX;
+        }
+    } else if discard_ok {
+        let _ = sync(s, old_cpu);
     }
 }
 
@@ -318,27 +446,43 @@ fn route_locked(s: &mut State, n: usize, cpu: usize, device: u64) -> Option<(u64
     let rd = target(s, cpu)?;
     if !s.collections[cpu] {
         // MAPC: collection `cpu` is that processor's redistributor.
-        command(s, [0x09, 0, 1 << 63 | rd | cpu as u64, 0]);
+        if !command(s, [0x09, 0, 1 << 63 | rd | cpu as u64, 0]) {
+            return None;
+        }
         s.collections[cpu] = true;
     }
     // The line's earlier mapping goes first, and its device's table with
     // its last line.
     unmap_line(s, n);
-    // The device's translation table, mapped the first time (MAPD).
+    // The device's translation table, zeroed and mapped the first time (MAPD).
     if !s.itt_owner.contains(&device) {
         let slot = s.itt_owner.iter().position(|o| *o == u64::MAX)?;
-        s.itt_owner[slot] = device;
+        let itt_va = s.itt + slot as u64 * s.itt_size;
+        // SAFETY: this ITT slot is free and owned exclusively under `LOCK`.
+        unsafe { core::ptr::write_bytes(itt_va as *mut u8, 0, s.itt_size as usize) };
+        if s.non_coherent {
+            super::clean_inv_poc(itt_va, s.itt_size);
+        } else {
+            barrier();
+        }
         let itt = s.itt_phys + slot as u64 * s.itt_size;
-        command(s, [0x08 | device << 32, EVENT_BITS as u64 - 1, 1 << 63 | itt, 0]);
+        if !command(s, [0x08 | device << 32, EVENT_BITS as u64 - 1, 1 << 63 | itt, 0]) {
+            return None;
+        }
+        s.itt_owner[slot] = device;
     }
     // MAPTI: event n of the device is LPI 8192 + n, on collection `cpu`.
-    command(s, [0x0A | device << 32, n as u64 | (LPI_BASE as u64 + n as u64) << 32, cpu as u64, 0]);
+    if !command(s, [0x0A | device << 32, n as u64 | (LPI_BASE as u64 + n as u64) << 32, cpu as u64, 0]) {
+        return None;
+    }
     s.line_device[n] = device;
+    s.line_cpu[n] = cpu;
     // SAFETY: the property table's byte for this LPI, the kernel's memory.
     unsafe { core::ptr::write_volatile((s.props + n as u64) as *mut u8, PRIORITY | 1) };
-    barrier();
-    command(s, [0x0C | device << 32, n as u64, 0, 0]); // INV
-    sync(s, cpu);
+    sync_prop(s, n);
+    if !command(s, [0x0C | device << 32, n as u64, 0, 0]) || !sync(s, cpu) {
+        return None;
+    }
     Some((s.translater, n as u64))
 }
 
@@ -355,12 +499,18 @@ pub fn retarget(line: usize, cpu: usize) -> bool {
     let moved = match target(s, cpu) {
         Some(rd) if device != u64::MAX => {
             if !s.collections[cpu] {
-                command(s, [0x09, 0, 1 << 63 | rd | cpu as u64, 0]); // MAPC
+                if !command(s, [0x09, 0, 1 << 63 | rd | cpu as u64, 0]) {
+                    LOCK.unlock();
+                    return false;
+                }
                 s.collections[cpu] = true;
             }
-            command(s, [0x01 | device << 32, n as u64, cpu as u64, 0]); // MOVI
-            sync(s, cpu);
-            true
+            if command(s, [0x01 | device << 32, n as u64, cpu as u64, 0]) && sync(s, cpu) {
+                s.line_cpu[n] = cpu;
+                true
+            } else {
+                false
+            }
         }
         _ => false,
     };
@@ -378,8 +528,10 @@ pub fn mask(line: usize, masked: bool) {
     if device != u64::MAX {
         // SAFETY: as in `route_locked`.
         unsafe { core::ptr::write_volatile((s.props + n as u64) as *mut u8, PRIORITY | !masked as u8) };
-        barrier();
-        command(s, [0x0C | device << 32, n as u64, 0, 0]);
+        sync_prop(s, n);
+        if command(s, [0x0C | device << 32, n as u64, 0, 0]) {
+            let _ = sync(s, s.line_cpu[n]);
+        }
     }
     LOCK.unlock();
 }

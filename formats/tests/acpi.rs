@@ -156,6 +156,29 @@ mod tests {
     }
 
     #[test]
+    fn pm_timer_port_prefers_legacy_and_falls_back_to_x_pm_tmr_blk() {
+        let mut f = table(b"FACP", &[0; 244 - 36]);
+        // Neither legacy nor extended populated.
+        assert_eq!(pm_timer_port(&f), None);
+        // X_PM_TMR_BLK in System I/O space (space_id == 1) at offset 208.
+        f[208] = 1;
+        f[212..220].copy_from_slice(&0x1808u64.to_le_bytes());
+        assert_eq!(pm_timer_port(&f), Some(0x1808));
+        // Non-I/O GAS (System Memory = 0) is rejected.
+        f[208] = 0;
+        assert_eq!(pm_timer_port(&f), None);
+        // Legacy PM_TMR_BLK (offset 76) takes precedence when non-zero.
+        f[76..80].copy_from_slice(&0x608u32.to_le_bytes());
+        f[208] = 1;
+        assert_eq!(pm_timer_port(&f), Some(0x608));
+        // Out-of-range port rejected.
+        f[76..80].copy_from_slice(&0xFFFCu32.to_le_bytes());
+        f[212..220].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(pm_timer_port(&f), None);
+        assert_eq!(pm_timer_port(&f[..79]), None);
+    }
+
+    #[test]
     fn walks_from_the_rsdp_to_a_table() {
         // Memory: RSDP at 0x100, XSDT at 0x200 naming FACP at 0x300 and
         // SPCR at 0x500; the FACP names the DSDT at 0x600.
@@ -189,6 +212,39 @@ mod tests {
         assert_eq!(find_table(&mut read, 0x100, b"MCFG"), None);
         assert_eq!(dsdt(&mut read, 0x100), Some((0x600, d.len() as u32)));
         assert_eq!(find_table(&mut read, 0x101, b"SPCR"), None);
+    }
+
+    #[test]
+    fn find_table_near_u64_max_xsdt_never_overflows() {
+        let rsdp_addr = 0x1000u64;
+        for xsdt_addr in [u64::MAX, u64::MAX - 10, u64::MAX - 35, u64::MAX - 36, u64::MAX - 40, u64::MAX - 43, u64::MAX - 44] {
+            let mut rsdp = [0u8; 36];
+            rsdp[..8].copy_from_slice(b"RSD PTR ");
+            rsdp[15] = 2;
+            rsdp[24..32].copy_from_slice(&xsdt_addr.to_le_bytes());
+
+            let mut xsdt = [0u8; 36];
+            xsdt[..4].copy_from_slice(b"XSDT");
+            // Claim two 8-byte table pointers (52 bytes total).
+            xsdt[4..8].copy_from_slice(&52u32.to_le_bytes());
+
+            let mut read = |addr: u64, buf: &mut [u8]| -> bool {
+                if addr == rsdp_addr && buf.len() == 36 {
+                    buf.copy_from_slice(&rsdp);
+                    true
+                } else if addr == xsdt_addr && buf.len() == 36 {
+                    buf.copy_from_slice(&xsdt);
+                    true
+                } else if buf.len() == 8 && addr >= xsdt_addr {
+                    // Return a non-matching entry (0) so loop advances to i=1 and hits overflow.
+                    buf.fill(0);
+                    true
+                } else {
+                    false
+                }
+            };
+            assert_eq!(find_table(&mut read, rsdp_addr, b"FACP"), None, "xsdt={xsdt_addr:#x}");
+        }
     }
 }
 
@@ -310,8 +366,122 @@ mod dmar_tests {
                 DmarRmrr { segment: 0, base: 0xB000_0000, limit: 0xB000_3FFF },
             ]
         );
+        let all: Vec<_> = silica_formats::acpi::dmar_rmrr_all(&t).collect();
+        assert_eq!(
+            all,
+            [
+                DmarRmrr { segment: 0, base: 0x7A00_0000, limit: 0x7A0F_FFFF },
+                DmarRmrr { segment: 1, base: 0x8000_0000, limit: 0x8001_FFFF },
+                DmarRmrr { segment: 0, base: 0xB000_0000, limit: 0xB000_3FFF },
+            ]
+        );
         for cut in 0..t.len() {
             let _ = dmar_rmrr(&t[..cut], 0).count();
         }
+    }
+
+    #[test]
+    fn parses_rmrr_device_scopes_and_drhd_size() {
+        use silica_formats::acpi::{
+            DMAR_SCOPE_MAX_PATH, DmarDeviceScope, DmarScopeError, dmar_device_scopes, dmar_drhd_size, dmar_rmrr_with_scopes,
+        };
+        assert_eq!(dmar_drhd_size(0), 4096);
+        assert_eq!(dmar_drhd_size(1), 8192);
+        assert_eq!(dmar_drhd_size(4), 65536);
+        assert_eq!(dmar_drhd_size(0xF0), 4096); // upper nibble masked
+
+        let mut t = vec![0u8; 48];
+        t[0..4].copy_from_slice(b"DMAR");
+        // RMRR for segment 0 with two Device Scopes:
+        // 1) Type 1 PCI Endpoint 00:14.0 (xHCI)
+        // 2) Type 1 PCI Endpoint via bridge 00:1c.0 -> 00.0 (multi-hop)
+        let mut e = rmrr_entry(0, 0x7A00_0000, 0x7A01_FFFF);
+        // Scope 1: type=1, len=8, reserved=0, enum_id=0, start_bus=0, path=[(0x14, 0)]
+        e.extend_from_slice(&[1, 8, 0, 0, 0, 0, 0x14, 0]);
+        // Scope 2: type=1, len=10, reserved=0, enum_id=0, start_bus=0, path=[(0x1c, 0), (0, 0)]
+        e.extend_from_slice(&[1, 10, 0, 0, 0, 0, 0x1c, 0, 0, 0]);
+        let elen = e.len() as u16;
+        e[2..4].copy_from_slice(&elen.to_le_bytes());
+        t.extend_from_slice(&e);
+
+        let entries: Vec<_> = dmar_rmrr_with_scopes(&t, 0).collect();
+        assert_eq!(entries.len(), 1);
+        let (rmrr, scope_bytes) = entries[0];
+        assert_eq!(rmrr, DmarRmrr { segment: 0, base: 0x7A00_0000, limit: 0x7A01_FFFF });
+        let scopes: Vec<_> = dmar_device_scopes(scope_bytes).collect();
+        let mut p1 = [(0u8, 0u8); DMAR_SCOPE_MAX_PATH];
+        p1[0] = (0x14, 0);
+        let mut p2 = [(0u8, 0u8); DMAR_SCOPE_MAX_PATH];
+        p2[0] = (0x1c, 0);
+        p2[1] = (0, 0);
+        assert_eq!(
+            scopes,
+            [
+                Ok(DmarDeviceScope { kind: 1, enum_id: 0, start_bus: 0, path: p1, path_len: 1 }),
+                Ok(DmarDeviceScope { kind: 1, enum_id: 0, start_bus: 0, path: p2, path_len: 2 }),
+            ]
+        );
+        // Truncated prefixes of valid scope_bytes yield Err(Truncated) whenever
+        // cut falls inside an entry (and never panic).
+        for cut in 1..scope_bytes.len() {
+            let items: Vec<_> = dmar_device_scopes(&scope_bytes[..cut]).collect();
+            if cut == 8 {
+                assert_eq!(items.len(), 1);
+                assert!(items[0].is_ok());
+            } else {
+                assert_eq!(items.last(), Some(&Err(DmarScopeError::Truncated)), "cut={cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_or_oversize_dmar_device_scopes_return_err() {
+        use silica_formats::acpi::{DMAR_SCOPE_MAX_PATH, DmarDeviceScope, DmarScopeError, dmar_device_scopes};
+
+        // Empty byte slice yields no entries and no errors.
+        assert_eq!(dmar_device_scopes(&[]).collect::<Vec<_>>(), []);
+
+        // Truncated: 1 trailing byte, len < 6, len == 0, and len past slice end.
+        assert_eq!(dmar_device_scopes(&[1]).collect::<Vec<_>>(), [Err(DmarScopeError::Truncated)]);
+        assert_eq!(dmar_device_scopes(&[1, 0, 0, 0, 0, 0]).collect::<Vec<_>>(), [Err(DmarScopeError::Truncated)]);
+        assert_eq!(dmar_device_scopes(&[1, 5, 0, 0, 0]).collect::<Vec<_>>(), [Err(DmarScopeError::Truncated)]);
+        assert_eq!(dmar_device_scopes(&[1, 10, 0, 0, 0, 0, 1, 0]).collect::<Vec<_>>(), [Err(DmarScopeError::Truncated)]);
+
+        // Odd path byte count (len == 7 -> path_bytes == 1; len == 9 -> path_bytes == 3).
+        assert_eq!(dmar_device_scopes(&[1, 7, 0, 0, 0, 0, 1]).collect::<Vec<_>>(), [Err(DmarScopeError::OddPathLength)]);
+        assert_eq!(dmar_device_scopes(&[1, 9, 0, 0, 0, 0, 1, 0, 2]).collect::<Vec<_>>(), [Err(DmarScopeError::OddPathLength)]);
+
+        // Zero-path scope (len == 6 -> elems == 0).
+        assert_eq!(dmar_device_scopes(&[1, 6, 0, 0, 0, 0]).collect::<Vec<_>>(), [Err(DmarScopeError::EmptyPath)]);
+
+        // Exactly DMAR_SCOPE_MAX_PATH (8) hops succeeds.
+        let mut exact = vec![1u8, (6 + 2 * DMAR_SCOPE_MAX_PATH) as u8, 0, 0, 0, 0];
+        let mut expected_path = [(0u8, 0u8); DMAR_SCOPE_MAX_PATH];
+        for (i, slot) in expected_path.iter_mut().enumerate() {
+            let pair = (i as u8, (i as u8) & 7);
+            *slot = pair;
+            exact.extend_from_slice(&[pair.0, pair.1]);
+        }
+        assert_eq!(
+            dmar_device_scopes(&exact).collect::<Vec<_>>(),
+            [Ok(DmarDeviceScope { kind: 1, enum_id: 0, start_bus: 0, path: expected_path, path_len: DMAR_SCOPE_MAX_PATH as u8 })]
+        );
+
+        // Oversize (>8 hops, e.g., 9 hops = 24 bytes) yields Err(PathTooLong),
+        // and parsing continues to any subsequent well-formed entry.
+        let mut oversize = vec![1u8, (6 + 2 * (DMAR_SCOPE_MAX_PATH + 1)) as u8, 0, 0, 0, 0];
+        oversize.resize(6 + 2 * (DMAR_SCOPE_MAX_PATH + 1), 0);
+        oversize.extend_from_slice(&[1, 8, 0, 0, 0, 0, 0x14, 0]);
+        let mut p1 = [(0u8, 0u8); DMAR_SCOPE_MAX_PATH];
+        p1[0] = (0x14, 0);
+        assert_eq!(
+            dmar_device_scopes(&oversize).collect::<Vec<_>>(),
+            [Err(DmarScopeError::PathTooLong), Ok(DmarDeviceScope { kind: 1, enum_id: 0, start_bus: 0, path: p1, path_len: 1 }),]
+        );
+
+        // Out-of-range PCI device (>= 32) or function (>= 8) yields Err(InvalidPciAddress).
+        assert_eq!(dmar_device_scopes(&[1, 8, 0, 0, 0, 0, 32, 0]).collect::<Vec<_>>(), [Err(DmarScopeError::InvalidPciAddress)]);
+        assert_eq!(dmar_device_scopes(&[1, 8, 0, 0, 0, 0, 0, 8]).collect::<Vec<_>>(), [Err(DmarScopeError::InvalidPciAddress)]);
+        assert_eq!(dmar_device_scopes(&[1, 10, 0, 0, 0, 0, 1, 0, 31, 8]).collect::<Vec<_>>(), [Err(DmarScopeError::InvalidPciAddress)]);
     }
 }

@@ -136,6 +136,31 @@ pub struct Scope {
 /// (`Unsupported`), and the device manager starts no driver that does DMA
 /// for it (the review of 2026-11-27: every device of segment 0 was taken
 /// to be translated, whatever the units named).
+fn scope_matches(s: &Scope, bus: u8, devfn: u8, bridge: &impl Fn(u8, u8) -> Option<(u8, u8)>) -> bool {
+    let n = s.len as usize;
+    if n == 0 || n > MAX_PATH {
+        return false;
+    }
+    // Down the bridges to the last element's bus. A bridge leads to
+    // buses below its own only once they are numbered (`at < secondary
+    // <= subordinate`, as the device manager's scan requires): an
+    // unnumbered one (secondary 0) leads nowhere, not back to bus 0.
+    let below = |at: u8, (secondary, subordinate): (u8, u8)| at < secondary && secondary <= subordinate;
+    let mut at = s.start_bus;
+    for &(d, f) in &s.path[..n - 1] {
+        match bridge(at, d << 3 | f) {
+            Some(b) if below(at, b) => at = b.0,
+            _ => return false,
+        }
+    }
+    let (d, f) = s.path[n - 1];
+    let target = d << 3 | f;
+    if (bus, devfn) == (at, target) {
+        return true;
+    }
+    s.sub && bridge(at, target).is_some_and(|b| below(at, b) && (b.0..=b.1).contains(&bus))
+}
+
 pub fn covered(id: u32, all: bool, scopes: &[Scope], bridge: impl Fn(u8, u8) -> Option<(u8, u8)>) -> bool {
     // Segment 0's units translate segment 0's devices alone.
     if id >> 16 != 0 {
@@ -145,30 +170,50 @@ pub fn covered(id: u32, all: bool, scopes: &[Scope], bridge: impl Fn(u8, u8) -> 
         return true;
     }
     let (bus, devfn) = ((id >> 8) as u8, id as u8);
-    scopes.iter().any(|s| {
-        let n = s.len as usize;
-        if n == 0 || n > MAX_PATH {
-            return false;
+    scopes.iter().any(|s| scope_matches(s, bus, devfn, &bridge))
+}
+
+/// Per-DRHD summary used to determine which segment-0 VT-d unit covers a PCI
+/// device and whether that covering unit has Interrupt Remapping enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnitIr {
+    /// DRHD `INCLUDE_PCI_ALL` flag.
+    pub include_all: bool,
+    /// Whether this unit has `ECAP.IR && ECAP.EIM` enabled.
+    pub remap: bool,
+    /// Start index (inclusive) of this unit's PCI device scopes in `scopes`.
+    pub scope_start: usize,
+    /// End index (exclusive) of this unit's PCI device scopes in `scopes`.
+    pub scope_end: usize,
+}
+
+/// Whether the segment-0 VT-d unit covering PCI device `source`
+/// (`seg << 16 | bus << 8 | dev << 3 | func`) has Interrupt Remapping active.
+///
+/// Per Intel VT-d §8.3, a device explicitly matched by a DRHD's PCI device
+/// scope belongs to that unit; all remaining segment-0 devices fall through to
+/// the `INCLUDE_PCI_ALL` unit. Returns `false` when machine-wide IR is off
+/// (`!global_remap`), for non-segment-0 devices, or when the covering unit
+/// lacks IR+EIM (e.g., an Intel iGPU DRHD with `ECAP.IR == 0`).
+pub fn unit_remaps(
+    source: u64,
+    global_remap: bool,
+    units: &[UnitIr],
+    scopes: &[Scope],
+    bridge: impl Fn(u8, u8) -> Option<(u8, u8)>,
+) -> bool {
+    if !global_remap || source >> 16 != 0 {
+        return false;
+    }
+    let (bus, devfn) = ((source >> 8) as u8, source as u8);
+    for u in units {
+        if let Some(unit_scopes) = scopes.get(u.scope_start..u.scope_end)
+            && unit_scopes.iter().any(|sc| scope_matches(sc, bus, devfn, &bridge))
+        {
+            return u.remap;
         }
-        // Down the bridges to the last element's bus. A bridge leads to
-        // buses below its own only once they are numbered (`at < secondary
-        // <= subordinate`, as the device manager's scan requires): an
-        // unnumbered one (secondary 0) leads nowhere, not back to bus 0.
-        let below = |at: u8, (secondary, subordinate): (u8, u8)| at < secondary && secondary <= subordinate;
-        let mut at = s.start_bus;
-        for &(d, f) in &s.path[..n - 1] {
-            match bridge(at, d << 3 | f) {
-                Some(b) if below(at, b) => at = b.0,
-                _ => return false,
-            }
-        }
-        let (d, f) = s.path[n - 1];
-        let target = d << 3 | f;
-        if (bus, devfn) == (at, target) {
-            return true;
-        }
-        s.sub && bridge(at, target).is_some_and(|b| below(at, b) && (b.0..=b.1).contains(&bus))
-    })
+    }
+    units.iter().find(|u| u.include_all).is_some_and(|u| u.remap)
 }
 
 /// The configuration windows of segment 0 the kernel keeps (MCFG entries).
@@ -328,3 +373,195 @@ pub fn counter_hz(reference_hz: u64, mask: u32, span: u32, give_up: u64, mut rea
 
 /// The most samples [`counter_hz`] takes.
 pub const TRIES: usize = 12;
+
+/// Resolve a DMAR Device Scope path `(start_bus, path)` to its target PCI
+/// source identifier (`bus << 8 | dev << 3 | func`) by walking any intermediate
+/// PCI-to-PCI bridges via `bridge(bus, devfn) -> Option<(secondary, subordinate)>`.
+/// Returns `None` if `path` is empty, contains out-of-range device/function
+/// numbers, or crosses an absent/unnumbered bridge.
+pub fn resolve_scope_sid(start_bus: u8, path: &[(u8, u8)], bridge: impl Fn(u8, u8) -> Option<(u8, u8)>) -> Option<u16> {
+    let (&(last_d, last_f), bridges) = path.split_last()?;
+    if last_d >= 32 || last_f >= 8 {
+        return None;
+    }
+    let mut bus = start_bus;
+    for &(d, f) in bridges {
+        if d >= 32 || f >= 8 {
+            return None;
+        }
+        let (sec, sub) = bridge(bus, d << 3 | f)?;
+        if !(bus < sec && sec <= sub) {
+            return None;
+        }
+        bus = sec;
+    }
+    Some((bus as u16) << 8 | (last_d as u16) << 3 | (last_f as u16))
+}
+
+/// Last-level cache sharing shift (bits to right-shift an APIC ID to obtain
+/// its LLC domain ID) from CPUID. Uses AMD extended cache topology
+/// (`0x8000_001D`) when `0x8000_0001:ECX[22]` (`TOPOEXT`) is set, falling back
+/// to Intel deterministic cache parameters (leaf `0x4`).
+pub fn llc_shift(cpuid: impl Fn(u32, u32) -> Leaf) -> u32 {
+    let scan = |leaf: u32| -> (u32, u32) {
+        let (mut max_lvl, mut shift) = (0u32, 0u32);
+        for sub in 0u32..16 {
+            let [eax, _, _, _] = cpuid(leaf, sub);
+            if eax & 0x1F == 0 {
+                break;
+            }
+            let lvl = (eax >> 5) & 7;
+            if lvl >= max_lvl {
+                max_lvl = lvl;
+                let sharing = ((eax >> 14) & 0xFFF) + 1;
+                shift = sharing.next_power_of_two().trailing_zeros();
+            }
+        }
+        (max_lvl, shift)
+    };
+    let ext_max = cpuid(0x8000_0000, 0)[0];
+    if ext_max >= 0x8000_001D && cpuid(0x8000_0001, 0)[2] & (1 << 22) != 0 {
+        let (lvl, shift) = scan(0x8000_001D);
+        if lvl != 0 {
+            return shift;
+        }
+    }
+    if cpuid(0, 0)[0] >= 4 {
+        return scan(4).1;
+    }
+    0
+}
+
+/// Whether machine-wide VT-d Interrupt Remapping should be enabled given
+/// per-unit `(include_pci_all, has_ioapic_scope, supports_ir_and_eim)` tuples
+/// for segment 0. Enables IR whenever at least one unit supports IR+EIM and
+/// every `INCLUDE_PCI_ALL` or I/O-APIC-covering unit supports IR+EIM — so a
+/// graphics-only DRHD with `ECAP.IR == 0` (e.g., Intel Tiger Lake iGPU DRHD #0)
+/// never disables Interrupt Remapping for PCIe and I/O APICs on DRHD #1.
+pub fn ir_policy_enabled(units: &[(bool, bool, bool)]) -> bool {
+    let any_ir = units.iter().any(|&(_, _, ir)| ir);
+    let cover_ok = units.iter().all(|&(include_all, has_ioapic, ir)| (!include_all && !has_ioapic) || ir);
+    any_ir && cover_ok
+}
+
+/// Upper bound on second-level page-table pages required to identity-map
+/// page-aligned `[lo, hi)` RMRR ranges for one device.
+pub fn rmrr_slpt_pages(ranges: &[(u64, u64)], four_levels: bool, large: bool) -> u64 {
+    const HUGE: u64 = 2 << 20;
+    let mut pages = 1u64; // root table (PML4 or PDPT)
+    for &(lo, hi) in ranges {
+        if lo >= hi {
+            continue;
+        }
+        let last = hi - 1;
+        if four_levels {
+            pages = pages.saturating_add((last >> 39) - (lo >> 39) + 1);
+        }
+        pages = pages.saturating_add((last >> 30) - (lo >> 30) + 1);
+        if large {
+            // At most two partial 2 MiB chunks (start and end) need 4 KiB PTs.
+            let mut pts = 0u64;
+            if !lo.is_multiple_of(HUGE) || hi - lo < HUGE {
+                pts += 1;
+            }
+            if !hi.is_multiple_of(HUGE) && (lo >> 21) != (last >> 21) {
+                pts += 1;
+            }
+            pages = pages.saturating_add(pts);
+        } else {
+            pages = pages.saturating_add((last >> 21) - (lo >> 21) + 1);
+        }
+    }
+    pages
+}
+
+/// Static boot-time limits for DMAR RMRR identity-mapped second-level page
+/// tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RmrrBudget {
+    pub max_entries: usize,
+    pub max_devs: usize,
+    pub max_pages: u64,
+}
+
+/// Failure reason when boot-time DMAR RMRR tables exceed static kernel limits.
+/// Any error requires failing closed (aborting IOMMU confinement rather than
+/// enabling `GCMD_TE` with missing RMRR identity mappings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RmrrBudgetError {
+    /// Total resolved `(sid, lo, hi)` RMRR bindings exceeded `max_entries`.
+    TooManyEntries,
+    /// Distinct PCI devices with RMRR ranges exceeded `max_devs`.
+    TooManyDevices,
+    /// Required SLPT pages exceeded `max_pages`.
+    PageBudgetExceeded { needed: u64, limit: u64 },
+}
+
+/// Validate RMRR `(sid, lo, hi)` bindings against static boot-time limits,
+/// populate `sids_out` with each distinct PCI source ID, and compute the total
+/// second-level page-table pages required. Fails closed with
+/// [`RmrrBudgetError`] instead of truncating entries, devices, or page budgets.
+pub fn plan_rmrr_pages(
+    bindings: &[(u16, u64, u64)],
+    bindings_overflowed: bool,
+    budget: RmrrBudget,
+    four_levels: bool,
+    large: bool,
+    sids_out: &mut [u16],
+) -> Result<(usize, u64), RmrrBudgetError> {
+    if bindings_overflowed || bindings.len() > budget.max_entries {
+        return Err(RmrrBudgetError::TooManyEntries);
+    }
+    let dev_cap = budget.max_devs.min(sids_out.len());
+    let mut ndevs = 0usize;
+    for &(sid, _, _) in bindings {
+        if !sids_out[..ndevs].contains(&sid) {
+            if ndevs >= dev_cap {
+                return Err(RmrrBudgetError::TooManyDevices);
+            }
+            sids_out[ndevs] = sid;
+            ndevs += 1;
+        }
+    }
+    let mut total_pages = 0u64;
+    for &sid in &sids_out[..ndevs] {
+        let mut dev_pages = 1u64; // root table (PML4 or PDPT)
+        for &(bsid, lo, hi) in bindings {
+            if bsid == sid {
+                // `rmrr_slpt_pages` counts 1 for the root table; subtract 1 so
+                // per-range non-root tables sum accurately across this device.
+                dev_pages = dev_pages.saturating_add(rmrr_slpt_pages(&[(lo, hi)], four_levels, large) - 1);
+            }
+        }
+        total_pages = total_pages.saturating_add(dev_pages);
+    }
+    if total_pages > budget.max_pages {
+        return Err(RmrrBudgetError::PageBudgetExceeded { needed: total_pages, limit: budget.max_pages });
+    }
+    Ok((ndevs, total_pages))
+}
+
+/// Maximum number of full passes over a VT-d unit's fault recording registers
+/// per fault IRQ before masking `FECTL` to prevent IRQ livelock.
+pub const MAX_FAULT_PASSES: usize = 2;
+
+/// Drain fault recording registers on one VT-d unit for at most
+/// [`MAX_FAULT_PASSES`] passes (`2 * fault_count` records). Calls `visit(i)`
+/// for each register `i` in `0..fault_count`; `visit` returns `true` if a
+/// pending fault record was found and cleared. Returns `true` if a full pass
+/// saw no pending faults, or `false` if faults kept arriving through the final
+/// pass (in which case the caller must mask `FECTL`).
+pub fn drain_faults_bounded(fault_count: u64, mut visit: impl FnMut(u64) -> bool) -> bool {
+    for _ in 0..MAX_FAULT_PASSES {
+        let mut found = false;
+        for i in 0..fault_count {
+            if visit(i) {
+                found = true;
+            }
+        }
+        if !found {
+            return true;
+        }
+    }
+    false
+}

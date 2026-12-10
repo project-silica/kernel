@@ -251,3 +251,180 @@ fn tiger_lake_dual_drhd_covers_igpu_and_pch_devices() {
     // Segment 1 stays excluded until multi-segment VT-d lands.
     assert!(!covered(id(1, 0, 0, 0), true, &[igpu], no_bridges));
 }
+
+#[test]
+fn resolve_scope_sid_walks_single_and_multi_hop_bridges() {
+    use kernel_core::x86::resolve_scope_sid;
+    let bridge = |bus: u8, devfn: u8| match (bus, devfn) {
+        (0, 0xE0) => Some((1, 4)), // 00:1c.0 -> secondary bus 1, sub 4
+        (1, 0x00) => Some((2, 3)), // 01:00.0 -> secondary bus 2, sub 3
+        (0, 0xF0) => Some((0, 0)), // unnumbered bridge
+        _ => None,
+    };
+    // Single-hop I/O APIC or endpoint directly on bus 0 (00:1f.0).
+    assert_eq!(resolve_scope_sid(0, &[(0x1f, 0)], bridge), Some(0x00F8));
+    // Two-hop through root port 00:1c.0 -> 01:00.1.
+    assert_eq!(resolve_scope_sid(0, &[(0x1c, 0), (0, 1)], bridge), Some(0x0101));
+    // Three-hop through root port 00:1c.0 -> switch 01:00.0 -> I/O APIC 02:05.2.
+    assert_eq!(resolve_scope_sid(0, &[(0x1c, 0), (0, 0), (5, 2)], bridge), Some(0x022A));
+    // Unnumbered bridge or empty path returns None.
+    assert_eq!(resolve_scope_sid(0, &[(0x1e, 0), (0, 0)], bridge), None);
+    assert_eq!(resolve_scope_sid(0, &[], bridge), None);
+    assert_eq!(resolve_scope_sid(0, &[(32, 0)], bridge), None);
+}
+
+#[test]
+fn llc_shift_reads_amd_topoext_and_intel_leaf_4() {
+    use kernel_core::x86::llc_shift;
+    // Intel: leaf 4 reports L1 (sharing 2), L2 (sharing 2), L3 (sharing 16 -> shift 4).
+    let intel = |leaf: u32, sub: u32| match (leaf, sub) {
+        (0, 0) => [0x16, 0, 0, 0],
+        (0x8000_0000, 0) => [0x8000_0008, 0, 0, 0],
+        (4, 0) => [1 | (1 << 5) | (1 << 14), 0, 0, 0],
+        (4, 1) => [3 | (2 << 5) | (1 << 14), 0, 0, 0],
+        (4, 2) => [3 | (3 << 5) | (15 << 14), 0, 0, 0],
+        _ => [0; 4],
+    };
+    assert_eq!(llc_shift(intel), 4);
+
+    // AMD Zen: leaf 4 is empty, TOPOEXT (0x8000_0001:ECX[22]) + 0x8000_001D
+    // reports L3 shared by 8 threads -> shift 3.
+    let amd = |leaf: u32, sub: u32| match (leaf, sub) {
+        (0, 0) => [0xD, 0, 0, 0],
+        (0x8000_0000, 0) => [0x8000_001E, 0, 0, 0],
+        (0x8000_0001, 0) => [0, 0, 1 << 22, 0],
+        (0x8000_001D, 0) => [1 | (1 << 5) | (1 << 14), 0, 0, 0],
+        (0x8000_001D, 1) => [3 | (2 << 5) | (1 << 14), 0, 0, 0],
+        (0x8000_001D, 2) => [3 | (3 << 5) | (7 << 14), 0, 0, 0],
+        _ => [0; 4],
+    };
+    assert_eq!(llc_shift(amd), 3);
+}
+
+#[test]
+fn tiger_lake_multi_unit_dmar_keeps_interrupt_remapping_when_igpu_lacks_ir() {
+    use kernel_core::x86::ir_policy_enabled;
+    // Tiger Lake: DRHD #0 (iGPU, !include_all, !ioapic, IR=false) +
+    // DRHD #1 (PCIe + I/O APIC, include_all=true, ioapic=true, IR=true).
+    assert!(ir_policy_enabled(&[(false, false, false), (true, true, true)]));
+    // If the INCLUDE_PCI_ALL unit lacks IR, machine-wide IR stays off.
+    assert!(!ir_policy_enabled(&[(false, false, true), (true, false, false)]));
+    // If an I/O APIC unit lacks IR, machine-wide IR stays off.
+    assert!(!ir_policy_enabled(&[(false, true, false), (true, false, true)]));
+    // No unit with IR -> off.
+    assert!(!ir_policy_enabled(&[(true, true, false)]));
+}
+
+#[test]
+fn rmrr_slpt_pages_bounds_table_allocation() {
+    use kernel_core::x86::rmrr_slpt_pages;
+    // 64 MiB 2 MiB-aligned range with 4-level + 2 MiB superpages: 1 PML4 + 1 PDPT + 1 PD = 3 pages.
+    assert_eq!(rmrr_slpt_pages(&[(0x7A00_0000, 0x7E00_0000)], true, true), 3);
+    // Same range with 3-level + 2 MiB superpages: 1 PDPT + 1 PD = 2 pages.
+    assert_eq!(rmrr_slpt_pages(&[(0x7A00_0000, 0x7E00_0000)], false, true), 2);
+    // Unaligned 128 KiB USB RMRR: 1 PML4 + 1 PDPT + 1 PD + 1 PT = 4 pages.
+    assert_eq!(rmrr_slpt_pages(&[(0x7A00_1000, 0x7A02_1000)], true, true), 4);
+    // Without 2 MiB superpages, 4 MiB needs 1 PML4 + 1 PDPT + 1 PD + 2 PTs = 5 pages.
+    assert_eq!(rmrr_slpt_pages(&[(0x7A00_0000, 0x7A40_0000)], true, false), 5);
+}
+
+#[test]
+fn bounded_fault_drain_stops_storming_device() {
+    use kernel_core::x86::{MAX_FAULT_PASSES, drain_faults_bounded};
+    // Normal single fault: cleared on pass 0, pass 1 sees none -> returns true.
+    let mut pending = 1u32;
+    let mut visits = 0usize;
+    let drained = drain_faults_bounded(4, |i| {
+        visits += 1;
+        if i == 0 && pending > 0 {
+            pending -= 1;
+            true
+        } else {
+            false
+        }
+    });
+    assert!(drained);
+    assert_eq!(visits, 8);
+
+    // Perpetual storm: capped strictly at MAX_FAULT_PASSES * fault_count visits, returns false.
+    let mut storm_visits = 0usize;
+    let drained = drain_faults_bounded(4, |_| {
+        storm_visits += 1;
+        true
+    });
+    assert!(!drained);
+    assert_eq!(storm_visits, MAX_FAULT_PASSES * 4);
+}
+
+#[test]
+fn tiger_lake_dual_drhd_unit_remaps_distinguishes_igpu_from_pcie() {
+    use kernel_core::x86::{MAX_PATH, Scope, UnitIr, ir_policy_enabled, unit_remaps};
+    let mut path = [(0u8, 0u8); MAX_PATH];
+    path[0] = (2, 0); // 00:02.0 iGPU
+    let scopes = [Scope { sub: false, start_bus: 0, path, len: 1 }];
+    let units = [
+        // DRHD #0: graphics-only, ECAP.IR == 0.
+        UnitIr { include_all: false, remap: false, scope_start: 0, scope_end: 1 },
+        // DRHD #1: INCLUDE_PCI_ALL + I/O APIC, ECAP.IR == 1 && ECAP.EIM == 1.
+        UnitIr { include_all: true, remap: true, scope_start: 1, scope_end: 1 },
+    ];
+    let global_ir = ir_policy_enabled(&[(false, false, false), (true, true, true)]);
+    assert!(global_ir);
+
+    let bdf = |seg: u64, bus: u64, dev: u64, func: u64| seg << 16 | bus << 8 | dev << 3 | func;
+    let no_bridges = |_, _| None;
+
+    // iGPU 00:02.0 is behind non-IR DRHD #0 -> MUST NOT get remappable MSI.
+    assert!(!unit_remaps(bdf(0, 0, 2, 0), global_ir, &units, &scopes, no_bridges));
+    // PCIe / PCH devices fall through to DRHD #1 (INCLUDE_PCI_ALL, IR=true).
+    assert!(unit_remaps(bdf(0, 0, 0x14, 0), global_ir, &units, &scopes, no_bridges)); // xHCI
+    assert!(unit_remaps(bdf(0, 0, 0x1f, 3), global_ir, &units, &scopes, no_bridges)); // HDA
+    assert!(unit_remaps(bdf(0, 1, 0, 0), global_ir, &units, &scopes, no_bridges)); // NVMe
+    assert!(unit_remaps(bdf(0, 0, 2, 1), global_ir, &units, &scopes, no_bridges)); // other function
+    // Non-segment-0 devices are never remapped.
+    assert!(!unit_remaps(bdf(1, 0, 0x14, 0), global_ir, &units, &scopes, no_bridges));
+    // When global IR is disabled, no unit remaps.
+    assert!(!unit_remaps(bdf(0, 0, 0x14, 0), false, &units, &scopes, no_bridges));
+
+    // When DRHD #0 also supports IR, iGPU remaps too.
+    let all_ir = [UnitIr { remap: true, ..units[0] }, units[1]];
+    assert!(unit_remaps(bdf(0, 0, 2, 0), true, &all_ir, &scopes, no_bridges));
+
+    // Sub-hierarchy scope (Type 2) on a non-IR unit covers downstream buses.
+    let mut rp_path = [(0u8, 0u8); MAX_PATH];
+    rp_path[0] = (1, 0); // root port 00:01.0 -> buses 1..=3
+    let sub_scopes = [Scope { sub: true, start_bus: 0, path: rp_path, len: 1 }];
+    let bridge = |bus: u8, devfn: u8| ((bus, devfn) == (0, 1 << 3)).then_some((1, 3));
+    assert!(!unit_remaps(bdf(0, 0, 1, 0), true, &units, &sub_scopes, bridge));
+    assert!(!unit_remaps(bdf(0, 2, 0, 0), true, &units, &sub_scopes, bridge));
+    assert!(unit_remaps(bdf(0, 4, 0, 0), true, &units, &sub_scopes, bridge));
+}
+
+#[test]
+fn rmrr_budget_overflow_fails_closed() {
+    use kernel_core::x86::{RmrrBudget, RmrrBudgetError, plan_rmrr_pages};
+    let budget = RmrrBudget { max_entries: 4, max_devs: 2, max_pages: 10 };
+    let mut sids = [0u16; 2];
+
+    // Valid bindings: iGPU 00:02.0 (64 MiB 2 MiB-aligned -> 3 pages) + xHCI 00:14.0 (128 KiB -> 4 pages) = 7 pages.
+    let ok_bindings = [(0x0010, 0x7A00_0000, 0x7E00_0000), (0x00A0, 0x7E00_1000, 0x7E02_1000)];
+    let (ndevs, pages) = plan_rmrr_pages(&ok_bindings, false, budget, true, true, &mut sids).unwrap();
+    assert_eq!((ndevs, pages), (2, 7));
+    assert_eq!(&sids[..ndevs], &[0x0010, 0x00A0]);
+
+    // Entry count overflow (either via flag or slice length) fails closed.
+    assert_eq!(plan_rmrr_pages(&ok_bindings, true, budget, true, true, &mut sids), Err(RmrrBudgetError::TooManyEntries));
+    let five = [(0x0010, 0x1000, 0x2000); 5];
+    assert_eq!(plan_rmrr_pages(&five, false, budget, true, true, &mut sids), Err(RmrrBudgetError::TooManyEntries));
+
+    // Distinct device overflow fails closed.
+    let three_devs = [(0x0010, 0x1000, 0x2000), (0x00A0, 0x2000, 0x3000), (0x00B0, 0x3000, 0x4000)];
+    assert_eq!(plan_rmrr_pages(&three_devs, false, budget, true, true, &mut sids), Err(RmrrBudgetError::TooManyDevices));
+
+    // SLPT page budget overflow fails closed with exact needed count (never silently clamped).
+    let tight = RmrrBudget { max_entries: 4, max_devs: 2, max_pages: 6 };
+    assert_eq!(
+        plan_rmrr_pages(&ok_bindings, false, tight, true, true, &mut sids),
+        Err(RmrrBudgetError::PageBudgetExceeded { needed: 7, limit: 6 })
+    );
+}

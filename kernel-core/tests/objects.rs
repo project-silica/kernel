@@ -1,7 +1,7 @@
 //! Scenario tests of the kernel through its syscall interface, on the host machine.
 mod support;
 
-use kernel_core::elf::Elf;
+use kernel_core::elf::{Elf, ElfError};
 use kernel_core::hal::Hal as _;
 use kernel_core::thread::{INACTIVE, RECEIVING, REPLY, RUNNABLE, SENDING};
 use silica_abi::root::*;
@@ -676,7 +676,7 @@ fn elf_reader_survives_a_dynamic_segment_at_the_end_of_the_address_space() {
     f[o + 8..o + 16].copy_from_slice(&(u64::MAX - 7).to_le_bytes());
     f[o + 32..o + 40].copy_from_slice(&u64::MAX.to_le_bytes());
     let e = Elf::parse(&f, 62).unwrap();
-    assert_eq!(e.relative_relocs().count(), 0);
+    assert_eq!(e.relative_relocs().collect::<Vec<_>>(), [Err(ElfError::Truncated)]);
     let crash = include_bytes!("../fuzz/corpus/elf/dynamic-offset-overflow");
     for machine in [62, 183, 243] {
         if let Ok(e) = Elf::parse(crash, machine) {
