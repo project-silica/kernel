@@ -17,6 +17,7 @@ use kernel_core::smp::MAX_CPUS;
 pub const REG_SP: usize = 31;
 pub const REG_PC: usize = 32;
 pub const REG_SPSR: usize = 33;
+#[allow(dead_code)]
 pub const REG_TLS: usize = 34;
 pub const REG_BY_SVC: usize = 35;
 pub const REG_FPCTL: usize = 36;
@@ -259,10 +260,13 @@ exit_to_user:
     ldp x2, x3, [x0, #248]
     msr sp_el0, x2
     msr elr_el1, x3
-    // Only the condition flags come from the frame: the thread always
-    // returns to EL0, with interrupts unmasked, whatever its saved SPSR says.
+    // Keep only safe EL0 PSTATE bits (NZCV, DIT, SSBS, BTYPE: 0xF100_1C00):
+    // the thread always returns to EL0t (M[4:0] = 0), with interrupts unmasked
+    // (DAIF = 0), whatever its saved SPSR says.
     ldp x2, x3, [x0, #264]
-    and x2, x2, #0xF0000000
+    movz x4, #0x1c00
+    movk x4, #0xf100, lsl #16
+    and x2, x2, x4
     msr spsr_el1, x2
     msr tpidr_el0, x3
     ldp x2, x3, [x0, #16]

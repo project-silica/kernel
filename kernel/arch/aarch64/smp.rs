@@ -56,10 +56,25 @@ ap_entry:
     b.ne 2f
     mov x10, #(1 << 31)
     msr hcr_el2, x10
+    isb
     mrs x10, cnthctl_el2
     orr x10, x10, #3
     msr cnthctl_el2, x10
     msr cntvoff_el2, xzr
+    mrs x10, mpidr_el1
+    msr vmpidr_el2, x10
+    mrs x10, midr_el1
+    msr vpidr_el2, x10
+    mrs x10, id_aa64pfr0_el1
+    ubfx x10, x10, #24, #4
+    cbz x10, 3f
+    mrs x10, icc_sre_el2
+    orr x10, x10, #0x1
+    orr x10, x10, #0x8
+    msr icc_sre_el2, x10
+    isb
+    msr ich_hcr_el2, xzr
+3:
     mov x10, #0x33ff
     msr cptr_el2, x10
     msr hstr_el2, xzr
@@ -107,14 +122,7 @@ unsafe extern "C" {
 /// Clean `[va, va + len)` to the point of coherency, for a processor that
 /// reads it with its caches off.
 fn clean(va: u64, len: u64) {
-    let mut a = va & !63;
-    while a < va + len {
-        // SAFETY: cleaning cache lines of memory the kernel owns.
-        unsafe { asm!("dc cvac, {}", in(reg) a, options(nostack, preserves_flags)) }
-        a += 64;
-    }
-    // SAFETY: a barrier.
-    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) }
+    super::clean_poc(va, len);
 }
 
 /// Turn the machine off through PSCI SYSTEM_OFF. Returns only when the
@@ -191,7 +199,7 @@ pub fn psci_present() -> bool {
 /// Find the other processors and take memory for each, before the root task
 /// is given the rest. Returns how many processors there will be, this one
 /// included; `launch` starts them.
-pub fn prepare(rsdp: u64, regions: &mut RegionTable, gicr: (u64, u64)) -> usize {
+pub fn prepare(rsdp: u64, regions: &mut RegionTable, gicr: &[gic::GicrRegion]) -> usize {
     if !detect_psci(rsdp) {
         let _ = core::fmt::Write::write_str(&mut super::Out, "kernel: the firmware has no PSCI: one processor\r\n");
         return 1;
@@ -230,8 +238,13 @@ pub fn prepare(rsdp: u64, regions: &mut RegionTable, gicr: (u64, u64)) -> usize 
         (*super::DEVICE_L1.0.get())[1] = l2 | 3;
         asm!("dsb ishst", "isb", options(nostack));
     }
-    GICR_REGION[0].store(gicr.0, Ordering::Relaxed);
-    GICR_REGION[1].store(gicr.1, Ordering::Relaxed);
+    let count = gicr.len().min(super::MAX_GICR_REGIONS);
+    for (dst, src) in GICR_REGIONS.iter().zip(gicr.iter()).take(count) {
+        dst[0].store(src.va, Ordering::Relaxed);
+        dst[1].store(src.phys, Ordering::Relaxed);
+        dst[2].store(src.len, Ordering::Relaxed);
+    }
+    GICR_COUNT.store(count, Ordering::Release);
     let (mair, tcr, ttbr1): (u64, u64, u64);
     // SAFETY: reading this processor's translation registers.
     unsafe {
@@ -256,7 +269,7 @@ pub fn prepare(rsdp: u64, regions: &mut RegionTable, gicr: (u64, u64)) -> usize 
                 ttbr0: LOW_ROOT.load(Ordering::Relaxed),
                 ttbr1,
                 stack_top,
-                entry: ap_main as usize as u64,
+                entry: ap_main as *const () as usize as u64,
                 index: index as u64,
             });
             ((page_va + 256) as *mut cpu::PerCpu).write(cpu::PerCpu::new(index, stack_top, mpidr));
@@ -279,8 +292,8 @@ static ADMISSION: kernel_core::smp::Admission = kernel_core::smp::Admission::new
 pub fn launch(slots: usize) -> usize {
     let entry_pa = image_phys(&raw const ap_entry as u64);
     let mut woken = 0;
-    for slot in 1..slots {
-        let p = PAGES[slot].load(Ordering::Acquire);
+    for page in PAGES.iter().take(slots).skip(1) {
+        let p = page.load(Ordering::Acquire);
         // SAFETY: `prepare` wrote this processor's PerCpu there.
         let mpidr = unsafe { &*(p as *const cpu::PerCpu) }.mpidr.load(Ordering::Relaxed);
         let r = psci(0xC400_0003, mpidr, entry_pa, p - 256 - PHYS_MAP_BASE);
@@ -311,9 +324,9 @@ pub fn launch(slots: usize) -> usize {
     cpus
 }
 
-static GICR_REGION: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-/// The redistributor region's physical address.
-pub static GICR_PHYS_BASE: AtomicU64 = AtomicU64::new(0);
+static GICR_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static GICR_REGIONS: [[AtomicU64; 3]; super::MAX_GICR_REGIONS] =
+    [const { [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)] }; super::MAX_GICR_REGIONS];
 
 /// A secondary, in slot `slot` (its page, stack and data), arrives: it
 /// takes the next index, or stops for good if the boot processor has
@@ -331,8 +344,18 @@ extern "C" fn ap_main(slot: usize) -> ! {
     };
     // Its interrupt controller first: a processor that cannot take
     // interrupts is not admitted, so it is never counted.
-    let region = (GICR_REGION[0].load(Ordering::Relaxed), GICR_REGION[1].load(Ordering::Relaxed));
-    let Some(r) = gic::find_redistributor(region.0, region.1, gic::my_affinity()) else { stop("has no GIC redistributor") };
+    let gicr_count = GICR_COUNT.load(Ordering::Acquire).min(super::MAX_GICR_REGIONS);
+    let mut gicr_regions = [gic::GicrRegion { va: 0, phys: 0, len: 0 }; super::MAX_GICR_REGIONS];
+    for (dst, src) in gicr_regions.iter_mut().zip(GICR_REGIONS.iter()).take(gicr_count) {
+        *dst = gic::GicrRegion {
+            va: src[0].load(Ordering::Relaxed),
+            phys: src[1].load(Ordering::Relaxed),
+            len: src[2].load(Ordering::Relaxed),
+        };
+    }
+    let Some((r, r_phys)) = gic::find_redistributor(&gicr_regions[..gicr_count], gic::my_affinity()) else {
+        stop("has no GIC redistributor")
+    };
     if !gic::wake(r) {
         stop("has a GIC redistributor that did not wake within 100 ms");
     }
@@ -361,7 +384,7 @@ extern "C" fn ap_main(slot: usize) -> ! {
     }
     super::reset_ttbr0(kernel().hal.empty_root());
     gic::init_processor(index, r);
-    super::its::enable_processor(index, r, GICR_PHYS_BASE.load(Ordering::Relaxed) + (r - region.0));
+    super::its::enable_processor(index, r, r_phys);
     p.online.store(true, Ordering::Release);
     let k = kernel();
     k.enter();

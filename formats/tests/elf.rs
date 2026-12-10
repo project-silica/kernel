@@ -53,4 +53,65 @@ mod tests {
         assert_eq!(relocs(EM_X86_64, 3), [Err(ElfError::BadSegment)]);
         assert_eq!(relocs(EM_AARCH64, 8), [Err(ElfError::BadSegment)]);
     }
+
+    #[test]
+    fn out_of_bounds_pt_dynamic_is_truncated() {
+        let mut f = image(EM_X86_64, 8);
+        // Point PT_DYNAMIC past the end of the 256-byte file.
+        f[120 + 8..120 + 16].copy_from_slice(&240u64.to_le_bytes());
+        f[120 + 32..120 + 40].copy_from_slice(&48u64.to_le_bytes());
+        let res: Vec<_> = Elf::parse(&f, EM_X86_64).unwrap().relative_relocs().collect();
+        assert_eq!(res, [Err(ElfError::Truncated)]);
+
+        // Overflowing offset + filesz in PT_DYNAMIC is also Truncated.
+        f[120 + 8..120 + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        f[120 + 32..120 + 40].copy_from_slice(&16u64.to_le_bytes());
+        let res: Vec<_> = Elf::parse(&f, EM_X86_64).unwrap().relative_relocs().collect();
+        assert_eq!(res, [Err(ElfError::Truncated)]);
+    }
+
+    #[test]
+    fn non_multiple_of_24_relasz_is_rejected() {
+        for bad_sz in [1u64, 12, 23, 25, 47] {
+            let mut f = image(EM_X86_64, 8);
+            f[200..208].copy_from_slice(&bad_sz.to_le_bytes());
+            let res: Vec<_> = Elf::parse(&f, EM_X86_64).unwrap().relative_relocs().collect();
+            assert_eq!(res, [Err(ElfError::BadSegment)], "relasz={bad_sz}");
+        }
+    }
+
+    /// Build a PIE image with room for four dynamic entries (including DT_NULL)
+    /// at offset 160..224 and one RELA relocation at offset 224..248.
+    fn image_with_extra_dyn(tag: u64, val: u64) -> [u8; 256] {
+        let mut f = image(EM_X86_64, 8);
+        let put = |f: &mut [u8; 256], o: usize, v: &[u8]| f[o..o + v.len()].copy_from_slice(v);
+        // PT_DYNAMIC at offset 160, length 64 (4 entries: DT_RELA, DT_RELASZ, extra, DT_NULL).
+        put(&mut f, 120 + 8, &160u64.to_le_bytes());
+        put(&mut f, 120 + 32, &64u64.to_le_bytes());
+        put(&mut f, 160, &7u64.to_le_bytes());
+        put(&mut f, 168, &(0x1000u64 + 224).to_le_bytes());
+        put(&mut f, 176, &8u64.to_le_bytes());
+        put(&mut f, 184, &24u64.to_le_bytes());
+        put(&mut f, 192, &tag.to_le_bytes());
+        put(&mut f, 200, &val.to_le_bytes());
+        put(&mut f, 208, &0u64.to_le_bytes());
+        put(&mut f, 216, &0u64.to_le_bytes());
+        f
+    }
+
+    #[test]
+    fn unsupported_dynamic_relocation_tags_and_bad_relaent_are_rejected() {
+        // Non-zero DT_REL (17) and DT_RELR (36) are rejected.
+        for (tag, val) in [(17, 0x1000), (36, 0x1000), (9, 0), (9, 16), (9, 32)] {
+            let f = image_with_extra_dyn(tag, val);
+            let res: Vec<_> = Elf::parse(&f, EM_X86_64).unwrap().relative_relocs().collect();
+            assert_eq!(res, [Err(ElfError::BadSegment)], "tag={tag} val={val}");
+        }
+        // Zero DT_REL / DT_RELR and valid DT_RELAENT == 24 are accepted.
+        for (tag, val) in [(17, 0), (36, 0), (9, 24)] {
+            let f = image_with_extra_dyn(tag, val);
+            let res: Vec<_> = Elf::parse(&f, EM_X86_64).unwrap().relative_relocs().collect();
+            assert_eq!(res, [Ok((0x1008, 0x42))], "tag={tag} val={val}");
+        }
+    }
 }

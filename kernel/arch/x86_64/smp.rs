@@ -23,8 +23,10 @@ const PAGE: u64 = 4096;
 const CHUNK: u64 = 2 << 20;
 /// Pages per processor: guard, kernel stack, guard, the NMI, double-fault
 /// and machine-check stacks (`IST_PAGES` each, in that order), tables.
-const KSTACK_PAGES: u64 = 7;
-const IST_PAGES: u64 = 2;
+/// 25 pages per AP fits 20 APs in a single 2 MiB chunk while giving 32 KiB
+/// kernel stacks and 16 KiB IST stacks.
+const KSTACK_PAGES: u64 = 8;
+const IST_PAGES: u64 = 4;
 const IST_STRIDE: u64 = 1 + IST_PAGES;
 const ISTACK_PAGES: u64 = 3 * IST_STRIDE;
 const SLOT_PAGES: u64 = 1 + KSTACK_PAGES + ISTACK_PAGES + 1;
@@ -81,9 +83,22 @@ global_asm!(
 .section .text, "ax"
 .global ap_entry
 ap_entry:
+    xor eax, eax
+    cpuid
+    cmp eax, 0xB
+    jb 1f
     mov eax, 0xB
     xor ecx, ecx
     cpuid
+    test ebx, ebx
+    jnz 5f
+1:
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    shr ebx, 24
+    mov edx, ebx
+5:
     mov edx, edx
     lea rsi, [rip + {slots}]
     mov rcx, [rip + {count}]
@@ -162,6 +177,8 @@ fn ap_on_cpu(index: usize) -> ! {
     // interrupts off for good, as a processor hung in hardware or held by
     // firmware would; the next entry that takes every lock must stop the
     // machine naming it (`kernel_core::smp::stalled`), not wait for ever.
+    #[cfg(not(feature = "harness"))]
+    let _ = index;
     #[cfg(feature = "harness")]
     if index == 1 && super::harness::PARK.load(Ordering::Relaxed) {
         loop {

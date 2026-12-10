@@ -197,7 +197,25 @@ impl Sha512 {
         self.buf = [0; BLOCK];
         self.h = [0; 8];
         core::hint::black_box(&self.buf);
+        core::hint::black_box(&self.h);
         out
+    }
+
+    fn forget(&mut self) {
+        self.buf = [0; BLOCK];
+        self.h = [0; 8];
+        self.filled = 0;
+        self.bytes = 0;
+        core::hint::black_box(&self.buf);
+        core::hint::black_box(&self.h);
+    }
+}
+
+impl Drop for Sha512 {
+    /// A hash of a secret (an Ed25519 key or nonce) leaves nothing of it
+    /// behind even if dropped before `finish`.
+    fn drop(&mut self) {
+        self.forget();
     }
 }
 
@@ -208,4 +226,21 @@ pub fn hash(parts: &[&[u8]]) -> [u8; LEN] {
         h.update(p);
     }
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Sha512;
+
+    #[test]
+    fn state_and_buffer_are_zeroed_on_forget() {
+        let mut h = Sha512::new();
+        h.update(b"secret signing material");
+        assert!(h.buf.iter().any(|&b| b != 0));
+        assert!(h.h.iter().any(|&w| w != 0));
+        h.forget();
+        assert!(h.buf.iter().all(|&b| b == 0));
+        assert!(h.h.iter().all(|&w| w == 0));
+        assert_eq!((h.filled, h.bytes), (0, 0));
+    }
 }

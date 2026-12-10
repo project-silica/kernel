@@ -459,22 +459,23 @@ fn gather_entropy(boot: &Boot) -> ([u8; 32], u64) {
         }
     }
     h.update(&fw);
+    silica_formats::blake2s::zero(&mut fw);
     // Four words of 64: as much as the seed holds.
-    let mut cpu = [0u64; 4];
+    let mut cpu = [0u8; 32];
     let mut got = 0;
-    for w in cpu.iter_mut() {
+    for slot in cpu.as_chunks_mut::<8>().0 {
         if let Some(v) = arch::cpu_random() {
-            *w = v;
+            *slot = v.to_le_bytes();
             got += 1;
         }
     }
     // A generator that answers with the same word every time is broken.
-    if got == cpu.len() && cpu.iter().any(|&w| w != cpu[0]) {
+    let words = cpu.as_chunks::<8>().0;
+    if got == words.len() && words.iter().any(|w| w != &words[0]) {
         sources |= ENTROPY_CPU;
     }
-    for w in cpu {
-        h.update(&w.to_le_bytes());
-    }
+    h.update(&cpu);
+    silica_formats::blake2s::zero(&mut cpu);
     // Timing: how long each of many small, cache-dependent steps takes.
     let mut x = arch::counter();
     for i in 0..4096u64 {
@@ -558,6 +559,7 @@ const CRASH_AT: [u64; 3] = [0x0300_0000, 0x0380_0000, 0x03C0_0000];
 // SAFETY: `efi_main` is the entry symbol the UEFI target's linker expects;
 // only the firmware calls it.
 #[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "efiapi" fn efi_main(image: efi::Handle, st: *const efi::SystemTable) -> efi::Status {
     let loader_tsc = arch::counter();
     arch::console(st);
@@ -620,7 +622,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *const efi::SystemTable)
     let t_trust = arch::counter();
 
     // Entropy and time, while the firmware can still be asked.
-    let (seed, entropy_sources) = gather_entropy(&boot);
+    let (mut seed, entropy_sources) = gather_entropy(&boot);
     // This machine's secret, given to the service manager in the boot
     // archive in memory alone. Made to last only from a seed with a
     // trusted source in it. With a TPM it is the TPM's to release, to this
@@ -660,10 +662,12 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *const efi::SystemTable)
     // the top, from a value derived from the seed (the root task's secret
     // is derived apart from it, so it does not reveal the slide).
     let slots = ((2u64 << 30) - (128 << 20) - (hi - lo)) / HUGE;
-    let rnd = Blake2s::keyed(&seed).update(b"kernel address slide").finish();
-    let rnd = u64::from_le_bytes([rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]]);
-    let slide = (rnd % slots) * HUGE;
+    let mut rnd = Blake2s::keyed(&seed).update(b"kernel address slide").finish();
+    let slide_word = u64::from_le_bytes([rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]]);
+    silica_formats::blake2s::zero(&mut rnd);
+    let slide = (slide_word % slots) * HUGE;
     let entropy = Blake2s::keyed(&seed).update(b"root task").finish();
+    silica_formats::blake2s::zero(&mut seed);
     let kphys = boot.pages(efi::MEM_SILICA_KERNEL, hi - lo, "out of memory for the kernel image");
     for s in elf.segments() {
         // SAFETY: the destination lies inside the pages just allocated
@@ -753,13 +757,80 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *const efi::SystemTable)
         #[cfg(not(target_arch = "x86_64"))]
         tables.map_huge(PHYS_MAP_BASE, 0, top, true, true);
     } else {
-        for i in 0..size / dsize {
-            // SAFETY: as above.
-            let d = unsafe { &*((map as usize + i * dsize) as *const efi::MemoryDescriptor) };
-            if d.ty != efi::MEM_MMIO && d.ty != efi::MEM_MMIO_PORT && d.ty != efi::MEM_RESERVED {
-                let start = d.phys & !(HUGE - 1);
-                let end = (d.phys + d.pages * PAGE).div_ceil(HUGE) * HUGE;
-                tables.map_huge(PHYS_MAP_BASE + start, start, end - start, true, true);
+        // Map only RAM/FirmwareMemory ranges, never rounding outward across
+        // adjacent MMIO, reserved, or unmapped ranges. Use 2 MiB blocks only
+        // when the entire 2 MiB block is strictly RAM/FirmwareMemory (and
+        // never for block 0, leaving physical page 0 unmapped so a null object
+        // address faults); use 4 KiB pages for edge or mixed 2 MiB blocks.
+        let count = size / dsize;
+        let desc = |i: usize| {
+            // SAFETY: as above: descriptors the firmware wrote.
+            unsafe { &*((map as usize + i * dsize) as *const efi::MemoryDescriptor) }
+        };
+        let overlaps_firmware = |at: u64, len: u64| {
+            let end = at.saturating_add(len);
+            (0..count).any(|j| {
+                let d = desc(j);
+                if kind_of(d.ty) != RegionKind::Firmware {
+                    return false;
+                }
+                let d_end = d.phys.saturating_add(d.pages.saturating_mul(PAGE));
+                d.phys < end && d_end > at
+            })
+        };
+        let block_all_ram = |blk: u64| {
+            if blk == 0 || overlaps_firmware(blk, HUGE) {
+                return false;
+            }
+            let end = blk + HUGE;
+            let mut cur = blk;
+            while cur < end {
+                let mut next = cur;
+                for j in 0..count {
+                    let d = desc(j);
+                    if kind_of(d.ty) == RegionKind::Firmware {
+                        continue;
+                    }
+                    let d_end = d.phys.saturating_add(d.pages.saturating_mul(PAGE));
+                    if d.phys <= cur && d_end > next {
+                        next = d_end;
+                    }
+                }
+                if next <= cur {
+                    return false;
+                }
+                cur = next.min(end);
+            }
+            true
+        };
+        for i in 0..count {
+            let d = desc(i);
+            if kind_of(d.ty) == RegionKind::Firmware || d.pages == 0 {
+                continue;
+            }
+            let d_start = d.phys;
+            let d_end = d.phys.saturating_add(d.pages.saturating_mul(PAGE));
+            let mut blk = d_start & !(HUGE - 1);
+            while blk < d_end {
+                let full = if d_start <= blk && d_end >= blk.saturating_add(HUGE) {
+                    blk != 0 && !overlaps_firmware(blk, HUGE)
+                } else {
+                    block_all_ram(blk)
+                };
+                if full {
+                    tables.map_huge(PHYS_MAP_BASE + blk, blk, HUGE, true, true);
+                } else {
+                    let seg_start = d_start.max(blk) & !(PAGE - 1);
+                    let seg_end = d_end.min(blk.saturating_add(HUGE));
+                    let mut p = seg_start;
+                    while p < seg_end {
+                        if p != 0 && !overlaps_firmware(p, PAGE) {
+                            tables.map_page(PHYS_MAP_BASE + p, p, true, true);
+                        }
+                        p = p.saturating_add(PAGE);
+                    }
+                }
+                blk = blk.saturating_add(HUGE);
             }
         }
     }
@@ -837,7 +908,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *const efi::SystemTable)
         count,
         |i| {
             let d = desc(i);
-            (d.phys, d.pages.checked_mul(PAGE).unwrap_or(u64::MAX), region_kind(d) as u32)
+            (d.phys, d.pages.saturating_mul(PAGE), region_kind(d) as u32)
         },
         out,
     ) {

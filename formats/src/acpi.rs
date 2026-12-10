@@ -35,11 +35,14 @@ pub fn find_table(read: Read, rsdp: u64, sig: &[u8; 4]) -> Option<(u64, u32)> {
     if xsdt == 0 || !read(xsdt, &mut h) || &h[..4] != b"XSDT" {
         return None;
     }
+    let entries_at = xsdt.checked_add(36)?;
     let len = u32_at(&h, 4)?;
     let entries = (len.checked_sub(36)? / 8).min(256);
     for i in 0..entries as u64 {
+        let at = entries_at.checked_add(i.checked_mul(8)?)?;
+        at.checked_add(8)?;
         let mut e = [0u8; 8];
-        if !read(xsdt + 36 + i * 8, &mut e) {
+        if !read(at, &mut e) {
             return None;
         }
         let t = u64::from_le_bytes(e);
@@ -273,6 +276,26 @@ pub fn power(fadt: &[u8]) -> Option<Power> {
     Some(p)
 }
 
+/// The I/O port of the ACPI power-management timer from the FADT: `PM_TMR_BLK`
+/// (offset 76), falling back to `X_PM_TMR_BLK` (offset 208, Generic Address
+/// Structure in System I/O space) when the 32-bit field is zero.
+pub fn pm_timer_port(fadt: &[u8]) -> Option<u16> {
+    if fadt.len() < 80 || &fadt[..4] != b"FACP" {
+        return None;
+    }
+    let legacy = u32_at(fadt, 76)?;
+    if legacy != 0 && legacy < 0xFFFC {
+        return Some(legacy as u16);
+    }
+    if fadt.len() >= 220 && fadt[208] == 1 {
+        let x = u64_at(fadt, 212)?;
+        if x != 0 && x < 0xFFFC {
+            return Some(x as u16);
+        }
+    }
+    None
+}
+
 /// The ITS DeviceID of the PCI function with requester ID `rid` in segment
 /// `segment`, as the firmware's I/O Remapping Table (`iort`, the whole
 /// table) maps it: through the root complex node of that segment and, where
@@ -358,6 +381,94 @@ pub fn mcfg_windows(mcfg: &[u8], segment: u16) -> impl Iterator<Item = (u64, u8,
         })
 }
 
+/// Register window size in bytes encoded by a DMAR DRHD `Size` field
+/// (Intel VT-d Architecture Specification §8.3, byte 5): `4096 << (size & 0xF)`.
+/// Older DMAR revisions leave byte 5 zero, yielding 4 KiB.
+pub const fn dmar_drhd_size(size_byte: u8) -> u64 {
+    4096u64 << (size_byte & 0xF)
+}
+
+/// Maximum number of `(device, function)` path elements parsed from a single
+/// DMAR Device Scope structure (§8.3.1).
+pub const DMAR_SCOPE_MAX_PATH: usize = 8;
+
+/// One parsed DMAR Device Scope entry (Intel VT-d Architecture Specification §8.3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmarDeviceScope {
+    /// Device Scope type (1: PCI Endpoint, 2: PCI Sub-hierarchy, 3: I/O APIC, ...).
+    pub kind: u8,
+    /// Enumeration ID (e.g., I/O APIC ID for type 3).
+    pub enum_id: u8,
+    /// Starting PCI bus number.
+    pub start_bus: u8,
+    /// Path of `(device, function)` pairs from `start_bus`.
+    pub path: [(u8, u8); DMAR_SCOPE_MAX_PATH],
+    /// Number of valid `(device, function)` pairs in `path`.
+    pub path_len: u8,
+}
+
+/// Why a DMAR Device Scope entry (§8.3.1) could not be parsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmarScopeError {
+    /// Header or body is truncated (`bytes` ends mid-entry or `len < 6`).
+    Truncated,
+    /// Path byte length (`len - 6`) is odd (not a whole number of `(dev, func)` pairs).
+    OddPathLength,
+    /// Scope contains zero `(dev, func)` path elements (`len == 6`).
+    EmptyPath,
+    /// Scope path exceeds [`DMAR_SCOPE_MAX_PATH`] elements.
+    PathTooLong,
+    /// A path element has `device >= 32` or `function >= 8`.
+    InvalidPciAddress,
+}
+
+/// Parse DMAR Device Scope structures from `bytes` (e.g., DRHD bytes from
+/// offset 16 or RMRR bytes from offset 24). Every truncated, odd-length,
+/// empty-path, oversize (`>` [`DMAR_SCOPE_MAX_PATH`] hops), or out-of-range
+/// `(dev >= 32 || func >= 8)` entry yields `Err(DmarScopeError)` rather than
+/// being silently skipped, so callers can fail closed. Truncated entries end
+/// iteration after yielding `Err(DmarScopeError::Truncated)`; never panics.
+pub fn dmar_device_scopes(bytes: &[u8]) -> impl Iterator<Item = Result<DmarDeviceScope, DmarScopeError>> + '_ {
+    let mut at = 0usize;
+    core::iter::from_fn(move || {
+        if at >= bytes.len() {
+            return None;
+        }
+        if at + 2 > bytes.len() {
+            at = bytes.len();
+            return Some(Err(DmarScopeError::Truncated));
+        }
+        let kind = bytes[at];
+        let len = bytes[at + 1] as usize;
+        if len < 6 || at.checked_add(len).is_none_or(|e| e > bytes.len()) {
+            at = bytes.len();
+            return Some(Err(DmarScopeError::Truncated));
+        }
+        let e = &bytes[at..at + len];
+        at += len;
+        let path_bytes = len - 6;
+        if path_bytes & 1 != 0 {
+            return Some(Err(DmarScopeError::OddPathLength));
+        }
+        let elems = path_bytes / 2;
+        if elems == 0 {
+            return Some(Err(DmarScopeError::EmptyPath));
+        }
+        if elems > DMAR_SCOPE_MAX_PATH {
+            return Some(Err(DmarScopeError::PathTooLong));
+        }
+        let mut path = [(0u8, 0u8); DMAR_SCOPE_MAX_PATH];
+        for (i, slot) in path[..elems].iter_mut().enumerate() {
+            let (d, f) = (e[6 + 2 * i], e[7 + 2 * i]);
+            if d >= 32 || f >= 8 {
+                return Some(Err(DmarScopeError::InvalidPciAddress));
+            }
+            *slot = (d, f);
+        }
+        Some(Ok(DmarDeviceScope { kind, enum_id: e[4], start_bus: e[5], path, path_len: elems as u8 }))
+    })
+}
+
 /// One ACPI DMAR Reserved Memory Region Reporting (RMRR, type 1) entry:
 /// physical addresses `[base, limit]` (inclusive) that firmware-managed
 /// devices (USB, integrated GPU, BMC) may DMA into during and after handoff.
@@ -371,10 +482,7 @@ pub struct DmarRmrr {
     pub limit: u64,
 }
 
-/// Every valid DMAR RMRR (type 1) entry for PCI `segment` in `dmar`
-/// (Intel VT-d Architecture Specification §8.4). Truncated entries and
-/// inverted ranges (`limit < base`) are ignored without panicking.
-pub fn dmar_rmrr(dmar: &[u8], segment: u16) -> impl Iterator<Item = DmarRmrr> + '_ {
+fn dmar_rmrr_entries(dmar: &[u8]) -> impl Iterator<Item = (DmarRmrr, &[u8])> + '_ {
     let mut o = 48usize;
     core::iter::from_fn(move || {
         while o + 4 <= dmar.len() {
@@ -390,11 +498,33 @@ pub fn dmar_rmrr(dmar: &[u8], segment: u16) -> impl Iterator<Item = DmarRmrr> + 
                 let seg = u16::from_le_bytes([e[6], e[7]]);
                 let base = u64::from_le_bytes([e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]]);
                 let limit = u64::from_le_bytes([e[16], e[17], e[18], e[19], e[20], e[21], e[22], e[23]]);
-                if seg == segment && base <= limit {
-                    return Some(DmarRmrr { segment: seg, base, limit });
+                if base <= limit {
+                    return Some((DmarRmrr { segment: seg, base, limit }, &e[24..]));
                 }
             }
         }
         None
     })
+}
+
+/// Every valid DMAR RMRR (type 1) entry for PCI `segment` in `dmar` together
+/// with its raw Device Scope sub-table (bytes from offset 24), parseable via
+/// [`dmar_device_scopes`]. Truncated entries and inverted ranges
+/// (`limit < base`) are ignored without panicking.
+pub fn dmar_rmrr_with_scopes(dmar: &[u8], segment: u16) -> impl Iterator<Item = (DmarRmrr, &[u8])> + '_ {
+    dmar_rmrr_entries(dmar).filter(move |(r, _)| r.segment == segment)
+}
+
+/// Every valid DMAR RMRR (type 1) entry for PCI `segment` in `dmar`
+/// (Intel VT-d Architecture Specification §8.4). Truncated entries and
+/// inverted ranges (`limit < base`) are ignored without panicking.
+pub fn dmar_rmrr(dmar: &[u8], segment: u16) -> impl Iterator<Item = DmarRmrr> + '_ {
+    dmar_rmrr_with_scopes(dmar, segment).map(|(r, _)| r)
+}
+
+/// Every valid DMAR RMRR (type 1) entry across all PCI segments in `dmar`
+/// (Intel VT-d Architecture Specification §8.4). Truncated entries and
+/// inverted ranges (`limit < base`) are ignored without panicking.
+pub fn dmar_rmrr_all(dmar: &[u8]) -> impl Iterator<Item = DmarRmrr> + '_ {
+    dmar_rmrr_entries(dmar).map(|(r, _)| r)
 }

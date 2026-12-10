@@ -458,6 +458,63 @@ fn unbinding_a_message_line_releases_its_routing() {
     assert_eq!(m.k.hal.irq_log.borrow().iter().filter(|l| l.as_str() == "release 71").count(), 0);
 }
 
+/// Deleting the last capability to a Notification that has an MSI line bound
+/// must release the MSI routing entry (`Hal::msi_release`) and clear its CPU
+/// routing state, so the IOMMU IRTE / ITS entry is never leaked. A wire line
+/// bound to a destroyed Notification is only masked, never `msi_release`d.
+#[test]
+fn destroying_a_notification_bound_to_an_msi_releases_its_routing() {
+    let m = Machine::new(16);
+    let (ut, _) = m.big_untyped();
+    // Notification in FREE (MSI line 72) and FREE + 2 (wire line 5).
+    m.retype(ut, T::Notification, 0, FREE, 1);
+    m.retype(ut, T::Notification, 0, FREE + 2, 1);
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 1, SLOT_DEVICES, 15, 0x18 | 0x19 << 32, 0]);
+    m.ok(S::IrqBind, [SLOT_IRQS, 72, FREE, IRQ_MSI, FREE + 1, 0x18]);
+    m.ok(S::IrqBind, [SLOT_IRQS, 5, FREE + 2, 0, 0, 0]);
+    // Destroy the MSI-bound notification without explicit IrqBind unbind.
+    m.ok(S::CapDelete, [FREE, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        m.k.hal.irq_log.borrow().iter().filter(|l| l.as_str() == "release 72").count(),
+        1,
+        "destroying last cap to MSI-bound Notification must call Hal::msi_release(72)"
+    );
+    // Destroy the wire-bound notification: masked, NOT msi_released.
+    m.ok(S::CapDelete, [FREE + 2, 0, 0, 0, 0, 0]);
+    assert_eq!(m.k.hal.irq_log.borrow().iter().filter(|l| l.as_str() == "release 5").count(), 0);
+    // Line 72 can be cleanly bound to a fresh notification afterwards.
+    m.retype(ut, T::Notification, 0, FREE, 1);
+    m.ok(S::IrqBind, [SLOT_IRQS, 72, FREE, IRQ_MSI, FREE + 1, 0x18]);
+}
+
+/// Non-coherent IOMMU walks (`ECAP.C == 0`) require `Hal::io_clean` whenever
+/// IO second-level page tables are created, mapped, unmapped, or pruned;
+/// ordinary CPU address spaces must not invoke `io_clean`. And `boot_root`
+/// invokes `Hal::sync_icache` for executable ELF segment pages.
+#[test]
+fn io_aspace_edits_call_io_clean_and_boot_root_syncs_icache() {
+    use silica_abi::ASPACE_IO;
+    let m = Machine::new(16);
+    assert!(m.k.hal.icache_syncs.get() >= 1, "boot_root must sync icache for executable root ELF pages");
+    let (ut, _) = m.big_untyped();
+    // CPU address space map/unmap does not call io_clean.
+    m.retype(ut, T::Frame, 12, FREE, 1);
+    assert_eq!(m.k.hal.io_cleans.get(), 0);
+    m.ok(S::Map, [SLOT_ASPACE, FREE, 0x1000_0000, (Rights::READ.0 | Rights::WRITE.0) as u64, 0, 0]);
+    m.ok(S::Unmap, [FREE, 0, 0, 0, 0, 0]);
+    assert_eq!(m.k.hal.io_cleans.get(), 0, "CPU mappings must not call io_clean");
+    // IO address space init, map, and unmap + prune all call io_clean.
+    m.retype(ut, T::AddressSpace, 16 | ASPACE_IO, FREE + 1, 1);
+    let after_init = m.k.hal.io_cleans.get();
+    assert!(after_init >= 1, "init_io_space must call io_clean");
+    m.ok(S::Map, [FREE + 1, FREE, 0x2000_0000, (Rights::READ.0 | Rights::WRITE.0) as u64, 0, 0]);
+    let after_map = m.k.hal.io_cleans.get();
+    assert!(after_map > after_init, "IO map must call io_clean for new tables and leaf PTEs");
+    m.ok(S::Unmap, [FREE, 0, 0, 0, 0, 0]);
+    let after_unmap = m.k.hal.io_cleans.get();
+    assert!(after_unmap > after_map, "IO unmap/prune must call io_clean");
+}
+
 /// An address space made isolated (`ASPACE_ISOLATED`) has the processor's
 /// branch predictors flushed whenever a processor switches into or out of
 /// it; switches between ordinary address spaces do not pay for that.

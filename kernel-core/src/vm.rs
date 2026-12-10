@@ -103,6 +103,7 @@ impl<H: Hal> Kernel<H> {
         h.io.set(1);
         h.used.set(1);
         self.phys.word(a + PAGE).set(H::io_pte_table(a + 2 * PAGE));
+        self.hal.io_clean(&self.phys, a + PAGE, (2 * PAGE) as usize);
     }
 
     /// The level frames of `2^bits` bytes are mapped at in an address
@@ -295,20 +296,42 @@ impl<H: Hal> Kernel<H> {
         // Taken only now: live across the check, it cost the page fault
         // spills (measured).
         let h = self.aspace(a);
+        let (mut clean_lo, mut clean_hi) = (0u64, 0u64);
         for i in 0..size / step {
             let va = vaddr + i * step;
             // The first entry's walk was made by the check: not again.
-            let (p, at) = if i == 0 { first } else { self.walk_to(a, va, level) };
-            let mut entry = self.phys.word(p);
+            let (mut entry_pa, at) = if i == 0 { first } else { self.walk_to(a, va, level) };
+            let mut entry = self.phys.word(entry_pa);
             for child in (level..at).rev() {
                 // Zero already: a new one was zeroed with the object (Retype),
                 // one given back was empty but for its link (`take_table`).
                 let page = self.take_table(a, h);
+                if IO {
+                    self.hal.io_clean(&self.phys, page, PAGE as usize);
+                }
                 entry.set(if IO { H::io_pte_table(page) } else { H::pte_table(page) });
-                entry = self.phys.word(page + ((va >> (PAGE_BITS + 9 * child)) & 511) * 8);
+                if IO {
+                    self.hal.io_clean(&self.phys, entry_pa, 8);
+                }
+                entry_pa = page + ((va >> (PAGE_BITS + 9 * child)) & 511) * 8;
+                entry = self.phys.word(entry_pa);
             }
             let frame = cap.obj + i * step;
             entry.set(if IO { H::io_pte_leaf(frame, rights, level) } else { H::pte_leaf(frame, rights, level, cache) });
+            if IO {
+                if entry_pa == clean_hi {
+                    clean_hi += 8;
+                } else {
+                    if clean_hi > clean_lo {
+                        self.hal.io_clean(&self.phys, clean_lo, (clean_hi - clean_lo) as usize);
+                    }
+                    clean_lo = entry_pa;
+                    clean_hi = entry_pa + 8;
+                }
+            }
+        }
+        if IO && clean_hi > clean_lo {
+            self.hal.io_clean(&self.phys, clean_lo, (clean_hi - clean_lo) as usize);
         }
         if IO && h.attached.get() != 0 {
             self.hal.io_mapped(&self.phys, a + PAGE);
@@ -322,6 +345,68 @@ impl<H: Hal> Kernel<H> {
         }
         h.maps.set(fs);
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unmap_slot_io(&self, fs: Paddr, a: Paddr, vaddr: u64, bits: u8) {
+        let slot = self.slot(fs);
+        let h = self.aspace(a);
+        if h.nsweeps.get() != 0 {
+            self.sweeps_moved(h, fs, slot.mnext.get());
+        }
+        let (level, step) = self.leaf(bits, true);
+        let size = 1u64 << bits;
+        let n = size / step;
+        let mut last = 0;
+        let (mut clean_lo, mut clean_hi) = (0u64, 0u64);
+        for i in 0..n {
+            let (p, at) = self.walk_to(a, vaddr + i * step, level);
+            debug_assert_eq!(at, level);
+            self.phys.word(p).set(0);
+            if p == clean_hi {
+                clean_hi += 8;
+            } else {
+                if clean_hi > clean_lo {
+                    self.hal.io_clean(&self.phys, clean_lo, (clean_hi - clean_lo) as usize);
+                }
+                clean_lo = p;
+                clean_hi = p + 8;
+            }
+            last = p;
+        }
+        if clean_hi > clean_lo {
+            self.hal.io_clean(&self.phys, clean_lo, (clean_hi - clean_lo) as usize);
+        }
+        let in_table = last & (PAGE - 1);
+        let still_used = if (n - 1) * 8 <= in_table {
+            let table = last - in_table;
+            let first = last - (n - 1) * 8;
+            let live = |p: Paddr| self.phys.word(p).get() != 0;
+            (in_table != PAGE - 8 && live(last + 8)) || (first != table && live(first - 8)) || !self.page_zero(table)
+        } else {
+            false
+        };
+        if !still_used {
+            self.prune(a, vaddr, vaddr + size, level, true);
+        }
+        // Nothing is cached of an address space no device uses.
+        if h.attached.get() != 0 {
+            self.hal.io_flush(&self.phys, a + PAGE);
+        }
+        let (p, n) = (slot.mprev.get(), slot.mnext.get());
+        if p != 0 {
+            self.slot(p).mnext.set(n);
+        } else {
+            h.maps.set(n);
+        }
+        if n != 0 {
+            self.slot(n).mprev.set(p);
+        }
+        slot.badge.set(0);
+        slot.aux.set(0);
+        slot.mprev.set(0);
+        slot.mnext.set(0);
     }
 
     /// Unmap a single frame slot `fs`, running under `structure.lock()` when
@@ -353,15 +438,18 @@ impl<H: Hal> Kernel<H> {
             self.forget_mapping(h, fs);
             return true;
         }
-        let io = h.io.get() != 0;
+        if h.io.get() != 0 {
+            self.unmap_slot_io(fs, a, vaddr, cap.bits);
+            return true;
+        }
         let only = h.only_cpu.get();
-        if !io && only != 0 && only != self.hal.cpu() as u64 + 1 {
+        if only != 0 && only != self.hal.cpu() as u64 + 1 {
             return false;
         }
         if h.nsweeps.get() != 0 {
             self.sweeps_moved(h, fs, slot.mnext.get());
         }
-        let (level, step) = self.leaf(cap.bits, io);
+        let (level, step) = self.leaf(cap.bits, false);
         let size = 1u64 << cap.bits;
         let n = size / step;
         let mut last = 0;
@@ -381,15 +469,9 @@ impl<H: Hal> Kernel<H> {
             false
         };
         if !still_used {
-            self.prune(a, vaddr, vaddr + size, level, io);
+            self.prune(a, vaddr, vaddr + size, level, false);
         }
-        if io {
-            if h.attached.get() != 0 {
-                self.hal.io_flush(&self.phys, a + PAGE);
-            }
-        } else {
-            self.hal.tlb_flush(a + PAGE, vaddr, size);
-        }
+        self.hal.tlb_flush(a + PAGE, vaddr, size);
         let (p, n) = (slot.mprev.get(), slot.mnext.get());
         if p != 0 {
             self.slot(p).mnext.set(n);
@@ -415,13 +497,16 @@ impl<H: Hal> Kernel<H> {
         }
         let (a, vaddr) = (slot.aux.get(), slot.badge.get() & !(PAGE - 1));
         let h = self.aspace(a);
+        if h.io.get() != 0 {
+            self.unmap_slot_io(fs, a, vaddr, cap.bits);
+            return;
+        }
         // An unmap of a range that stopped here goes on from the next
         // mapping (`unmap_range`): this one is going.
         if h.nsweeps.get() != 0 {
             self.sweeps_moved(h, fs, slot.mnext.get());
         }
-        let io = h.io.get() != 0;
-        let (level, step) = self.leaf(cap.bits, io);
+        let (level, step) = self.leaf(cap.bits, false);
         let size = 1u64 << cap.bits;
         let n = size / step;
         let mut last = 0;
@@ -448,17 +533,10 @@ impl<H: Hal> Kernel<H> {
             false
         };
         if !still_used {
-            self.prune(a, vaddr, vaddr + size, level, io);
+            self.prune(a, vaddr, vaddr + size, level, false);
         }
-        if io {
-            // Nothing is cached of an address space no device uses.
-            if h.attached.get() != 0 {
-                self.hal.io_flush(&self.phys, a + PAGE);
-            }
-        } else {
-            self.hal.tlb_flush(a + PAGE, vaddr, size);
-            self.shoot_later(a + PAGE, vaddr, size);
-        }
+        self.hal.tlb_flush(a + PAGE, vaddr, size);
+        self.shoot_later(a + PAGE, vaddr, size);
         let (p, n) = (slot.mprev.get(), slot.mnext.get());
         if p != 0 {
             self.slot(p).mnext.set(n);
@@ -641,16 +719,17 @@ impl<H: Hal> Kernel<H> {
             let mut parents = [None; 4];
             let mut table = a + PAGE;
             for at in (level + 1..=3).rev() {
-                let e = self.phys.word(table + ((v >> (PAGE_BITS as u32 + 9 * at as u32)) & 511) * 8);
-                let ev = e.get();
+                let ep = table + ((v >> (PAGE_BITS as u32 + 9 * at as u32)) & 511) * 8;
+                let ev = self.phys.word(ep).get();
                 if !H::pte_present(ev) || H::pte_is_leaf(ev, at) {
                     break;
                 }
-                parents[at as usize] = Some(e);
+                parents[at as usize] = Some(ep);
                 table = H::pte_addr(ev);
             }
             for l in level..3 {
-                let Some(parent) = parents[l as usize + 1] else { break };
+                let Some(parent_pa) = parents[l as usize + 1] else { break };
+                let parent = self.phys.word(parent_pa);
                 let table = H::pte_addr(parent.get());
                 // The entries of this table in the range: cleared at the
                 // leaves' level, maybe not above it.
@@ -660,6 +739,9 @@ impl<H: Hal> Kernel<H> {
                     break;
                 }
                 parent.set(0);
+                if io {
+                    self.hal.io_clean(&self.phys, parent_pa, 8);
+                }
                 // The link is written into the freed table, which a
                 // processor of this space running in user mode may still
                 // walk until the flush that follows (a device until its

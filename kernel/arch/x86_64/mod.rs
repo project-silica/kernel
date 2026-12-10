@@ -225,6 +225,9 @@ impl Hal for X86 {
     fn io_flush(&self, phys: &Phys, root: Paddr) {
         iommu::flush(phys, root);
     }
+    fn io_clean(&self, phys: &Phys, pa: Paddr, len: usize) {
+        iommu::clean(phys, pa, len);
+    }
     fn io_mapped(&self, phys: &Phys, root: Paddr) {
         iommu::mapped(phys, root);
     }
@@ -278,6 +281,15 @@ impl Hal for X86 {
         }
         let vector = ioapic::FIRST_VECTOR + line as u64;
         if iommu::remapping() {
+            // Only program remappable-format MSI when the DRHD covering
+            // `source` actually has Interrupt Remapping enabled. A device
+            // behind a non-IR scoped unit (e.g., an Intel iGPU DRHD with
+            // ECAP.IR == 0) would misinterpret a remappable MSI (data == 0)
+            // as vector 0 (#DE), and granting an unremapped MSI while IR is
+            // active would violate interrupt isolation: fail closed.
+            if !iommu::unit_remaps(source) {
+                return None;
+            }
             // The message names the line's remapping entry, which delivers
             // it only from `source` (segment 0: the units remap no other).
             let sid = u16::try_from(source).ok()?;
@@ -1088,6 +1100,182 @@ fn record(bytes: &[u8]) {
     RECORD.say(crash_region, bytes);
 }
 
+/// Cache-line flush stride in bytes (`CPUID.01H:EBX[15:8] * 8`) and whether
+/// `CLFLUSHOPT` (`CPUID.07H:EBX[23]`) is available. Set by the boot processor
+/// in `init_processor(true)` before any other processor starts.
+static CLFLUSH_LINE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(64);
+static HAS_CLFLUSHOPT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Flush CPU data-cache lines covering `[addr, addr + len)` to memory and
+/// fence (`SFENCE`) so non-coherent observers (VT-d with `ECAP.C == 0`, or
+/// DRAM across a warm ACPI reset) see the written bytes.
+pub(super) fn flush_cache_range(addr: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let line = CLFLUSH_LINE.load(Ordering::Relaxed).max(8);
+    let use_opt = HAS_CLFLUSHOPT.load(Ordering::Relaxed);
+    let start = (addr as usize) & !(line - 1);
+    let end = (addr as usize).saturating_add(len);
+    let mut p = start;
+    while p < end {
+        // SAFETY: `p` lies in the mapped range `[addr, addr + len)` (aligned
+        // down to the enclosing cache line); `CLFLUSH`/`CLFLUSHOPT` only write
+        // back and invalidate the cache line without altering memory contents.
+        unsafe {
+            if use_opt {
+                asm!("clflushopt [{}]", in(reg) p, options(nostack, preserves_flags));
+            } else {
+                asm!("clflush [{}]", in(reg) p, options(nostack, preserves_flags));
+            }
+        }
+        let next = p.saturating_add(line);
+        if next == p {
+            break;
+        }
+        p = next;
+    }
+    // SAFETY: `SFENCE` orders all preceding `CLFLUSH`/`CLFLUSHOPT` operations
+    // before subsequent MMIO or reset writes.
+    unsafe { asm!("sfence", options(nostack, preserves_flags)) };
+}
+
+/// Flush CPU data-cache lines covering physical range `[pa, pa + len)` mapped
+/// through `phys`.
+pub(super) fn flush_cache_phys(phys: &Phys, pa: Paddr, len: usize) {
+    flush_cache_range(phys.ptr(pa), len);
+}
+
+/// Dedicated high-half virtual address window for kernel MMIO above the
+/// loader's physical direct map (`bi.phys_map_len`): PML4 slot 510 (512 GiB),
+/// non-executable, between `PHYS_MAP_BASE` and `KERNEL_BASE`.
+const MMIO_BASE: u64 = 0xFFFF_FF00_0000_0000;
+const MMIO_END: u64 = MMIO_BASE + (1u64 << 39);
+const MMIO_PML4_IDX: usize = 510;
+/// Page-table pages carved lazily on the first above-RAM MMIO mapping (256 KiB).
+const MMIO_PT_PAGES: u64 = 64;
+
+struct MmioMapper {
+    next_va: u64,
+    pool_base: u64,
+    pool_used: u64,
+    pool_cap: u64,
+}
+struct MmioCell(core::cell::UnsafeCell<MmioMapper>);
+// SAFETY: called only on the boot processor during early boot before userspace starts.
+unsafe impl Sync for MmioCell {}
+static MMIO: MmioCell = MmioCell(core::cell::UnsafeCell::new(MmioMapper { next_va: MMIO_BASE, pool_base: 0, pool_used: 0, pool_cap: 0 }));
+
+/// Map `[pa, pa + len)` into the kernel's dedicated high-half MMIO window
+/// (`MMIO_BASE`, PML4 slot 510) as non-executable uncached (`!write_combine`)
+/// or write-combining (`write_combine`) memory, returning the virtual base.
+/// Boot processor only, before `boot_root` creates user address spaces.
+pub(super) fn map_mmio(phys: &Phys, table: &mut RegionTable, phys_map_len: u64, pa: u64, len: u64, write_combine: bool) -> Option<u64> {
+    const PAGE: u64 = 4096;
+    const HUGE: u64 = 2 << 20;
+    if len == 0 || pa.checked_add(len).is_none() {
+        return None;
+    }
+    let pa_start = pa & !(PAGE - 1);
+    let off = pa - pa_start;
+    let total = off.checked_add(len)?.checked_add(PAGE - 1)? & !(PAGE - 1);
+
+    // SAFETY: boot processor only during early boot, before userspace starts.
+    let m = unsafe { &mut *MMIO.0.get() };
+    let alloc_pt = |m: &mut MmioMapper, table: &mut RegionTable| -> Option<u64> {
+        if m.pool_cap == 0 {
+            let base = table.carve(MMIO_PT_PAGES * PAGE, PAGE, 1 << 20, phys_map_len)?;
+            phys.zero(base, MMIO_PT_PAGES * PAGE);
+            m.pool_base = base;
+            m.pool_cap = MMIO_PT_PAGES;
+            m.pool_used = 0;
+        }
+        if m.pool_used >= m.pool_cap {
+            return None;
+        }
+        let p = m.pool_base + m.pool_used * PAGE;
+        m.pool_used += 1;
+        Some(p)
+    };
+
+    // Align `va_start` to share the same 2 MiB sub-offset as `pa_start` when
+    // mapping >= 2 MiB so the interior uses 2 MiB huge pages (saving PT pages).
+    let mut va_start = m.next_va;
+    if total >= HUGE {
+        let want = pa_start & (HUGE - 1);
+        let cur = va_start & (HUGE - 1);
+        let bump = if cur <= want { want - cur } else { HUGE - cur + want };
+        va_start = va_start.checked_add(bump)?;
+    }
+    let va_end = va_start.checked_add(total)?;
+    if va_end > MMIO_END {
+        return None;
+    }
+
+    // PAT entry 1 (PWT alone) = WC; PAT entry 3 (PCD | PWT) = UC.
+    let cache = if write_combine { PTE_PWT } else { PTE_PCD | PTE_PWT };
+    let leaf_4k = PTE_P | PTE_W | PTE_A | PTE_D | PTE_NX | cache;
+    let leaf_2m = PTE_P | PTE_W | PTE_A | PTE_D | PTE_PS | PTE_NX | cache;
+    let root = kernel().hal.kernel_root.get();
+
+    // SAFETY: edits only unused entries under PML4 slot 510 of the live kernel
+    // page table on the boot processor; all page-table pages live inside the
+    // direct physical map and were zeroed on allocation.
+    unsafe {
+        let pml4e = phys.ptr(root).cast::<u64>().add(MMIO_PML4_IDX);
+        let pdpt = if *pml4e & PTE_P != 0 {
+            *pml4e & PTE_ADDR
+        } else {
+            let p = alloc_pt(m, table)?;
+            *pml4e = p | PTE_P | PTE_W | PTE_NX;
+            p
+        };
+        let mut done = 0u64;
+        while done < total {
+            let va = va_start + done;
+            let p = pa_start + done;
+            let rem = total - done;
+            let pdpt_idx = ((va >> 30) & 511) as usize;
+            let pd_idx = ((va >> 21) & 511) as usize;
+            let pdpte = phys.ptr(pdpt).cast::<u64>().add(pdpt_idx);
+            let pd = if *pdpte & PTE_P != 0 {
+                *pdpte & PTE_ADDR
+            } else {
+                let Some(t) = alloc_pt(m, table) else {
+                    m.next_va = va_start + done;
+                    flush_all();
+                    return None;
+                };
+                *pdpte = t | PTE_P | PTE_W;
+                t
+            };
+            let pde = phys.ptr(pd).cast::<u64>().add(pd_idx);
+            if rem >= HUGE && p.is_multiple_of(HUGE) && va.is_multiple_of(HUGE) {
+                *pde = p | leaf_2m;
+                done += HUGE;
+            } else {
+                let pt = if *pde & PTE_P != 0 {
+                    *pde & PTE_ADDR
+                } else {
+                    let Some(t) = alloc_pt(m, table) else {
+                        m.next_va = va_start + done;
+                        flush_all();
+                        return None;
+                    };
+                    *pde = t | PTE_P | PTE_W;
+                    t
+                };
+                let pt_idx = ((va >> 12) & 511) as usize;
+                *phys.ptr(pt).cast::<u64>().add(pt_idx) = p | leaf_4k;
+                done += PAGE;
+            }
+        }
+    }
+    m.next_va = va_end;
+    flush_all();
+    Some(va_start + off)
+}
+
 /// The end of a panic: its record sealed, then the machine reset, so that
 /// one nobody watches comes back and its next boot says why it went. The
 /// reset is the one the power capability makes (the register the firmware
@@ -1096,6 +1284,9 @@ fn record(bytes: &[u8]) {
 /// armed is what resets it.
 fn after_panic() -> ! {
     RECORD.seal(crash_region());
+    if let Some(region) = crash_region() {
+        flush_cache_range(region.as_ptr(), region.len());
+    }
     // A test image told that a harness listens stops for it to read.
     #[cfg(feature = "harness")]
     if harness::listens() {
@@ -1306,6 +1497,11 @@ pub(super) fn init_processor(first: bool) {
             (xs & 1) as u8
         };
         if first {
+            let cl_size = (((f1[1] >> 8) & 0xFF) * 8) as usize;
+            if cl_size != 0 {
+                CLFLUSH_LINE.store(cl_size, Ordering::Relaxed);
+            }
+            HAS_CLFLUSHOPT.store(f7[1] & (1 << 23) != 0, Ordering::Release);
             k.hal.xcr0.set(xcr0);
             k.hal.xsave_kind.set(kind);
             k.hal.xgetbv1.set(xs & 1 << 2 != 0);
@@ -1319,13 +1515,34 @@ pub(super) fn init_processor(first: bool) {
         }
         init_mitigations(first);
         // Legacy interrupt controllers off: remap out of the exception
-        // vectors, then mask every line.
-        for (port, v) in
-            [(0x20, 0x11), (0xA0, 0x11), (0x21, 0xF0), (0xA1, 0xF8), (0x21, 4), (0xA1, 2), (0x21, 1), (0xA1, 1), (0x21, 0xFF), (0xA1, 0xFF)]
-        {
-            serial::outb(port, v);
+        // vectors, then mask every line. Done once on the boot processor so
+        // APs never write the shared 8259 PIC ports concurrently.
+        if first {
+            for (port, v) in [
+                (0x20, 0x11),
+                (0xA0, 0x11),
+                (0x21, 0xF0),
+                (0xA1, 0xF8),
+                (0x21, 4),
+                (0xA1, 2),
+                (0x21, 1),
+                (0xA1, 1),
+                (0x21, 0xFF),
+                (0xA1, 0xFF),
+            ] {
+                serial::outb(port, v);
+            }
         }
-        wrmsr(MSR_APIC_BASE, rdmsr(MSR_APIC_BASE) | 1 << 11 | 1 << 10);
+        // Two-step APIC enable (Intel SDM Table 11-5): if EN (bit 11) is clear,
+        // enable xAPIC first before setting EXTD (bit 10) for x2APIC.
+        let mut apic_base = rdmsr(MSR_APIC_BASE);
+        if apic_base & (1 << 11) == 0 {
+            apic_base |= 1 << 11;
+            wrmsr(MSR_APIC_BASE, apic_base);
+        }
+        if apic_base & (1 << 10) == 0 {
+            wrmsr(MSR_APIC_BASE, apic_base | 1 << 10);
+        }
         wrmsr(MSR_X2APIC_SVR, 0x100 | SPURIOUS_VECTOR);
         wrmsr(0x808, 0); // task priority: accept everything
         wrmsr(0x835, 0x1_0000); // LINT0 masked
@@ -1498,11 +1715,11 @@ pub(super) fn acpi_table<'a>(bi: &BootInfo, phys: &'a Phys, sig: &[u8; 4]) -> Op
     inside(t, len as u64).then(|| unsafe { phys.bytes(t, len as u64) })
 }
 
-/// The I/O port of the ACPI PM timer, from the FADT.
+/// The I/O port of the ACPI PM timer, from the FADT (`PM_TMR_BLK`, falling back
+/// to `X_PM_TMR_BLK` when the legacy 32-bit field is zero).
 fn acpi_pm_timer(bi: &BootInfo, phys: &Phys) -> Option<u16> {
     let fadt = acpi_table(bi, phys, b"FACP")?;
-    let port = u32::from_le_bytes(fadt.get(76..80)?.try_into().ok()?);
-    (port != 0 && port < 0xFFFC).then_some(port as u16)
+    kernel_core::acpi::pm_timer_port(fadt)
 }
 
 /// The entry of the kernel's own page table that maps `vaddr` at `level`
@@ -1571,20 +1788,40 @@ fn kmain_on_cpu(entered: u64, bi: BootInfo) -> ! {
     // SAFETY: edits the live kernel page table in ways that keep every
     // address the kernel uses mapped: it runs from the image mapping and
     // reaches memory through the physical map, neither of which changes
-    // except for losing execute permission on the latter.
+    // except for losing execute permission on all populated physical-map
+    // PML4 entries and dropping any low-half aliases.
     unsafe {
         let pml4 = k.phys.ptr(root).cast::<u64>();
-        *pml4 = 0;
-        *pml4.add(256) |= PTE_NX;
+        for i in 0..256 {
+            *pml4.add(i) = 0;
+        }
+        let phys_slots = bi.phys_map_len.div_ceil(1u64 << 39).min((MMIO_PML4_IDX - 256) as u64) as usize;
+        for i in 256..256 + phys_slots {
+            let e = pml4.add(i);
+            if *e & PTE_P != 0 {
+                *e |= PTE_NX;
+            }
+        }
         for g in guards.into_iter().flatten() {
             *g = 0;
         }
     }
     flush_all();
 
-    // SAFETY: loader memory, read-only during boot (as read below).
-    let firmware_regions = unsafe { core::slice::from_raw_parts(k.phys.ptr(bi.regions).cast::<Region>(), bi.region_count as usize) };
-    fbcon::init(&bi, &k.phys, firmware_regions);
+    // SAFETY: loader memory, read-only until the root task owns it; the
+    // region table is the boot processor's alone during boot.
+    let (table, firmware_regions, cmdline, ramdisk) = unsafe {
+        let table = &mut *REGIONS.0.get();
+        let from = core::slice::from_raw_parts(k.phys.ptr(bi.regions).cast::<Region>(), bi.region_count as usize);
+        table.fill(from);
+        (table, from, k.phys.bytes(bi.cmdline, bi.cmdline_len), k.phys.bytes(bi.ramdisk, bi.ramdisk_len))
+    };
+    // Withhold firmware-declared DMAR RMRR ranges from usable RAM before any
+    // early-boot `table.carve()` (framebuffer MMIO page tables, page-0 split
+    // table, AP stacks), so firmware-managed devices never DMA into kernel
+    // structures or userspace memory.
+    iommu::reserve_rmrrs(&bi, &k.phys, table);
+    fbcon::init(&bi, &k.phys, table, firmware_regions);
     if !serial::present() {
         klog!(
             k,
@@ -1601,14 +1838,6 @@ fn kmain_on_cpu(entered: u64, bi: BootInfo) -> ! {
     k.hal.ticks_per_ns.set((((hz as u128) << 32) / 1_000_000_000) as u64);
     init_oneshot_timer(hz);
 
-    // SAFETY: loader memory, read-only until the root task owns it; the
-    // region table is the boot processor's alone during boot.
-    let (table, cmdline, ramdisk) = unsafe {
-        let table = &mut *REGIONS.0.get();
-        let from = core::slice::from_raw_parts(k.phys.ptr(bi.regions).cast::<Region>(), bi.region_count as usize);
-        table.fill(from);
-        (table, k.phys.bytes(bi.cmdline, bi.cmdline_len), k.phys.bytes(bi.ramdisk, bi.ramdisk_len))
-    };
     #[cfg(feature = "harness")]
     harness::words(cmdline);
     let last_panic = last_panic(bi.crash);
@@ -1674,7 +1903,7 @@ fn kmain_on_cpu(entered: u64, bi: BootInfo) -> ! {
     // device for a driver like any other: the kernel has no use for them
     // after the loader's measurements, and kept, no program could seal
     // to the machine or attest it.
-    let mut reserved = [(0u64, 0u64); 32];
+    let mut reserved = [(0u64, 0u64); 64];
     reserved[0] = (0xFEC0_0000, 0xFED4_0000);
     reserved[1] = (0xFED4_5000, 0xFEF0_0000);
     let t_iommu = rdtsc();
@@ -1748,23 +1977,8 @@ fn kmain_on_cpu(entered: u64, bi: BootInfo) -> ! {
     // firmware puts 64-bit device registers above all memory.
     let width = if cpuid(0x8000_0000, 0)[0] >= 0x8000_0008 { (cpuid(0x8000_0008, 0)[0] & 0xFF) as u64 } else { 36 };
     let top = regions.last().map_or(0, |r| r.base + r.len).max(1 << width.clamp(32, 46));
-    // Last-level cache sharing width from CPUID leaf 0x4 (max cache level).
-    let mut llc_shift = 0u32;
-    if cpuid(0, 0)[0] >= 4 {
-        let mut max_lvl = 0u32;
-        for sub in 0u32..16 {
-            let [eax, _, _, _] = cpuid(4, sub);
-            if eax & 0x1F == 0 {
-                break;
-            }
-            let lvl = (eax >> 5) & 7;
-            if lvl >= max_lvl {
-                max_lvl = lvl;
-                let sharing = ((eax >> 14) & 0xFFF) + 1;
-                llc_shift = sharing.next_power_of_two().trailing_zeros();
-            }
-        }
-    }
+    // Last-level cache sharing width (AMD 0x8000_001D via TOPOEXT, or Intel leaf 0x4).
+    let llc_shift = kernel_core::x86::llc_shift(cpuid);
     let mut cpu_llc = [0u16; silica_abi::root::MAX_CPUS];
     for (i, dst) in cpu_llc.iter_mut().take(cpus).enumerate() {
         if let Some(pc) = cpu::percpu_of(i) {
@@ -2068,7 +2282,7 @@ pub(super) fn check_uncached(phys: &Phys, pa: u64, what: &str) {
 fn pm_timer_hz(port: u16) -> Option<u64> {
     let read = || {
         let before = rdtsc();
-        let at = kernel().hal.port_io(port, 4, false, 0) as u32;
+        let at = kernel().hal.port_io(port, 4, false, 0);
         (before, at, rdtsc())
     };
     let hz = kernel_core::x86::counter_hz(kernel_core::x86::PM_TIMER_HZ, 0xFF_FFFF, 35_795, 1 << 33, read);

@@ -277,10 +277,30 @@ pub unsafe fn handover(root: u64, low_root: u64, entry: u64, info: u64) -> ! {
             // interrupts masked.
             "mov x10, #(1 << 31)",
             "msr hcr_el2, x10",
+            "isb",
             "mrs x10, cnthctl_el2",
             "orr x10, x10, #3",
             "msr cnthctl_el2, x10",
             "msr cntvoff_el2, xzr",
+            // Mirror physical processor identity into EL2 virtual ID registers
+            // so EL1 always reads accurate MPIDR_EL1 / MIDR_EL1.
+            "mrs x10, mpidr_el1",
+            "msr vmpidr_el2, x10",
+            "mrs x10, midr_el1",
+            "msr vpidr_el2, x10",
+            // If GICv3 system registers are implemented (ID_AA64PFR0_EL1.GIC != 0),
+            // allow EL1 access to ICC_* (ICC_SRE_EL2.Enable | SRE) and disable
+            // the EL2 virtual GIC list-register interface (ICH_HCR_EL2 = 0).
+            "mrs x10, id_aa64pfr0_el1",
+            "ubfx x10, x10, #24, #4",
+            "cbz x10, 3f",
+            "mrs x10, icc_sre_el2",
+            "orr x10, x10, #0x1",
+            "orr x10, x10, #0x8",
+            "msr icc_sre_el2, x10",
+            "isb",
+            "msr ich_hcr_el2, xzr",
+            "3:",
             "mov x10, #0x33ff",
             "msr cptr_el2, x10",
             "msr hstr_el2, xzr",

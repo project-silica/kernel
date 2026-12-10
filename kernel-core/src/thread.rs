@@ -508,8 +508,12 @@ impl<H: Hal> Kernel<H> {
                 if irq.0.get() == q {
                     self.unwatch_line(line);
                     self.irq_stat[line].held.store(false, core::sync::atomic::Ordering::Relaxed);
+                    self.irq_stat[line].cpu.set(0);
                     irq.0.set(0);
                     self.hal.irq_mask(line, true);
+                    if line >= self.hal.msi_first() {
+                        self.hal.msi_release(line);
+                    }
                 }
             }
         }

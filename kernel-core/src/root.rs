@@ -186,37 +186,37 @@ impl<H: Hal> Kernel<H> {
                 a += 1u64 << bits;
             }
         };
-        let device = |mut a: u64, b: u64, emit: &mut dyn FnMut(u64, u64, u8)| {
+        let unreserved = |mut a: u64, b: u64, kind: u8, emit: &mut dyn FnMut(u64, u64, u8)| {
             while let Some(&(start, end)) = spec.reserved.iter().filter(|&&(lo, hi)| lo < hi && hi > a && lo < b).min_by_key(|r| r.0) {
-                emit(a, start, KIND_DEVICE);
+                emit(a, start, kind);
                 a = end.min(b);
                 if a == b {
                     return;
                 }
             }
-            emit(a, b, KIND_DEVICE);
+            emit(a, b, kind);
         };
         let mut cursor = 0u64;
         for r in spec.regions {
             let (a, b) = (r.base, r.base.saturating_add(r.len));
             if a > cursor {
-                device(cursor, a, &mut emit);
+                unreserved(cursor, a, KIND_DEVICE, &mut emit);
             }
             cursor = b;
             if r.kind == RegionKind::Usable as u32 || r.kind == RegionKind::Loader as u32 {
                 // Page 0 is never ordinary memory: address 0 means "none" in the kernel.
                 let a = if a == 0 {
-                    emit(0, 4096.min(b), KIND_DEVICE);
+                    unreserved(0, 4096.min(b), KIND_DEVICE, &mut emit);
                     4096.min(b)
                 } else {
                     a
                 };
-                emit(a, base.clamp(a, b), KIND_RAM);
-                emit((base + size).clamp(a, b), b, KIND_RAM);
+                unreserved(a, base.clamp(a, b), KIND_RAM, &mut emit);
+                unreserved((base + size).clamp(a, b), b, KIND_RAM, &mut emit);
             } else if r.kind == RegionKind::Ramdisk as u32 {
                 emit(a, b, KIND_RAMDISK);
             } else if r.kind == RegionKind::Firmware as u32 {
-                device(a, b, &mut emit);
+                unreserved(a, b, KIND_DEVICE, &mut emit);
             } else if r.kind == RegionKind::FirmwareMemory as u32 {
                 emit(a, b, KIND_FIRMWARE);
             }
@@ -226,7 +226,7 @@ impl<H: Hal> Kernel<H> {
             // memory either.
         }
         if spec.device_top > cursor {
-            device(cursor, spec.device_top, &mut emit);
+            unreserved(cursor, spec.device_top, KIND_DEVICE, &mut emit);
         }
         if count == MAX_UNTYPED as u64 {
             crate::klog!(self, "boot: more than {} memory ranges; the rest are not handed to the root task", MAX_UNTYPED);
@@ -253,6 +253,9 @@ impl<H: Hal> Kernel<H> {
                 if off < seg.data.len() {
                     let n = (seg.data.len() - off).min((page + 4096 - from) as usize);
                     self.phys.write_bytes(frame + (from - page), &seg.data[off..off + n]);
+                }
+                if rights.has(Rights::EXEC) {
+                    self.hal.sync_icache(&self.phys, frame, 4096);
                 }
                 self.map(asp, s, page, rights).map_err(|_| BootError::Segment)?;
             }

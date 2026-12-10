@@ -251,6 +251,13 @@ fn sealed_to_the_machine_as_it_is() {
     let (mut blob, mut out) = ([0u8; 512], [0u8; cmd::SECRET_MAX]);
     let n = a.seal(mask, &secret, &[1; 16], &mut blob).unwrap();
     let blob = &blob[..n];
+    assert_eq!(cmd::sealed_blob_pcr_mask(blob), Some(mask));
+    // A blob sealed to a weaker PCR mask reports that mask and fails a check
+    // against the required boot mask.
+    let mut weak_buf = [0u8; 512];
+    let wn = a.seal(1 << 4, &secret, &[9; 16], &mut weak_buf).unwrap();
+    assert_eq!(cmd::sealed_blob_pcr_mask(&weak_buf[..wn]), Some(1 << 4));
+    assert_ne!(cmd::sealed_blob_pcr_mask(&weak_buf[..wn]), Some(mask));
     assert!(!blob.windows(8).any(|w| w == &secret[..8]));
     assert_eq!(a.unseal(blob, &[2; 16], &mut out), Ok(32));
     assert_eq!(out[..32], secret);
@@ -283,4 +290,41 @@ fn sealed_to_the_machine_as_it_is() {
     let after = a.unseal(blob, &[2; 16], &mut out);
     assert!(after.is_err_and(|e| e.policy()), "{after:?}");
     assert_eq!(loaded(&mut a), [0, 0]);
+}
+
+/// `sealed_blob_pcr_mask` extracts the PCR mask of well-formed blobs, rejects
+/// malformed blobs, and lets callers reject any blob sealed to a weaker mask.
+#[test]
+fn sealed_blob_pcr_mask_validates_and_rejects_mismatch() {
+    let make_blob = |magic: [u8; 4], mask: u32, priv_part: &[u8], pub_part: &[u8]| {
+        let mut b = Vec::new();
+        b.extend_from_slice(&magic);
+        b.extend_from_slice(&mask.to_le_bytes());
+        b.extend_from_slice(&(priv_part.len() as u16).to_le_bytes());
+        b.extend_from_slice(priv_part);
+        b.extend_from_slice(&(pub_part.len() as u16).to_le_bytes());
+        b.extend_from_slice(pub_part);
+        b
+    };
+    let expected = 1 << 4 | 1 << 7 | 1 << 11;
+    let good = make_blob(cmd::BLOB_MAGIC, expected, &[1, 2, 3], &[4, 5]);
+    assert_eq!(cmd::sealed_blob_pcr_mask(&good), Some(expected));
+
+    // Weaker mask (e.g. missing PCR 7 or PCR 11) must not match expected.
+    for weak_mask in [1 << 4, 1 << 7, 1 << 4 | 1 << 7, 1 << 4 | 1 << 11] {
+        let weak = make_blob(cmd::BLOB_MAGIC, weak_mask, &[1, 2, 3], &[4, 5]);
+        assert_eq!(cmd::sealed_blob_pcr_mask(&weak), Some(weak_mask));
+        assert_ne!(cmd::sealed_blob_pcr_mask(&weak), Some(expected));
+    }
+
+    // Wrong magic, zero mask, out-of-range mask, truncated, or trailing bytes.
+    assert_eq!(cmd::sealed_blob_pcr_mask(&make_blob(*b"TPM1", expected, &[1], &[2])), None);
+    assert_eq!(cmd::sealed_blob_pcr_mask(&make_blob(cmd::BLOB_MAGIC, 0, &[1], &[2])), None);
+    assert_eq!(cmd::sealed_blob_pcr_mask(&make_blob(cmd::BLOB_MAGIC, 1 << cmd::PCRS, &[1], &[2])), None);
+    for cut in 0..good.len() {
+        assert_eq!(cmd::sealed_blob_pcr_mask(&good[..cut]), None, "cut at {cut}");
+    }
+    let mut trailing = good.clone();
+    trailing.push(0);
+    assert_eq!(cmd::sealed_blob_pcr_mask(&trailing), None);
 }

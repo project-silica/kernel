@@ -116,6 +116,13 @@ pub trait Hal {
     /// Mappings of the device address space `root` were removed: its
     /// devices' cached translations are dropped before this returns.
     fn io_flush(&self, _phys: &Phys, _root: Paddr) {}
+    /// Flush CPU data-cache lines covering `[pa, pa + len)` to memory for
+    /// non-coherent IOMMU page-table walks (`ECAP.C == 0`) and drain write
+    /// buffers (`CAP.RWBF`) when required by hardware.
+    fn io_clean(&self, _phys: &Phys, _pa: Paddr, _len: usize) {}
+    /// Clean data cache to Point of Unification and synchronize instruction
+    /// cache for freshly written executable bytes at `[pa, pa + len)`.
+    fn sync_icache(&self, _phys: &Phys, _pa: Paddr, _len: usize) {}
     /// A frame was mapped in the device address space `root`, which has
     /// devices attached (an IOMMU that caches missing translations must be
     /// told).
