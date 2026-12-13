@@ -51,6 +51,13 @@ pub const RC_INITIALIZE: u32 = 0x100;
 pub const RC_POLICY_FAIL: u32 = 0x09D;
 /// `TPM_RC_PCR_CHANGED`: a PCR changed between the policy and its use.
 pub const RC_PCR_CHANGED: u32 = 0x128;
+/// `TPM_RC_AUTH_FAIL` (format-1 low bits): wrong authorization value; the TPM
+/// increments its hardware dictionary-attack failure counter.
+pub const RC_AUTH_FAIL: u32 = 0x08E;
+/// `TPM_RC_BAD_AUTH` (format-1 low bits): wrong authorization value (no DA).
+pub const RC_BAD_AUTH: u32 = 0x0A2;
+/// `TPM_RC_LOCKOUT`: hardware dictionary-attack lockout is active.
+pub const RC_LOCKOUT: u32 = 0x921;
 
 /// Object attributes (`TPMA_OBJECT`).
 const FIXED_TPM: u32 = 1 << 1;
@@ -83,6 +90,17 @@ impl Error {
         // Format-one codes carry the parameter, handle or session in bits
         // 8 to 11 and the error in the low 6 bits with bit 7 set.
         matches!(self, Error::Tpm(rc) if (rc & 0x80 != 0 && rc & 0xBF == RC_POLICY_FAIL) || *rc == RC_PCR_CHANGED)
+    }
+
+    /// Whether the TPM refused because the authorization value did not match
+    /// (`TPM_RC_AUTH_FAIL` or `TPM_RC_BAD_AUTH`).
+    pub fn auth_failed(&self) -> bool {
+        matches!(self, Error::Tpm(rc) if rc & 0x80 != 0 && (rc & 0xBF == RC_AUTH_FAIL || rc & 0xBF == RC_BAD_AUTH))
+    }
+
+    /// Whether the TPM refused because hardware dictionary-attack lockout is active.
+    pub fn lockout(&self) -> bool {
+        matches!(self, Error::Tpm(rc) if *rc == RC_LOCKOUT)
     }
 }
 
@@ -439,6 +457,29 @@ pub fn unseal(object: u32, session: u32) -> Command {
     c
 }
 
+/// `TPM2_Create` under `parent`: a sealed object holding `secret` protected by
+/// `auth` (`USER_WITH_AUTH`, explicitly without `NO_DA`), so the TPM hardware
+/// enforces dictionary-attack lockout on wrong `auth` attempts.
+pub fn create_sealed_auth(parent: u32, auth: &[u8], secret: &[u8]) -> Command {
+    let mut c = Command::new(ST_SESSIONS, CC_CREATE);
+    c.u32(parent).auth(&[None]);
+    c.sized_with(|c| {
+        c.sized(auth).sized(secret);
+    });
+    c.sized_with(|c| {
+        c.u16(ALG_KEYEDHASH).u16(ALG_SHA256).u32(FIXED_TPM | FIXED_PARENT | USER_WITH_AUTH).u16(0).u16(ALG_NULL).u16(0);
+    });
+    c.u16(0).u32(0);
+    c
+}
+
+/// `TPM2_Unseal` of `object`, authorized by a password session carrying `auth`.
+pub fn unseal_auth(object: u32, auth: &[u8]) -> Command {
+    let mut c = Command::new(ST_SESSIONS, CC_UNSEAL);
+    c.u32(object).u32(9 + auth.len() as u32).u32(RS_PW).u16(0).u8(0).sized(auth);
+    c
+}
+
 pub fn parse_unseal(buf: &[u8]) -> Result<&[u8], Error> {
     Response::new(buf, ST_SESSIONS, 0)?.0.sized()
 }
@@ -507,8 +548,29 @@ pub trait Transport {
 /// little-endian), then the object's private and public parts, each after
 /// its length (u16, little-endian). Nothing in it is secret in the clear.
 pub const BLOB_MAGIC: [u8; 4] = *b"TPM2";
+/// An auth-sealed secret outside the TPM (DA-protected): `"TPMA"`, then the
+/// object's private and public parts, each after its length (u16, little-endian).
+pub const BLOB_AUTH_MAGIC: [u8; 4] = *b"TPMA";
 /// The longest secret sealed.
 pub const SECRET_MAX: usize = 128;
+/// The longest authorization value accepted by [`Tpm::seal_auth`] / [`Tpm::unseal_auth`].
+pub const AUTH_MAX: usize = 32;
+
+/// Parse an auth-sealed blob into its private and public parts.
+fn parse_auth_blob(blob: &[u8]) -> Result<(&[u8], &[u8]), Error> {
+    fn sized<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+        let (n, tail) = rest.split_first_chunk::<2>().ok_or(Error::Malformed)?;
+        let (part, tail) = tail.split_at_checked(u16::from_le_bytes(*n) as usize).ok_or(Error::Malformed)?;
+        *rest = tail;
+        Ok(part)
+    }
+    let (head, mut rest) = blob.split_first_chunk::<4>().ok_or(Error::Malformed)?;
+    let (private, public) = (sized(&mut rest)?, sized(&mut rest)?);
+    if *head != BLOB_AUTH_MAGIC || !rest.is_empty() {
+        return Err(Error::Malformed);
+    }
+    Ok((private, public))
+}
 
 /// Parse a sealed blob into its PCR mask, private part, and public part.
 fn parse_sealed_blob(blob: &[u8]) -> Result<(u32, &[u8], &[u8]), Error> {
@@ -645,6 +707,53 @@ impl<T: Transport> Tpm<T> {
                 self.flush(session);
             }
             r
+        });
+        self.flush(object);
+        crate::blake2s::zero(&mut self.answer);
+        r
+    }
+
+    /// Seal `secret` (1..=[`SECRET_MAX`]) under `auth` (1..=[`AUTH_MAX`]) with
+    /// hardware dictionary-attack protection enabled (no `NO_DA`).
+    pub fn seal_auth(&mut self, auth: &[u8], secret: &[u8], blob: &mut [u8]) -> Result<usize, Error> {
+        if secret.is_empty() || secret.len() > SECRET_MAX || auth.is_empty() || auth.len() > AUTH_MAX {
+            return Err(Error::TooLarge);
+        }
+        let parent = self.storage_key()?;
+        let made = self.run(create_sealed_auth(parent, auth, secret)).and_then(|n| {
+            let (private, public) = parse_create(&self.answer[..n])?;
+            let len = 4 + 2 + private.len() + 2 + public.len();
+            let out = blob.get_mut(..len).ok_or(Error::TooLarge)?;
+            out[..4].copy_from_slice(&BLOB_AUTH_MAGIC);
+            let mut at = 4;
+            for part in [private, public] {
+                out[at..at + 2].copy_from_slice(&(part.len() as u16).to_le_bytes());
+                out[at + 2..at + 2 + part.len()].copy_from_slice(part);
+                at += 2 + part.len();
+            }
+            Ok(len)
+        });
+        self.flush(parent);
+        crate::blake2s::zero(&mut self.answer);
+        made
+    }
+
+    /// Unseal an auth-protected `blob` produced by [`Tpm::seal_auth`].
+    /// Returns [`Error::auth_failed`] on wrong `auth` (incrementing the TPM's
+    /// DA failure counter) or [`Error::lockout`] when DA lockout is active.
+    pub fn unseal_auth(&mut self, blob: &[u8], auth: &[u8], secret: &mut [u8]) -> Result<usize, Error> {
+        if auth.is_empty() || auth.len() > AUTH_MAX {
+            return Err(Error::TooLarge);
+        }
+        let (private, public) = parse_auth_blob(blob)?;
+        let parent = self.storage_key()?;
+        let loaded = self.run(load(parent, private, public)).and_then(|n| parse_load(&self.answer[..n]));
+        self.flush(parent);
+        let object = loaded?;
+        let r = self.run(unseal_auth(object, auth)).and_then(|n| {
+            let s = parse_unseal(&self.answer[..n])?;
+            secret.get_mut(..s.len()).ok_or(Error::TooLarge)?.copy_from_slice(s);
+            Ok(s.len())
         });
         self.flush(object);
         crate::blake2s::zero(&mut self.answer);
