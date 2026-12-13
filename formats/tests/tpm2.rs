@@ -328,3 +328,55 @@ fn sealed_blob_pcr_mask_validates_and_rejects_mismatch() {
     trailing.push(0);
     assert_eq!(cmd::sealed_blob_pcr_mask(&trailing), None);
 }
+
+#[test]
+fn seal_auth_enforces_tpm_da_lockout() {
+    let Some(mut raw) = Tpm::start("da") else { return };
+    raw.ok(cmd::startup(), cmd::ST_NO_SESSIONS);
+
+    struct Sock(Tpm);
+    impl cmd::Transport for Sock {
+        fn run(&mut self, command: &[u8], answer: &mut [u8; cmd::MAX]) -> Result<usize, Error> {
+            self.0.sock.write_all(command).unwrap();
+            let mut head = [0u8; 10];
+            self.0.sock.read_exact(&mut head).unwrap();
+            let n = u32::from_be_bytes([head[2], head[3], head[4], head[5]]) as usize;
+            answer[..10].copy_from_slice(&head);
+            self.0.sock.read_exact(&mut answer[10..n]).unwrap();
+            Ok(n)
+        }
+    }
+
+    let mut tpm = cmd::Tpm::new(Sock(raw));
+    let auth = b"correct-passphrase-digest-32byte";
+    let wrong = b"wrong---passphrase-digest-32byte";
+    let secret = b"session-verify-token-32-bytes!!!";
+    let mut blob = [0u8; cmd::MAX];
+    let blob_len = tpm.seal_auth(auth, secret, &mut blob).expect("seal_auth succeeds");
+    assert!(!blob[..blob_len].windows(8).any(|w| w == &secret[..8]), "secret must not appear in clear");
+
+    let mut out = [0u8; cmd::SECRET_MAX];
+    let n = tpm.unseal_auth(&blob[..blob_len], auth, &mut out).expect("correct auth unseals");
+    assert_eq!(&out[..n], secret);
+
+    // Wrong auth fails with auth_failed and increments the TPM's hardware DA counter
+    // until the TPM itself returns TPM_RC_LOCKOUT (default maxTries is 32 in swtpm).
+    let mut saw_auth_fail = false;
+    let mut saw_lockout = false;
+    for _ in 0..40 {
+        match tpm.unseal_auth(&blob[..blob_len], wrong, &mut out) {
+            Err(e) if e.auth_failed() => saw_auth_fail = true,
+            Err(e) if e.lockout() => {
+                saw_lockout = true;
+                break;
+            }
+            other => panic!("unexpected result on wrong auth: {other:?}"),
+        }
+    }
+    assert!(saw_auth_fail, "expected TPM_RC_AUTH_FAIL before lockout");
+    assert!(saw_lockout, "expected TPM_RC_LOCKOUT from TPM DA protection");
+
+    // Even the right passphrase is refused by the TPM while DA lockout is active!
+    let locked = tpm.unseal_auth(&blob[..blob_len], auth, &mut out);
+    assert!(matches!(locked, Err(e) if e.lockout()), "TPM must enforce lockout even on right auth: {locked:?}");
+}
