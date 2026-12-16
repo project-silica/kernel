@@ -512,17 +512,14 @@ impl<H: Hal> Kernel<H> {
         if m & META_NOTICE != 0 {
             self.slot(mp).mnext.set(dst);
         }
-        if s.cap().is_some_and(|c| c.ty == ObjectType::Frame) && s.badge.get() & MAPPED != 0 {
-            // An unmap of a range that stopped at this mapping goes on
-            // from it in its new slot (`unmap_range`).
-            let h = self.aspace(s.aux.get());
-            if h.nsweeps.get() != 0 {
-                self.sweeps_moved(h, src, dst);
-            }
+        if let Some(c) = s.cap().filter(|c| c.ty == ObjectType::Frame)
+            && s.badge.get() & MAPPED != 0
+        {
             if mp != 0 {
                 self.slot(mp).mnext.set(dst);
             } else {
-                self.aspace(s.aux.get()).maps.set(dst);
+                let vaddr = s.badge.get() & !((1u64 << silica_abi::PAGE_BITS) - 1);
+                self.aspace_replace_head(s.aux.get(), vaddr, c.bits, dst);
             }
             if mn != 0 {
                 self.slot(mn).mprev.set(dst);

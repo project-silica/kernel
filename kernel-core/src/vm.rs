@@ -18,15 +18,19 @@ use crate::mem::{KObj, Paddr};
 use core::cell::Cell;
 use silica_abi::{Error, LARGE_BITS, PAGE_BITS, Rights};
 
+/// Number of VA-hashed mapping buckets in [`AsHeader::maps`] (slot
+/// `MAP_BUCKETS` holds frames that straddle a 2 MiB boundary).
+pub(crate) const MAP_BUCKETS: usize = 64;
+
 /// Header page of an AddressSpace object.
+/// Hot fields (`bits`, `used`, `io`, `free`, `nfree`, `dead`, `only_cpu`)
+/// stay in the first cache line for `Map`/`Unmap` fast paths.
 #[repr(C, align(64))]
 pub struct AsHeader {
     /// Size of the whole object in bits.
     pub(crate) bits: Cell<u64>,
     /// Table pages handed out so far.
     pub(crate) used: Cell<u64>,
-    /// First slot in the list of frame capabilities mapped here.
-    pub(crate) maps: Cell<Paddr>,
     /// Not 0: an address space for devices.
     pub(crate) io: Cell<u64>,
     /// Devices attached to it (a device address space).
@@ -35,27 +39,29 @@ pub struct AsHeader {
     /// their first word, and how many: taken before new ones.
     pub(crate) free: Cell<Paddr>,
     pub(crate) nfree: Cell<u64>,
-    /// A device address space: accesses its devices were refused (by the
-    /// IOMMU), and a capability to the notification told of each, given
-    /// by whoever attached a device (`DeviceAttach`).
-    pub(crate) faults: Cell<u64>,
-    pub(crate) fault_note: crate::cap::Slot,
     /// Not 0: its last capability is gone, and its frames' slots are let
     /// go of a part at a time from the reap list (`drain_reap`), linked
     /// through `reap_next`, while nothing can reuse its memory
     /// ([`Kernel::reap_pending`]). A frame mapped in it is free to map
     /// again meanwhile (`map_locked` lets go of it there).
     pub(crate) dead: Cell<u64>,
-    pub(crate) reap_next: Cell<Paddr>,
-    /// The unmaps of a range that stopped part way (`unmap_range`), one a
-    /// thread, and how many are in use.
-    pub(crate) sweeps: [Sweep; SWEEPS],
-    pub(crate) nsweeps: Cell<u64>,
     /// Processor affinity of threads ever configured/bound to this space:
     /// `0` = none yet, `cpu + 1` = only `cpu`, `u64::MAX` = more than one CPU.
     /// Updated only under `go_global()` so local `Unmap` can prove no other
     /// CPU caches or runs in this space.
     pub(crate) only_cpu: Cell<u64>,
+    /// Mapped frame capabilities bucketed by `(vaddr >> LARGE_BITS) & 63`.
+    pub(crate) maps: [Cell<Paddr>; MAP_BUCKETS],
+    /// A device address space: accesses its devices were refused (by the
+    /// IOMMU), and a capability to the notification told of each, given
+    /// by whoever attached a device (`DeviceAttach`).
+    pub(crate) faults: Cell<u64>,
+    pub(crate) fault_note: crate::cap::Slot,
+    pub(crate) reap_next: Cell<Paddr>,
+    /// The unmaps of a range that stopped part way (`unmap_range`), one a
+    /// thread, and how many are in use.
+    pub(crate) sweeps: [Sweep; SWEEPS],
+    pub(crate) nsweeps: Cell<u64>,
 }
 impl KObj for AsHeader {}
 
@@ -67,16 +73,15 @@ pub(crate) const SWEEPS: usize = 16;
 
 /// An unmap of a range that stopped part way (`unmap_range`): the ticket
 /// of the thread making it (`Thread::sweep_ticket`; 0: unused), its range,
-/// the mapping it goes on from (0: none left) and how many it unmapped.
-/// Nobody else's unmapping or moving a frame loses it: an unmap of the
-/// mapping it goes on from moves it to the next one (`unmap_slot`), and a
-/// move of that frame's capability takes it along (`move_slot`).
+/// the virtual address cursor it goes on from, and how many it unmapped.
+/// Because the cursor is a virtual address rather than a slot pointer,
+/// concurrent unmaps or `CapMove`s never invalidate a paused sweep.
 #[repr(C)]
 pub(crate) struct Sweep {
     pub(crate) ticket: Cell<u64>,
     pub(crate) start: Cell<u64>,
     pub(crate) end: Cell<u64>,
-    pub(crate) at: Cell<Paddr>,
+    pub(crate) at: Cell<u64>,
     pub(crate) n: Cell<u64>,
 }
 // The page's upper half is the architecture's (processors' identifiers, the
@@ -92,7 +97,65 @@ impl AsHeader {
 
 const PAGE: u64 = 1 << PAGE_BITS;
 
+#[inline(always)]
+fn va_bucket(va: u64) -> usize {
+    ((va >> LARGE_BITS) as usize) & (MAP_BUCKETS - 1)
+}
+
 impl<H: Hal> Kernel<H> {
+    pub(crate) fn aspace_replace_head(&self, a: Paddr, vaddr: u64, _bits: u8, dst: Paddr) {
+        self.aspace(a).maps[va_bucket(vaddr)].set(dst);
+    }
+
+    #[inline(always)]
+    fn unlink_mapping(&self, h: &AsHeader, fs: Paddr, vaddr: u64) {
+        let slot = self.slot(fs);
+        let (p, n) = (slot.mprev.get(), slot.mnext.get());
+        if p != 0 {
+            self.slot(p).mnext.set(n);
+        } else {
+            h.maps[va_bucket(vaddr)].set(n);
+        }
+        if n != 0 {
+            self.slot(n).mprev.set(p);
+        }
+        slot.badge.set(0);
+        slot.aux.set(0);
+        slot.mprev.set(0);
+        slot.mnext.set(0);
+    }
+
+    #[cold]
+    fn find_slot_in_list(&self, mut s: Paddr, va: u64) -> Option<(Paddr, u64)> {
+        while s != 0 {
+            let slot = self.slot(s);
+            let fva = slot.badge.get() & !(PAGE - 1);
+            let bits = slot.cap().map_or(PAGE_BITS, |c| c.bits);
+            let fend = fva.saturating_add(1u64 << bits);
+            if va >= fva && va < fend {
+                return Some((s, fend));
+            }
+            s = slot.mnext.get();
+        }
+        None
+    }
+
+    #[cold]
+    fn find_mapped_slot(&self, h: &AsHeader, va: u64) -> Option<(Paddr, u64)> {
+        let b = va_bucket(va);
+        if let Some(found) = self.find_slot_in_list(h.maps[b].get(), va) {
+            return Some(found);
+        }
+        // Only reached when a present leaf belongs to a frame whose start lies
+        // in an earlier 2 MiB window (straddling or > 2 MiB frame).
+        for step in 1..MAP_BUCKETS {
+            let idx = b.wrapping_sub(step) & (MAP_BUCKETS - 1);
+            if let Some(found) = self.find_slot_in_list(h.maps[idx].get(), va) {
+                return Some(found);
+            }
+        }
+        None
+    }
     pub(crate) fn aspace(&self, a: Paddr) -> &AsHeader {
         self.phys.obj(a)
     }
@@ -296,65 +359,78 @@ impl<H: Hal> Kernel<H> {
         // Taken only now: live across the check, it cost the page fault
         // spills (measured).
         let h = self.aspace(a);
-        let (mut clean_lo, mut clean_hi) = (0u64, 0u64);
-        for i in 0..size / step {
-            let va = vaddr + i * step;
-            // The first entry's walk was made by the check: not again.
-            let (mut entry_pa, at) = if i == 0 { first } else { self.walk_to(a, va, level) };
+        if !IO && size == step {
+            let (mut entry_pa, at) = first;
             let mut entry = self.phys.word(entry_pa);
             for child in (level..at).rev() {
-                // Zero already: a new one was zeroed with the object (Retype),
-                // one given back was empty but for its link (`take_table`).
                 let page = self.take_table(a, h);
-                if IO {
-                    self.hal.io_clean(&self.phys, page, PAGE as usize);
-                }
-                entry.set(if IO { H::io_pte_table(page) } else { H::pte_table(page) });
-                if IO {
-                    self.hal.io_clean(&self.phys, entry_pa, 8);
-                }
-                entry_pa = page + ((va >> (PAGE_BITS + 9 * child)) & 511) * 8;
+                entry.set(H::pte_table(page));
+                entry_pa = page + ((vaddr >> (PAGE_BITS + 9 * child)) & 511) * 8;
                 entry = self.phys.word(entry_pa);
             }
-            let frame = cap.obj + i * step;
-            entry.set(if IO { H::io_pte_leaf(frame, rights, level) } else { H::pte_leaf(frame, rights, level, cache) });
-            if IO {
-                if entry_pa == clean_hi {
-                    clean_hi += 8;
-                } else {
-                    if clean_hi > clean_lo {
-                        self.hal.io_clean(&self.phys, clean_lo, (clean_hi - clean_lo) as usize);
+            entry.set(H::pte_leaf(cap.obj, rights, level, cache));
+        } else {
+            let (mut clean_lo, mut clean_hi) = (0u64, 0u64);
+            for i in 0..size / step {
+                let va = vaddr + i * step;
+                // The first entry's walk was made by the check: not again.
+                let (mut entry_pa, at) = if i == 0 { first } else { self.walk_to(a, va, level) };
+                let mut entry = self.phys.word(entry_pa);
+                for child in (level..at).rev() {
+                    // Zero already: a new one was zeroed with the object (Retype),
+                    // one given back was empty but for its link (`take_table`).
+                    let page = self.take_table(a, h);
+                    if IO {
+                        self.hal.io_clean(&self.phys, page, PAGE as usize);
                     }
-                    clean_lo = entry_pa;
-                    clean_hi = entry_pa + 8;
+                    entry.set(if IO { H::io_pte_table(page) } else { H::pte_table(page) });
+                    if IO {
+                        self.hal.io_clean(&self.phys, entry_pa, 8);
+                    }
+                    entry_pa = page + ((va >> (PAGE_BITS + 9 * child)) & 511) * 8;
+                    entry = self.phys.word(entry_pa);
+                }
+                let frame = cap.obj + i * step;
+                entry.set(if IO { H::io_pte_leaf(frame, rights, level) } else { H::pte_leaf(frame, rights, level, cache) });
+                if IO {
+                    if entry_pa == clean_hi {
+                        clean_hi += 8;
+                    } else {
+                        if clean_hi > clean_lo {
+                            self.hal.io_clean(&self.phys, clean_lo, (clean_hi - clean_lo) as usize);
+                        }
+                        clean_lo = entry_pa;
+                        clean_hi = entry_pa + 8;
+                    }
                 }
             }
+            if IO && clean_hi > clean_lo {
+                self.hal.io_clean(&self.phys, clean_lo, (clean_hi - clean_lo) as usize);
+            }
+            if IO && h.attached.get() != 0 {
+                self.hal.io_mapped(&self.phys, a + PAGE);
+            }
         }
-        if IO && clean_hi > clean_lo {
-            self.hal.io_clean(&self.phys, clean_lo, (clean_hi - clean_lo) as usize);
-        }
-        if IO && h.attached.get() != 0 {
-            self.hal.io_mapped(&self.phys, a + PAGE);
+        if !IO && rights.has(Rights::EXEC) {
+            self.hal.sync_icache(&self.phys, cap.obj, size as usize);
         }
         slot.badge.set(vaddr | MAPPED);
         slot.aux.set(a);
-        slot.mprev.set(0);
-        slot.mnext.set(h.maps.get());
-        if h.maps.get() != 0 {
-            self.slot(h.maps.get()).mprev.set(fs);
+        let head = &h.maps[va_bucket(vaddr)];
+        let old = head.get();
+        debug_assert_eq!(slot.mprev.get(), 0);
+        slot.mnext.set(old);
+        if old != 0 {
+            self.slot(old).mprev.set(fs);
         }
-        h.maps.set(fs);
+        head.set(fs);
         Ok(())
     }
 
     #[cold]
     #[inline(never)]
     fn unmap_slot_io(&self, fs: Paddr, a: Paddr, vaddr: u64, bits: u8) {
-        let slot = self.slot(fs);
         let h = self.aspace(a);
-        if h.nsweeps.get() != 0 {
-            self.sweeps_moved(h, fs, slot.mnext.get());
-        }
         let (level, step) = self.leaf(bits, true);
         let size = 1u64 << bits;
         let n = size / step;
@@ -394,19 +470,7 @@ impl<H: Hal> Kernel<H> {
         if h.attached.get() != 0 {
             self.hal.io_flush(&self.phys, a + PAGE);
         }
-        let (p, n) = (slot.mprev.get(), slot.mnext.get());
-        if p != 0 {
-            self.slot(p).mnext.set(n);
-        } else {
-            h.maps.set(n);
-        }
-        if n != 0 {
-            self.slot(n).mprev.set(p);
-        }
-        slot.badge.set(0);
-        slot.aux.set(0);
-        slot.mprev.set(0);
-        slot.mnext.set(0);
+        self.unlink_mapping(h, fs, vaddr);
     }
 
     /// Unmap a single frame slot `fs`, running under `structure.lock()` when
@@ -446,9 +510,6 @@ impl<H: Hal> Kernel<H> {
         if only != 0 && only != self.hal.cpu() as u64 + 1 {
             return false;
         }
-        if h.nsweeps.get() != 0 {
-            self.sweeps_moved(h, fs, slot.mnext.get());
-        }
         let (level, step) = self.leaf(cap.bits, false);
         let size = 1u64 << cap.bits;
         let n = size / step;
@@ -472,19 +533,7 @@ impl<H: Hal> Kernel<H> {
             self.prune(a, vaddr, vaddr + size, level, false);
         }
         self.hal.tlb_flush(a + PAGE, vaddr, size);
-        let (p, n) = (slot.mprev.get(), slot.mnext.get());
-        if p != 0 {
-            self.slot(p).mnext.set(n);
-        } else {
-            h.maps.set(n);
-        }
-        if n != 0 {
-            self.slot(n).mprev.set(p);
-        }
-        slot.badge.set(0);
-        slot.aux.set(0);
-        slot.mprev.set(0);
-        slot.mnext.set(0);
+        self.unlink_mapping(h, fs, vaddr);
         true
     }
 
@@ -501,55 +550,41 @@ impl<H: Hal> Kernel<H> {
             self.unmap_slot_io(fs, a, vaddr, cap.bits);
             return;
         }
-        // An unmap of a range that stopped here goes on from the next
-        // mapping (`unmap_range`): this one is going.
-        if h.nsweeps.get() != 0 {
-            self.sweeps_moved(h, fs, slot.mnext.get());
-        }
         let (level, step) = self.leaf(cap.bits, false);
         let size = 1u64 << cap.bits;
-        let n = size / step;
-        let mut last = 0;
-        for i in 0..n {
-            let (p, at) = self.walk_to(a, vaddr + i * step, level);
+        let still_used = if size == step {
+            let (p, at) = self.walk_to(a, vaddr, level);
             debug_assert_eq!(at, level);
             self.phys.word(p).set(0);
-            last = p;
-        }
-        // Tables left with nothing in them go back to the space's pool; the
-        // flush below drops what any processor or device cached of them
-        // (every one lies on the walk of the addresses flushed). When the
-        // cleared entries lie in one table (consecutive, ending at `last`),
-        // that table is looked at first, from beside them (a live entry
-        // there, the usual case, is one read), and the tables above only
-        // when it is empty: nothing above a live table can be.
-        let in_table = last & (PAGE - 1);
-        let still_used = if (n - 1) * 8 <= in_table {
-            let table = last - in_table;
-            let first = last - (n - 1) * 8;
-            let live = |p: Paddr| self.phys.word(p).get() != 0;
-            (in_table != PAGE - 8 && live(last + 8)) || (first != table && live(first - 8)) || !self.page_zero(table)
+            let in_table = p & (PAGE - 1);
+            let table = p - in_table;
+            let live = |q: Paddr| self.phys.word(q).get() != 0;
+            (in_table != PAGE - 8 && live(p + 8)) || (in_table != 0 && live(p - 8)) || !self.page_zero(table)
         } else {
-            false
+            let n = size / step;
+            let mut last = 0;
+            for i in 0..n {
+                let (p, at) = self.walk_to(a, vaddr + i * step, level);
+                debug_assert_eq!(at, level);
+                self.phys.word(p).set(0);
+                last = p;
+            }
+            let in_table = last & (PAGE - 1);
+            if (n - 1) * 8 <= in_table {
+                let table = last - in_table;
+                let first = last - (n - 1) * 8;
+                let live = |p: Paddr| self.phys.word(p).get() != 0;
+                (in_table != PAGE - 8 && live(last + 8)) || (first != table && live(first - 8)) || !self.page_zero(table)
+            } else {
+                false
+            }
         };
         if !still_used {
             self.prune(a, vaddr, vaddr + size, level, false);
         }
         self.hal.tlb_flush(a + PAGE, vaddr, size);
         self.shoot_later(a + PAGE, vaddr, size);
-        let (p, n) = (slot.mprev.get(), slot.mnext.get());
-        if p != 0 {
-            self.slot(p).mnext.set(n);
-        } else {
-            self.aspace(a).maps.set(n);
-        }
-        if n != 0 {
-            self.slot(n).mprev.set(p);
-        }
-        slot.badge.set(0);
-        slot.aux.set(0);
-        slot.mprev.set(0);
-        slot.mnext.set(0);
+        self.unlink_mapping(h, fs, vaddr);
     }
 
     /// The IOMMU refused accesses of the devices named by `sids` (source
@@ -585,23 +620,15 @@ impl<H: Hal> Kernel<H> {
     }
 
     /// Remove every mapping of address space `a` that overlaps `start` to
-    /// `end`, each whole, whoever holds its frame; returns how many. One
-    /// pass over the space's mapped frames.
+    /// `end`, each whole, whoever holds its frame; returns how many.
     ///
-    /// For thread `t`, holding every lock: a space may have as many
-    /// mappings as there is memory for frames, so every [`REAP_STEP`]
-    /// mappings looked at it asks whether to stop ([`Kernel::must_pause`])
-    /// and returns `None`, to be made again (one pass over every mapping
-    /// held the machine as long as the space lasted: the 2026-11-27 audit,
-    /// H4). Where it was and how many it unmapped are kept in the space
-    /// under the thread's ticket ([`Sweep`]), and the call made again by
-    /// that thread for that range goes on from there with its count. Each
-    /// thread's is its own: another holder's unmap, or a frame's holder
-    /// unmapping or moving it, does not lose it (the review of
-    /// audit-kernel-stalls: a single kept place, taken by whoever called
-    /// last, had two holders start each other over for ever). A mapping
-    /// made meanwhile ahead of where it is may be left: it came after the
-    /// call.
+    /// Page-table-directed (`SPEC.md` §5.1): walks the 4-level page table
+    /// across `[start, end)`, skipping unmapped subtrees in O(1) at the
+    /// highest empty level and looking up each present leaf's frame slot in
+    /// its 2 MiB VA bucket (`AsHeader::maps`) or `large_maps` without ever
+    /// scanning unrelated mappings. Every [`REAP_STEP`] steps it checks
+    /// [`Kernel::must_pause`] and saves its VA cursor in [`Sweep`].
+    #[cold]
     pub(crate) fn unmap_range(&self, t: Paddr, a: Paddr, start: u64, end: u64) -> Option<u64> {
         let h = self.aspace(a);
         let th = self.thread(t);
@@ -619,31 +646,63 @@ impl<H: Hal> Kernel<H> {
                 }
             }
         }
-        let (mut s, mut n) = from.unwrap_or((h.maps.get(), 0));
-        let mut steps = 0u64;
-        while s != 0 {
-            let slot = self.slot(s);
-            let next = slot.mnext.get();
-            let va = slot.badge.get() & !(PAGE - 1);
-            let bits = slot.cap().map_or(PAGE_BITS, |c| c.bits);
-            if va < end && va.saturating_add(1 << bits) > start {
-                self.unmap_slot(s);
-                n += 1;
+        let top = if h.io.get() != 0 { self.hal.io_top() } else { H::USER_TOP };
+        let limit = end.min(top);
+        let first_va = start & !(PAGE - 1);
+        if start >= top {
+            return Some(from.map_or(0, |(_, n)| n));
+        }
+        if start == end {
+            // Match the half-open overlap predicate `fva < end && fend > start`
+            // for a zero-length point strictly inside an existing mapping.
+            let (p, _) = self.walk_to(a, first_va, 0);
+            if H::pte_present(self.phys.word(p).get())
+                && let Some((fs, fend)) = self.find_mapped_slot(h, first_va)
+            {
+                let fva = self.slot(fs).badge.get() & !(PAGE - 1);
+                if fva < end && fend > start {
+                    self.unmap_slot(fs);
+                    return Some(1);
+                }
             }
-            s = next;
+            return Some(0);
+        }
+        if start > limit {
+            return Some(from.map_or(0, |(_, n)| n));
+        }
+        let (mut va, mut n) = from.unwrap_or((first_va, 0));
+        if va < first_va {
+            va = first_va;
+        }
+        let mut steps = 0u64;
+        while va < limit {
+            let (p, at) = self.walk_to(a, va, 0);
+            let val = self.phys.word(p).get();
+            let span = 1u64 << (PAGE_BITS as u32 + 9 * at as u32);
+            if !H::pte_present(val) {
+                let Some(next) = (va & !(span - 1)).checked_add(span) else { break };
+                va = next;
+            } else if let Some((fs, fend)) = self.find_mapped_slot(h, va) {
+                self.unmap_slot(fs);
+                n += 1;
+                va = fend.max(va.saturating_add(span));
+            } else {
+                let Some(next) = va.checked_add(span) else { break };
+                va = next;
+            }
             steps += 1;
-            if s != 0 && steps.is_multiple_of(REAP_STEP) && self.must_pause() {
-                self.keep_sweep(h, th, start, end, s, n);
+            if va < limit && steps.is_multiple_of(REAP_STEP) && self.must_pause() {
+                self.keep_sweep(h, th, start, end, va, n);
                 return None;
             }
         }
         Some(n)
     }
 
-    /// Keep where thread `th`'s unmap of `start` to `end` stopped: at the
-    /// mapping in slot `at`, `n` unmapped so far. In a free place of the
-    /// space's, else the oldest one's (that call starts over).
-    fn keep_sweep(&self, h: &AsHeader, th: &crate::thread::Thread, start: u64, end: u64, at: Paddr, n: u64) {
+    /// Keep where thread `th`'s unmap of `start` to `end` stopped: at virtual
+    /// address `at`, `n` unmapped so far. In a free place of the space's,
+    /// else the oldest one's (that call starts over).
+    fn keep_sweep(&self, h: &AsHeader, th: &crate::thread::Thread, start: u64, end: u64, at: u64, n: u64) {
         let ticket = self.sweep_tickets.get() + 1;
         self.sweep_tickets.set(ticket);
         let w = match h.sweeps.iter().find(|w| w.ticket.get() == 0) {
@@ -659,19 +718,6 @@ impl<H: Hal> Kernel<H> {
         w.at.set(at);
         w.n.set(n);
         th.sweep_ticket.set(ticket);
-    }
-
-    /// The mapping in slot `from` goes (it is unmapped: `to` is the next
-    /// one, or 0) or moves (to slot `to`): an unmap of a range that stopped
-    /// at it goes on from `to`.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn sweeps_moved(&self, h: &AsHeader, from: Paddr, to: Paddr) {
-        for w in &h.sweeps {
-            if w.ticket.get() != 0 && w.at.get() == from {
-                w.at.set(to);
-            }
-        }
     }
 
     /// A table page for address space `a`: one given back, else a new one
@@ -801,36 +847,27 @@ impl<H: Hal> Kernel<H> {
     /// processor runs on them any more (`finalise_aspace`).
     pub(crate) fn forget_maps(&self, a: Paddr, steps: &mut u64) -> bool {
         let h = self.aspace(a);
-        loop {
-            let s = h.maps.get();
-            if s == 0 {
-                return true;
-            }
-            self.forget_mapping(h, s);
-            *steps += 1;
-            if steps.is_multiple_of(REAP_STEP) && h.maps.get() != 0 && self.must_pause() {
-                return false;
+        for b in &h.maps {
+            loop {
+                let s = b.get();
+                if s == 0 {
+                    break;
+                }
+                self.forget_mapping(h, s);
+                *steps += 1;
+                if steps.is_multiple_of(REAP_STEP) && h.maps.iter().any(|x| x.get() != 0) && self.must_pause() {
+                    return false;
+                }
             }
         }
+        true
     }
 
     /// Take frame slot `s` off the list of address space `h` (destroyed) and
     /// make it unmapped.
     fn forget_mapping(&self, h: &AsHeader, s: Paddr) {
-        let slot = self.slot(s);
-        let (p, n) = (slot.mprev.get(), slot.mnext.get());
-        if p != 0 {
-            self.slot(p).mnext.set(n);
-        } else {
-            h.maps.set(n);
-        }
-        if n != 0 {
-            self.slot(n).mprev.set(p);
-        }
-        slot.badge.set(0);
-        slot.aux.set(0);
-        slot.mprev.set(0);
-        slot.mnext.set(0);
+        let vaddr = self.slot(s).badge.get() & !(PAGE - 1);
+        self.unlink_mapping(h, s, vaddr);
     }
 
     /// The last capability to address space `a` is gone: its frames become unmapped.
@@ -843,7 +880,7 @@ impl<H: Hal> Kernel<H> {
     pub(crate) fn finalise_aspace(&self, a: Paddr) {
         let h = self.aspace(a);
         h.dead.set(1);
-        if h.maps.get() != 0 {
+        if h.maps.iter().any(|b| b.get() != 0) {
             h.reap_next.set(self.reap.get());
             self.reap.set(a | 2);
         }
