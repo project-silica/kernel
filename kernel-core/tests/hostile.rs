@@ -1908,3 +1908,74 @@ fn device_frame_maps_write_combine_and_refuses_exec() {
     assert!(m.k.translate(asp, 0x3000_0000).is_some());
     assert!(m.k.translate(asp, 0x3000_1000).is_some());
 }
+
+/// Mapping a frame with `Rights::EXEC` in a CPU address space must invoke
+/// `Hal::sync_icache` (for W^X JIT / dynamic loader coherence on non-coherent
+/// instruction caches such as AArch64), while `RW`-only and IO mappings must not.
+#[test]
+fn map_exec_syncs_icache_and_rw_or_io_does_not() {
+    let m = Machine::new(16);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Frame, 12, FREE, 3);
+    m.retype(ut, T::AddressSpace, 15 | silica_abi::ASPACE_IO, FREE + 3, 1);
+    let rw = (Rights::READ.0 | Rights::WRITE.0) as u64;
+    let rx = (Rights::READ.0 | Rights::EXEC.0) as u64;
+    let base = m.k.hal.icache_syncs.get();
+
+    // RW CPU mapping does not touch icache.
+    m.ok(S::Map, [SLOT_ASPACE, FREE, 0x3000_0000, rw, 0, 0]);
+    assert_eq!(m.k.hal.icache_syncs.get(), base, "RW mapping must not sync icache");
+
+    // IO mapping does not touch icache.
+    m.ok(S::Map, [FREE + 3, FREE + 1, 0x1000_0000, rw, 0, 0]);
+    assert_eq!(m.k.hal.icache_syncs.get(), base, "IO mapping must not sync icache");
+
+    // Unmap RW and remap RX (JIT transition) must sync icache once.
+    m.ok(S::Unmap, [FREE, 0, 0, 0, 0, 0]);
+    m.ok(S::Map, [SLOT_ASPACE, FREE, 0x3000_0000, rx, 0, 0]);
+    assert_eq!(m.k.hal.icache_syncs.get(), base + 1, "RX mapping must invoke Hal::sync_icache");
+
+    // Fresh RX mapping also syncs icache.
+    m.ok(S::Map, [SLOT_ASPACE, FREE + 2, 0x3000_1000, rx, 0, 0]);
+    assert_eq!(m.k.hal.icache_syncs.get(), base + 2, "second RX mapping must invoke Hal::sync_icache");
+}
+
+/// Page-table-directed `unmap_range` skips empty subtrees, unmaps frames
+/// straddling a 2 MiB boundary (`large_maps`), and unmaps 2 MiB large frames
+/// when the range touches only an interior sub-page.
+#[test]
+fn unmap_range_handles_straddling_large_frames_and_sparse_ranges() {
+    let m = Machine::new(16);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::AddressSpace, 18, FREE, 1);
+    // FREE+1: 64 KiB frame straddling the 2 MiB boundary [0x1FF000, 0x20F000).
+    m.retype(ut, T::Frame, 16, FREE + 1, 1);
+    // FREE+2: 2 MiB large frame at [0x40_0000, 0x60_0000).
+    m.retype(ut, T::Frame, 21, FREE + 2, 1);
+    // FREE+3: 4 KiB sentinel frame far away at 512 GiB + 4 KiB.
+    m.retype(ut, T::Frame, 12, FREE + 3, 1);
+    let rw = (Rights::READ.0 | Rights::WRITE.0) as u64;
+    m.ok(S::Map, [FREE, FREE + 1, 0x1F_F000, rw, 0, 0]);
+    m.ok(S::Map, [FREE, FREE + 2, 0x40_0000, rw, 0, 0]);
+    m.ok(S::Map, [FREE, FREE + 3, 0x80_0000_1000, rw, 0, 0]);
+
+    // Empty 100 GiB range between the 2 MiB frame and the 512 GiB sentinel unmaps 0 frames.
+    m.ok(S::Unmap, [FREE, 0x100_0000, 100u64 << 30, 0, 0, 0]);
+    assert_eq!(m.arg(m.root, 0), 0);
+
+    // Unmapping a single interior page at 0x20_0000 unmaps the straddling 64 KiB frame whole.
+    m.ok(S::Unmap, [FREE, 0x20_0000, 0x1000, 0, 0, 0]);
+    assert_eq!(m.arg(m.root, 0), 1);
+    let asp = m.cap(FREE).unwrap().obj;
+    assert!(m.k.translate(asp, 0x1F_F000).is_none());
+    assert!(m.k.translate(asp, 0x20_E000).is_none());
+
+    // Unmapping a single interior page of the 2 MiB frame unmaps the whole 2 MiB frame.
+    m.ok(S::Unmap, [FREE, 0x41_2000, 0x1000, 0, 0, 0]);
+    assert_eq!(m.arg(m.root, 0), 1);
+    assert!(m.k.translate(asp, 0x40_0000).is_none());
+    assert!(m.k.translate(asp, 0x5F_F000).is_none());
+
+    // Sentinel at 512 GiB + 4 KiB remains intact.
+    assert!(m.k.translate(asp, 0x80_0000_1000).is_some());
+}
