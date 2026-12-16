@@ -114,4 +114,51 @@ mod tests {
             assert_eq!(res, [Ok((0x1008, 0x42))], "tag={tag} val={val}");
         }
     }
+
+    #[test]
+    fn phdr_vaddr_and_pt_interp_are_parsed_and_validated() {
+        const PT_INTERP: u32 = 3;
+        const PT_PHDR: u32 = 6;
+        let mut f = [0u8; 320];
+        let put = |f: &mut [u8; 320], o: usize, v: &[u8]| f[o..o + v.len()].copy_from_slice(v);
+        put(&mut f, 0, b"\x7fELF\x02\x01\x01");
+        put(&mut f, 16, &3u16.to_le_bytes()); // ET_DYN
+        put(&mut f, 18, &EM_X86_64.to_le_bytes());
+        put(&mut f, 32, &64u64.to_le_bytes()); // e_phoff
+        put(&mut f, 54, &(PHENT as u16).to_le_bytes());
+        put(&mut f, 56, &3u16.to_le_bytes());
+        // phdr[0]: PT_PHDR at vaddr 0x1040
+        put(&mut f, 64, &PT_PHDR.to_le_bytes());
+        put(&mut f, 64 + 16, &0x1040u64.to_le_bytes());
+        // phdr[1]: PT_LOAD covering the whole file at vaddr 0x1000
+        put(&mut f, 120, &PT_LOAD.to_le_bytes());
+        put(&mut f, 120 + 4, &4u32.to_le_bytes());
+        put(&mut f, 120 + 16, &0x1000u64.to_le_bytes());
+        put(&mut f, 120 + 32, &320u64.to_le_bytes());
+        put(&mut f, 120 + 40, &320u64.to_le_bytes());
+        // phdr[2]: PT_INTERP pointing to "ld-silica.so\0" at offset 256
+        let interp_bytes = b"ld-silica.so\0";
+        put(&mut f, 176, &PT_INTERP.to_le_bytes());
+        put(&mut f, 176 + 8, &256u64.to_le_bytes());
+        put(&mut f, 176 + 32, &(interp_bytes.len() as u64).to_le_bytes());
+        put(&mut f, 256, interp_bytes);
+
+        let elf = Elf::parse(&f, EM_X86_64).unwrap();
+        assert!(elf.pie);
+        assert_eq!(elf.phent(), 56);
+        assert_eq!(elf.phnum(), 3);
+        assert_eq!(elf.phdr_vaddr(), Some(0x1040));
+        assert_eq!(elf.interp(), Ok(Some("ld-silica.so")));
+
+        // Out-of-bounds PT_INTERP is rejected as Truncated.
+        put(&mut f, 176 + 8, &315u64.to_le_bytes());
+        put(&mut f, 176 + 32, &16u64.to_le_bytes());
+        assert_eq!(Elf::parse(&f, EM_X86_64).unwrap().interp(), Err(ElfError::Truncated));
+
+        // Empty PT_INTERP is rejected as BadSegment.
+        put(&mut f, 176 + 8, &256u64.to_le_bytes());
+        put(&mut f, 176 + 32, &1u64.to_le_bytes());
+        f[256] = 0;
+        assert_eq!(Elf::parse(&f, EM_X86_64).unwrap().interp(), Err(ElfError::BadSegment));
+    }
 }

@@ -76,6 +76,8 @@ fn u64_at(b: &[u8], o: usize) -> Option<u64> {
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const PT_PHDR: u32 = 6;
 const PHENT: usize = 56;
 
 impl<'a> Elf<'a> {
@@ -154,6 +156,70 @@ impl<'a> Elf<'a> {
             hi = hi.max(s.vaddr.checked_add(s.memsz)?.checked_add(0xFFF)? & !0xFFF);
         }
         (lo < hi).then_some((lo, hi))
+    }
+
+    /// Size of one ELF64 program header entry (`AT_PHENT`).
+    pub const fn phent(&self) -> usize {
+        PHENT
+    }
+
+    /// Number of ELF64 program header entries (`AT_PHNUM`).
+    pub const fn phnum(&self) -> usize {
+        self.phnum
+    }
+
+    /// Virtual address of the program header table in the loaded image (`AT_PHDR`,
+    /// before adding any ASLR load bias for `ET_DYN`). Prefers an explicit
+    /// `PT_PHDR`, falling back to the `PT_LOAD` segment mapping `e_phoff`.
+    pub fn phdr_vaddr(&self) -> Option<u64> {
+        let f = self.file;
+        for i in 0..self.phnum {
+            let o = self.phoff + i * PHENT;
+            if u32_at(f, o) == Some(PT_PHDR) {
+                return u64_at(f, o + 16);
+            }
+        }
+        let phoff = self.phoff as u64;
+        let phbytes = (self.phnum as u64).checked_mul(PHENT as u64)?;
+        let phend = phoff.checked_add(phbytes)?;
+        for i in 0..self.phnum {
+            let o = self.phoff + i * PHENT;
+            if u32_at(f, o) != Some(PT_LOAD) {
+                continue;
+            }
+            let off = u64_at(f, o + 8)?;
+            let vaddr = u64_at(f, o + 16)?;
+            let filesz = u64_at(f, o + 32)?;
+            if phoff >= off && phend <= off.checked_add(filesz)? {
+                return vaddr.checked_add(phoff - off);
+            }
+        }
+        None
+    }
+
+    /// Interpreter identifier from `PT_INTERP` (for example `"ld-silica.so"`),
+    /// if present. Rejects out-of-bounds or non-UTF-8 `PT_INTERP` entries.
+    pub fn interp(&self) -> Result<Option<&'a str>, ElfError> {
+        let f = self.file;
+        for i in 0..self.phnum {
+            let o = self.phoff + i * PHENT;
+            if u32_at(f, o) != Some(PT_INTERP) {
+                continue;
+            }
+            let off = u64_at(f, o + 8).and_then(|v| usize::try_from(v).ok()).ok_or(ElfError::Truncated)?;
+            let len = u64_at(f, o + 32).and_then(|v| usize::try_from(v).ok()).ok_or(ElfError::Truncated)?;
+            let raw = off.checked_add(len).and_then(|e| f.get(off..e)).ok_or(ElfError::Truncated)?;
+            let trimmed = match raw.iter().position(|&b| b == 0) {
+                Some(z) => &raw[..z],
+                None => raw,
+            };
+            if trimmed.is_empty() {
+                return Err(ElfError::BadSegment);
+            }
+            let s = core::str::from_utf8(trimmed).map_err(|_| ElfError::BadSegment)?;
+            return Ok(Some(s));
+        }
+        Ok(None)
     }
 
     /// The `R_*_RELATIVE` relocations of a position-independent image, as
