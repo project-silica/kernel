@@ -11,7 +11,7 @@
 //! at. Its first table page is put under the root's entry 0 when it is
 //! made, so an IOMMU that walks one level less can be pointed at it.
 
-use crate::cap::{FLAG_DEVICE, MAPPED, REAP_STEP};
+use crate::cap::{FLAG_CACHED, FLAG_DEVICE, MAPPED, REAP_STEP};
 use crate::hal::{Cache, Hal};
 use crate::kernel::Kernel;
 use crate::mem::{KObj, Paddr};
@@ -331,7 +331,7 @@ impl<H: Hal> Kernel<H> {
             // W^X: no mapping is both writable and executable.
             return Err(if cap.rights.has(rights) { Error::BadArg } else { Error::NoRights });
         }
-        let device = cap.flags & FLAG_DEVICE != 0;
+        let device = cap.flags & (FLAG_DEVICE | FLAG_CACHED) == FLAG_DEVICE;
         if WC && (IO || !device || rights.has(Rights::EXEC)) {
             return Err(Error::BadArg);
         }

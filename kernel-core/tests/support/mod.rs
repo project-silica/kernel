@@ -469,6 +469,20 @@ impl Machine {
         Machine::build_with_device(mib, 1, from, 0)
     }
 
+    /// The page-table entry that maps `va` in the address space object `asp`
+    /// (0: nothing does), whose root is its second page.
+    pub fn leaf(&self, asp: Paddr, va: u64) -> u64 {
+        let mut table = asp + 4096;
+        for level in (0..4u8).rev() {
+            let entry = self.k.phys.read_word(table + ((va >> (12 + 9 * level)) & 511) * 8);
+            if !TestHal::pte_present(entry) || (level < 2 && TestHal::pte_is_leaf(entry, level)) {
+                return entry;
+            }
+            table = TestHal::pte_addr(entry);
+        }
+        unreachable!("the last level is leaves")
+    }
+
     /// A machine with a device-memory region up to `device_top` (exposing
     /// `KIND_DEVICE` untypeds to the root task for device-frame tests).
     pub fn with_device(mib: u64, device_top: u64) -> Machine {

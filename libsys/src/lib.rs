@@ -46,7 +46,7 @@ use silica_abi::NONBLOCK;
 pub use silica_abi::Syscall;
 pub use silica_abi::root;
 pub use silica_abi::{
-    ASPACE_IO, ASPACE_ISOLATED, Error, FAULT_FETCH, FAULT_LABEL, FAULT_MAP, FAULT_PRESENT, FAULT_RESUME, FAULT_WRITE, Fault,
+    ASPACE_IO, ASPACE_ISOLATED, Error, FAULT_FETCH, FAULT_LABEL, FAULT_MAP, FAULT_PRESENT, FAULT_RESUME, FAULT_WRITE, FRAME_CACHED, Fault,
     IPC_BUFFER_BITS, IRQ_ACTIVE_LOW, IRQ_LEVEL, IRQ_LINES, IRQ_MSI, KEEP, LARGE_BITS, LISTEN_SHIFT, MsgInfo, ObjectType, PAGE_BITS, Rights,
     SAME, SCHED_DEADLINE, SCHED_DEFAULT_WEIGHT, SCHED_FAIR, SCHED_MAX_WEIGHT, THREAD_INACTIVE, THREAD_RECEIVING, THREAD_REPLY,
     THREAD_RUNNABLE, THREAD_SENDING,
@@ -274,6 +274,14 @@ pub fn yield_now() {
 /// CapSpace, and ignored otherwise.
 pub fn retype(untyped: Cap, ty: ObjectType, bits: u8, space: Cap, first: u64, count: u64) -> Result<()> {
     sys(Syscall::Retype, [untyped.0, ty as u64, bits as u64, space.0, first, count]).map(|_| ())
+}
+
+/// A frame of `2^bits` bytes of the device memory `untyped`, in slot `slot`
+/// of `space`, that the processor may cache, in every mapping made of it by
+/// whoever is given it (`FRAME_CACHED`). For memory a device shares, never
+/// for its registers. `BadArg` when `untyped` is not device memory.
+pub fn retype_cached_frame(untyped: Cap, bits: u8, space: Cap, slot: u64) -> Result<()> {
+    sys(Syscall::Retype, [untyped.0, ObjectType::Frame as u64, bits as u64 | FRAME_CACHED, space.0, slot, 1]).map(|_| ())
 }
 
 /// Derive a capability from `src` into slot `dst` of `space`, keeping only

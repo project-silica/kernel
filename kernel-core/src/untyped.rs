@@ -6,12 +6,12 @@
 //! becomes an object; the zeroing is done in pieces and remembered, so an
 //! interrupt can preempt a large `Retype` without repeating finished work.
 
-use crate::cap::{Cap, FLAG_IO, FLAG_ISOLATED, FLAG_KEPT};
+use crate::cap::{Cap, FLAG_CACHED, FLAG_DEVICE, FLAG_IO, FLAG_ISOLATED, FLAG_KEPT};
 use crate::hal::Hal;
 use crate::kernel::{Exit, Kernel};
 use crate::mem::Paddr;
 use crate::vm::AsHeader;
-use silica_abi::{ASPACE_IO, ASPACE_ISOLATED, ASPACE_MIN_BITS, Error, ObjectType, PAGE_BITS, RETYPE_MAX, Rights};
+use silica_abi::{ASPACE_IO, ASPACE_ISOLATED, ASPACE_MIN_BITS, Error, FRAME_CACHED, ObjectType, PAGE_BITS, RETYPE_MAX, Rights};
 
 /// Bytes zeroed between checks for a pending interrupt. Smaller under Miri so
 /// preemption tests hit the pause boundary without zeroing 4 MiB in Miri.
@@ -40,6 +40,11 @@ impl<H: Hal> Kernel<H> {
             return Err(Error::BadArg);
         }
         if count == 0 || count > RETYPE_MAX {
+            return Err(Error::BadArg);
+        }
+        // Only a device's memory has a choice of how it is cached.
+        let cached = ty == ObjectType::Frame && bits & FRAME_CACHED != 0;
+        if cached && ut.flags & FLAG_DEVICE == 0 {
             return Err(Error::BadArg);
         }
         // An address space for devices: one more page than the smallest,
@@ -127,6 +132,10 @@ impl<H: Hal> Kernel<H> {
             }
             if ty == ObjectType::Frame {
                 cap.rights = Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::EXEC.0);
+                if cached {
+                    cap.flags |= FLAG_CACHED;
+                    cap.rights = Rights(Rights::READ.0 | Rights::WRITE.0);
+                }
             }
             let s = self.slot_in(dst, index + i)?;
             self.insert_child(us, s, &cap)?;

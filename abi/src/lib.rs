@@ -360,6 +360,13 @@ pub const IRQ_MSI: u64 = 4;
 /// for linear framebuffers. Refused with `BadArg` on normal RAM, device IO
 /// spaces (`ASPACE_IO`), or executable mappings.
 pub const MAP_WRITE_COMBINE: u64 = 1 << 8;
+/// `Retype` of a Frame, added to the size in bits: memory that a device has
+/// and that the processor may cache (what a GPU shares, say), not registers.
+/// It is mapped cacheable by everyone who is given the frame and cannot be
+/// mapped otherwise, so no two mappings of the same bytes disagree. Only of
+/// device memory (`BadArg`), and without the right to execute. Who makes the
+/// frame vouches for the memory: the driver, which has it from the device.
+pub const FRAME_CACHED: u64 = 1 << 8;
 /// `Retype` of an AddressSpace, added to the size in bits: an address space
 /// for devices. Frames are mapped in it for the devices attached to it
 /// (`DeviceAttach`) to reach by DMA; no thread can run in it.
@@ -460,7 +467,7 @@ impl ObjectType {
     pub fn storage_bits(self, bits: u64) -> Result<u8, Error> {
         match self {
             Self::Untyped if (SLOT_BITS as u64..=UNTYPED_MAX_BITS as u64).contains(&bits) => Ok(bits as u8),
-            Self::Frame if (PAGE_BITS as u64..=UNTYPED_MAX_BITS as u64).contains(&bits) => Ok(bits as u8),
+            Self::Frame if (PAGE_BITS as u64..=UNTYPED_MAX_BITS as u64).contains(&(bits & !FRAME_CACHED)) => Ok(bits as u8),
             Self::CapSpace if (1..=32).contains(&bits) => Ok(bits as u8 + SLOT_BITS),
             Self::AddressSpace if (ASPACE_MIN_BITS as u64..=30).contains(&(bits & !(ASPACE_IO | ASPACE_ISOLATED))) => Ok(bits as u8),
             Self::Thread => Ok(THREAD_BITS),

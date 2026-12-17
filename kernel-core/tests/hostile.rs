@@ -1909,6 +1909,51 @@ fn device_frame_maps_write_combine_and_refuses_exec() {
     assert!(m.k.translate(asp, 0x3000_1000).is_some());
 }
 
+/// A device's memory made cacheable (`FRAME_CACHED`) is so for everyone who
+/// is given it and for no one else: whoever holds a frame cannot choose, so
+/// no two mappings of the same bytes disagree. Nothing but device memory is
+/// made so, it holds no code, and the kernel keeps nothing of its own in it.
+#[test]
+fn device_memory_is_cacheable_only_as_its_frame_was_made() {
+    const CACHED: u64 = 1 << 8;
+    let (wc, uc) = (0x08, 0x10);
+    let m = Machine::with_device(16, 0xE000_0000);
+    let (ut, _) = m.big_untyped();
+    let (dev, _) = m.untyped().into_iter().find(|(_, d)| d.kind == KIND_DEVICE).expect("device untyped");
+    let (r, rw) = (Rights::READ.0 as u64, (Rights::READ.0 | Rights::WRITE.0) as u64);
+    let rx = r | Rights::EXEC.0 as u64;
+    let asp = m.cap(SLOT_ASPACE).unwrap().obj;
+    let cache = |va: u64| m.leaf(asp, va) & (wc | uc);
+    // Not of ordinary memory, nor of what is no frame.
+    assert_eq!(m.err(S::Retype, [ut, T::Frame as u64, 12 | CACHED, SLOT_CAPSPACE, FREE, 1]), Error::BadArg);
+    assert_eq!(m.err(S::Retype, [dev, T::Untyped as u64, 13 | CACHED, SLOT_CAPSPACE, FREE, 1]), Error::BadArg);
+    // Not with a bit nothing is meant by, nor of a size no frame has.
+    assert_eq!(m.err(S::Retype, [dev, T::Frame as u64, 12 | CACHED | 1 << 9, SLOT_CAPSPACE, FREE, 1]), Error::BadArg);
+    assert_eq!(m.err(S::Retype, [dev, T::Frame as u64, 11 | CACHED, SLOT_CAPSPACE, FREE, 1]), Error::BadArg);
+
+    m.retype(dev, T::Frame, 12 | CACHED, FREE, 1);
+    m.retype(dev, T::Frame, 12, FREE + 1, 1);
+    // A copy given to somebody else, with less.
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 2, FREE, r, 0, 0]);
+    m.ok(S::Map, [SLOT_ASPACE, FREE, 0x3000_0000, rw, 0, 0]);
+    m.ok(S::Map, [SLOT_ASPACE, FREE + 1, 0x3000_1000, rw, 0, 0]);
+    m.ok(S::Map, [SLOT_ASPACE, FREE + 2, 0x3000_2000, r, 0, 0]);
+    assert_eq!([cache(0x3000_0000), cache(0x3000_1000), cache(0x3000_2000)], [0, uc, 0], "only the frame made so, however it is held");
+    // It cannot be mapped otherwise, nor run.
+    m.ok(S::Unmap, [FREE + 2, 0, 0, 0, 0, 0]);
+    assert_eq!(m.err(S::Map, [SLOT_ASPACE, FREE + 2, 0x3000_2000, r | silica_abi::MAP_WRITE_COMBINE, 0, 0]), Error::BadArg);
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 3, FREE, Rights::ALL.0 as u64, 0, 0]);
+    assert_eq!(m.err(S::Map, [SLOT_ASPACE, FREE + 3, 0x3000_3000, rx, 0, 0]), Error::NoRights);
+    // No thread's messages are in it: what the device writes is not the kernel's to read.
+    m.retype(ut, T::Thread, 0, FREE + 4, 1);
+    assert_eq!(m.err(S::ThreadConfigure, [FREE + 4, SLOT_CAPSPACE, SLOT_ASPACE, KEEP, FREE, 0]), Error::BadArg);
+    // The same bytes are made otherwise only when nothing of them is left.
+    m.ok(S::CapRevoke, [dev, 0, 0, 0, 0, 0]);
+    m.retype(dev, T::Frame, 12, FREE, 1);
+    m.ok(S::Map, [SLOT_ASPACE, FREE, 0x3000_0000, rw, 0, 0]);
+    assert_eq!(cache(0x3000_0000), uc);
+}
+
 /// Mapping a frame with `Rights::EXEC` in a CPU address space must invoke
 /// `Hal::sync_icache` (for W^X JIT / dynamic loader coherence on non-coherent
 /// instruction caches such as AArch64), while `RW`-only and IO mappings must not.
