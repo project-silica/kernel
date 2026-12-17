@@ -711,6 +711,66 @@ fn a_fault_reply_can_map_the_missing_page_and_resume_in_one_call() {
     assert_eq!(m.err(S::ReplyRecv, [0; 6]), Error::NoCaller);
 }
 
+#[test]
+fn a_fault_reply_can_have_the_thread_go_on_elsewhere() {
+    let m = Machine::new(16);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Endpoint, 0, FREE, 1);
+    let t = m.spawn(ut, FREE + 1);
+    m.ok(S::ThreadConfigure, [FREE + 1, KEEP, KEEP, FREE, KEEP, 0]);
+    let regs = |m: &Machine| m.k.regs(t).iter().map(|r| r.get()).collect::<Vec<_>>();
+    let fault = |m: &Machine| {
+        while m.k.current() != t {
+            m.sys(S::Yield, [0; 6]);
+        }
+        for (i, r) in m.k.regs(t).iter().enumerate() {
+            r.set(0x1000 + i as u64);
+        }
+        m.k.fault(Fault::Instruction, 6, 0);
+        m.k.schedule();
+        m.ok(S::Recv, [FREE, 0, 0, 0, 0, 0]);
+        regs(m)
+    };
+    let was = fault(&m);
+    // Whoever answers is told where the thread's frames begin.
+    m.ok(S::Inspect, [FREE + 1, 0, 0, 0, 0, 0]);
+    assert_eq!([2, 3, 5].map(|i| m.arg(m.root, i)), [TestHal::IP, TestHal::SP, TestHal::FP].map(|r| was[r]));
+    // No program goes on where no program may run: nothing happens, and the
+    // fault still waits for its answer.
+    for nowhere in [TestHal::USER_TOP, 0x0000_8000_0000_0000, 0xFFFF_8000_0000_0000, u64::MAX] {
+        assert_eq!(m.err(S::ReplyRecv, [0, 0, silica_abi::FAULT_CONTINUE, nowhere, 0, 0]), Error::BadArg);
+        assert_eq!(m.k.thread_view(t).state, REPLY);
+        assert_eq!(m.k.thread_view(m.root).caller, t);
+        assert_eq!(regs(&m), was);
+    }
+    // It goes on there with everything else as it was.
+    m.ok(S::ReplyRecv, [0, 0, silica_abi::FAULT_CONTINUE, 0x7654_3210, 0xBAD, 0xBAD]);
+    assert_eq!(m.k.thread_view(t).state, RUNNABLE);
+    let mut want = was;
+    want[TestHal::IP] = 0x7654_3210;
+    assert_eq!(regs(&m), want);
+    // So does the answer that waits for the next fault at once.
+    let mut want = fault(&m);
+    assert!(m.sys(S::ReplyRecv, [FREE, 0, silica_abi::FAULT_CONTINUE, 0x1000, 0, 0]).blocked);
+    want[TestHal::IP] = 0x1000;
+    assert_eq!(regs(&m), want);
+}
+
+#[test]
+fn an_answer_to_a_call_is_never_taken_for_one_to_a_fault() {
+    let m = Machine::new(16);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Endpoint, 0, FREE, 1);
+    let t = m.spawn(ut, FREE + 1);
+    m.sys_as(t, S::Call, [FREE, MsgInfo::new(7, 0).0, 0, 0, 0, 0]);
+    m.ok(S::Recv, [FREE, 0, 0, 0, 0, 0]);
+    let ip = m.k.regs(t)[TestHal::IP].get();
+    m.ok(S::ReplyRecv, [0, MsgInfo::new(0, 2).0, silica_abi::FAULT_CONTINUE, 0x7654_3210, 0, 0]);
+    assert_eq!(m.k.thread_view(t).state, RUNNABLE);
+    assert_eq!(m.k.regs(t)[TestHal::IP].get(), ip);
+    assert_eq!([m.arg(t, 2), m.arg(t, 3)], [silica_abi::FAULT_CONTINUE, 0x7654_3210]);
+}
+
 // ---- more than one processor ------------------------------------------------
 //
 // The host machine's processors take turns (`Machine::on`), so these tests

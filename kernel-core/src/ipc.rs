@@ -4,7 +4,7 @@ use crate::hal::Hal;
 use crate::kernel::{Exit, Kernel};
 use crate::mem::Paddr;
 use crate::thread::{INACTIVE, IPC_CALL, IPC_FAULT, IPC_GRANT, IPC_PARKED, RECEIVING, REPLY, SENDING};
-use silica_abi::{Error, FAULT_LABEL, FAULT_MAP, FAULT_RESUME, Fault, LISTEN_SHIFT, MsgInfo, ObjectType, Rights};
+use silica_abi::{Error, FAULT_CONTINUE, FAULT_LABEL, FAULT_MAP, FAULT_RESUME, Fault, LISTEN_SHIFT, MsgInfo, ObjectType, Rights};
 
 const SENDERS: u64 = 1;
 pub(crate) const RECEIVERS: u64 = 2;
@@ -599,8 +599,10 @@ impl<H: Hal> Kernel<H> {
     /// The answer to a fault can carry the cure: with word 0 `FAULT_MAP` the
     /// kernel maps a frame (words 1 to 3: address space, frame, address with
     /// rights in its low bits; capabilities of the answering thread) and
-    /// then resumes the thread. If the mapping fails the error goes to the
-    /// answering thread and the call stays unanswered.
+    /// then resumes the thread; with `FAULT_CONTINUE` the thread goes on at
+    /// the instruction pointer in word 1. If the mapping fails, or no program
+    /// may run there, the error goes to the answering thread and the call
+    /// stays unanswered.
     fn answer(&self, t: Paddr, c: Paddr) -> Result<(), Error> {
         let th = self.thread(t);
         let ct = self.thread(c);
@@ -611,12 +613,18 @@ impl<H: Hal> Kernel<H> {
             let (fs, _) = self.ccap(t, word(2), ObjectType::Frame, Rights::NONE)?;
             self.map(asp.obj, fs, word(3) & !0xFFF, Rights(word(3) as u8 & 0xF))?;
         }
+        if fault && word(0) == FAULT_CONTINUE {
+            if !H::user_ip_ok(word(1)) {
+                return Err(Error::BadArg);
+            }
+            ct.regs[H::IP].set(word(1));
+        }
         // Off the endpoint's list of calls in progress and off the thread
         // or notification the answer was owed by.
         self.unanswer(c);
         ct.ipc_flags.set(0);
         if fault {
-            if word(0) == FAULT_RESUME || word(0) == FAULT_MAP {
+            if matches!(word(0), FAULT_RESUME | FAULT_MAP | FAULT_CONTINUE) {
                 self.make_runnable(c);
             } else {
                 ct.blocked_on.set(0);

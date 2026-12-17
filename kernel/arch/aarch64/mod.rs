@@ -768,6 +768,7 @@ const NG: u64 = 1 << 11;
 impl Hal for Arm {
     const IP: usize = cpu::REG_PC;
     const SP: usize = cpu::REG_SP;
+    const FP: usize = 29;
     const FLAGS: usize = cpu::REG_SPSR;
     const SYS: usize = 8;
     const BY_SYSCALL: usize = cpu::REG_BY_SVC;

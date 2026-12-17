@@ -34,6 +34,7 @@ const REG_RAX: usize = 0;
 const REG_RDX: usize = 3;
 const REG_RSI: usize = 4;
 const REG_RDI: usize = 5;
+const REG_RBP: usize = 6;
 const REG_R8: usize = 7;
 const REG_R9: usize = 8;
 const REG_R10: usize = 9;
@@ -158,6 +159,7 @@ pub fn kernel() -> &'static Kernel<X86> {
 impl Hal for X86 {
     const IP: usize = REG_RIP;
     const SP: usize = REG_RSP;
+    const FP: usize = REG_RBP;
     const FLAGS: usize = REG_RFLAGS;
     const SYS: usize = REG_RAX;
     const BY_SYSCALL: usize = REG_BY_SYSCALL;

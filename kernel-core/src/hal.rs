@@ -40,6 +40,8 @@ pub trait Hal {
     const IP: usize;
     /// Frame index of the stack pointer.
     const SP: usize;
+    /// Frame index of the frame pointer, which the calling convention keeps.
+    const FP: usize;
     /// Frame index of the flags register.
     const FLAGS: usize;
     /// Frame index of the syscall number, and of the status on return.

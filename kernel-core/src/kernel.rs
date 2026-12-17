@@ -998,7 +998,14 @@ impl<H: Hal> Kernel<H> {
                 let thread = |obj: Paddr| {
                     let th = self.thread(obj);
                     // What it waits on, by identity (`ident.rs`).
-                    [th.state.get(), th.cpu.get(), th.regs[H::IP].get(), th.regs[H::SP].get(), self.identity(th.blocked_on.get()), 0]
+                    [
+                        th.state.get(),
+                        th.cpu.get(),
+                        th.regs[H::IP].get(),
+                        th.regs[H::SP].get(),
+                        self.identity(th.blocked_on.get()),
+                        th.regs[H::FP].get(),
+                    ]
                 };
                 let isolated = |c: &crate::cap::Cap| {
                     let yes = c.ty == ObjectType::AddressSpace && c.flags & crate::cap::FLAG_ISOLATED != 0;

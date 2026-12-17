@@ -46,10 +46,10 @@ use silica_abi::NONBLOCK;
 pub use silica_abi::Syscall;
 pub use silica_abi::root;
 pub use silica_abi::{
-    ASPACE_IO, ASPACE_ISOLATED, Error, FAULT_FETCH, FAULT_LABEL, FAULT_MAP, FAULT_PRESENT, FAULT_RESUME, FAULT_WRITE, FRAME_CACHED, Fault,
-    IPC_BUFFER_BITS, IRQ_ACTIVE_LOW, IRQ_LEVEL, IRQ_LINES, IRQ_MSI, KEEP, LARGE_BITS, LISTEN_SHIFT, MsgInfo, ObjectType, PAGE_BITS, Rights,
-    SAME, SCHED_DEADLINE, SCHED_DEFAULT_WEIGHT, SCHED_FAIR, SCHED_MAX_WEIGHT, THREAD_INACTIVE, THREAD_RECEIVING, THREAD_REPLY,
-    THREAD_RUNNABLE, THREAD_SENDING,
+    ASPACE_IO, ASPACE_ISOLATED, Error, FAULT_CONTINUE, FAULT_FETCH, FAULT_LABEL, FAULT_MAP, FAULT_PRESENT, FAULT_RESUME, FAULT_WRITE,
+    FRAME_CACHED, Fault, IPC_BUFFER_BITS, IRQ_ACTIVE_LOW, IRQ_LEVEL, IRQ_LINES, IRQ_MSI, KEEP, LARGE_BITS, LISTEN_SHIFT, MsgInfo,
+    ObjectType, PAGE_BITS, Rights, SAME, SCHED_DEADLINE, SCHED_DEFAULT_WEIGHT, SCHED_FAIR, SCHED_MAX_WEIGHT, THREAD_INACTIVE,
+    THREAD_RECEIVING, THREAD_REPLY, THREAD_RUNNABLE, THREAD_SENDING,
 };
 
 /// Platform API level (`spec/CI_RELEASE.md` section 7).
@@ -261,6 +261,18 @@ pub fn fault_map_recv(from: Cap, aspace: Cap, frame: Cap, vaddr: usize, rights: 
 pub fn fault_map(aspace: Cap, frame: Cap, vaddr: usize, rights: Rights) -> Result<()> {
     let at = (vaddr as u64 & !0xFFF) | rights.0 as u64;
     sys(Syscall::ReplyRecv, [0, MsgInfo::new(0, 4).0, FAULT_MAP, aspace.0, frame.0, at]).map(|_| ())
+}
+
+/// The answer to a fault that has the thread go on at `ip`, its other
+/// registers as they were. `BadArg`, with the fault still unanswered, for an
+/// address no program may run at.
+///
+/// # Safety
+/// `ip` must be code in the thread's address space that expects the thread's
+/// registers as the fault left them.
+#[allow(unsafe_code)]
+pub unsafe fn fault_continue(ip: u64) -> Result<()> {
+    sys(Syscall::ReplyRecv, [0, MsgInfo::new(0, 2).0, FAULT_CONTINUE, ip, 0, 0]).map(|_| ())
 }
 
 /// Let another runnable thread use the processor.
@@ -603,6 +615,8 @@ pub struct ThreadInfo {
     pub ip: u64,
     /// See `ip`.
     pub sp: u64,
+    /// Its frame pointer, where a walk of its stack begins. See `ip`.
+    pub fp: u64,
     /// The identity (as in [`SlotInfo::object`]) of what it waits on, or 0.
     pub waits_on: u64,
 }
@@ -640,7 +654,7 @@ pub struct IrqInfo {
 /// The state of `thread`.
 pub fn inspect_thread(thread: Cap) -> Result<ThreadInfo> {
     let r = sys(Syscall::Inspect, [thread.0, 0, 0, 0, 0, 0])?;
-    Ok(ThreadInfo { state: r[0], cpu: r[1] as usize, ip: r[2], sp: r[3], waits_on: r[4] })
+    Ok(ThreadInfo { state: r[0], cpu: r[1] as usize, ip: r[2], sp: r[3], fp: r[5], waits_on: r[4] })
 }
 
 /// Make `sc` one fair share of processor `cpu`: among the fair contexts
@@ -703,7 +717,7 @@ pub fn inspect_sched(sc: Cap) -> Result<SchedInfo> {
 /// (another program's, say), without copying it.
 pub fn inspect_thread_in(space: Cap, index: u64) -> Result<ThreadInfo> {
     let r = sys(Syscall::Inspect, [space.0, index, 1, 0, 0, 0])?;
-    Ok(ThreadInfo { state: r[0], cpu: r[1] as usize, ip: r[2], sp: r[3], waits_on: r[4] })
+    Ok(ThreadInfo { state: r[0], cpu: r[1] as usize, ip: r[2], sp: r[3], fp: r[5], waits_on: r[4] })
 }
 
 /// The monotonic clock: converts the processor's timestamp counter with the

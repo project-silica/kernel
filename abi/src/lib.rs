@@ -165,7 +165,7 @@ pub enum Syscall {
     /// (`INSPECT_DERIVED`).
     /// `a0` a Thread and `a1` 0: returns `a0` state (the `THREAD_` values),
     /// `a1` processor, `a2` instruction pointer, `a3` stack pointer, `a4`
-    /// the identity of what it waits on.
+    /// the identity of what it waits on, `a5` frame pointer.
     /// `a0` a device-identity capability and `a1` a Frame, on a machine
     /// that cannot confine DMA (`RootInfo::dma_top` is 0): returns `a0` the
     /// frame's physical address, which is the address a device reaches it
@@ -727,7 +727,7 @@ pub const IPC_CAP_MINT: u64 = 3;
 /// [`FAULT_FETCH`]; the same on every architecture), for other faults the
 /// architecture's own detail (x86_64: vector in word 1, error code here;
 /// aarch64: the exception syndrome here), 3 stack pointer. Replying resumes the thread
-/// when reply word 0 is [`FAULT_RESUME`] or [`FAULT_MAP`]; otherwise it stays
+/// when reply word 0 is [`FAULT_RESUME`], [`FAULT_MAP`] or [`FAULT_CONTINUE`]; otherwise it stays
 /// suspended.
 pub const FAULT_LABEL: u64 = 0xFFFF_0000_0000;
 
@@ -760,3 +760,10 @@ pub const FAULT_RESUME: u64 = 1;
 /// `FAULT_RESUME` reply does; if the mapping fails, the reply fails with
 /// that error and the fault stays unanswered.
 pub const FAULT_MAP: u64 = 2;
+/// Reply word 0 that resumes the faulted thread at the instruction pointer in
+/// word 1, its other registers as they were; `BadArg`, with the fault still
+/// unanswered, for one no program may run at. How a program that answers for
+/// its own threads takes one out of code that was expected to fault (a
+/// compiled WebAssembly access out of bounds): `Inspect` of the thread says
+/// where its stack and frames are.
+pub const FAULT_CONTINUE: u64 = 3;

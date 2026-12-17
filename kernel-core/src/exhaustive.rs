@@ -55,6 +55,7 @@ struct Hal0;
 impl Hal for Hal0 {
     const IP: usize = 0;
     const SP: usize = 1;
+    const FP: usize = 11;
     const FLAGS: usize = 2;
     const SYS: usize = 3;
     const ARG: [usize; 6] = [4, 5, 6, 7, 8, 9];
