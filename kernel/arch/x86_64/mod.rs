@@ -468,8 +468,7 @@ impl Hal for X86 {
     }
 
     fn now(&self) -> u64 {
-        let ticks = rdtsc().wrapping_sub(self.tsc0.get());
-        ((ticks as u128 * self.ns_per_tick.get() as u128) >> 32) as u64
+        self.ns_at(rdtsc())
     }
 
     fn set_timer(&self, deadline: u64) {
@@ -530,8 +529,11 @@ impl Hal for X86 {
         }
     }
 
-    fn timer_armed(&self) -> bool {
-        percpu().deadline.get() != u64::MAX
+    fn timer_at(&self) -> u64 {
+        match percpu().deadline.get() {
+            u64::MAX => u64::MAX,
+            tsc => self.ns_at(tsc),
+        }
     }
 
     fn idle(&self, until: u64, words: Option<&[kernel_core::hal::Watched]>) -> bool {
@@ -923,6 +925,13 @@ unsafe impl Sync for InitState {}
 static INIT_STATE: InitState = InitState(core::cell::UnsafeCell::new([0; 4096 - FPU_OFFSET]));
 
 impl X86 {
+    /// The monotonic time of TSC value `tsc`.
+    #[inline(always)]
+    fn ns_at(&self, tsc: u64) -> u64 {
+        let ticks = tsc.wrapping_sub(self.tsc0.get());
+        ((ticks as u128 * self.ns_per_tick.get() as u128) >> 32) as u64
+    }
+
     /// The TSC value of monotonic time `deadline` (`u64::MAX`: none), as
     /// the deadline timer takes it: 0 disarms, so tick 0 becomes tick 1.
     fn tsc_at(&self, deadline: u64) -> u64 {

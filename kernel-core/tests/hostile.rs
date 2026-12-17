@@ -2024,3 +2024,57 @@ fn unmap_range_handles_straddling_large_frames_and_sparse_ranges() {
     // Sentinel at 512 GiB + 4 KiB remains intact.
     assert!(m.k.translate(asp, 0x80_0000_1000).is_some());
 }
+
+/// A device's word ends an idle wait before its time limit, while the timer
+/// still stands at the far deadline of another thread. The processor must
+/// know what its timer is really set to: before, it took it to stand at the
+/// time limit of the wait, which was never set, so it set none for the turn
+/// of the next thread. The one running kept the processor until the far
+/// deadline, 70 s here: a browser's thread spinning for a lock did, and the
+/// thread holding the lock waited for a turn.
+#[test]
+fn an_idle_wait_ended_by_a_device_leaves_the_next_turns_timer_to_be_set() {
+    use silica_abi::IRQ_MSI;
+    let m = Machine::new(HOSTILE_MIB);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Notification, 0, FREE, 2);
+    m.retype(ut, T::Frame, 12, FREE + 2, 1);
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 3, SLOT_DEVICES, 15, 0x18 | 0x19 << 32, 0]);
+    let (device, other, frame) = (FREE, FREE + 1, FREE + 2);
+    let word = m.cap(frame).unwrap().obj + 8;
+    let set = |v: u32| m.k.phys.write_val(word, &v);
+    m.ok(S::IrqBind, [SLOT_IRQS, 70, device, IRQ_MSI, FREE + 3, 0x18]);
+    set(1);
+    m.ok(S::IrqWatch, [SLOT_IRQS, 70, frame, 8, 0xFFFF, 0]);
+    let t = m.spawn(ut, FREE + 4);
+    // The turns' timer of the two threads fires and is gone.
+    let far = m.k.hal.now.get() + 70_000_000_000;
+    assert!(m.sys_as(t, S::Recv, [other, far, 0, 0, 0, 0]).blocked);
+    m.k.hal.now.set(m.k.hal.timer());
+    m.k.hal.armed[0].set(false);
+    m.tick();
+    assert_eq!(m.k.hal.timer(), far, "the only thing to wait for");
+    // Idle for 1 ms at most; the device is there sooner.
+    let near = m.k.hal.now.get() + 1_000_000;
+    set(2);
+    assert!(m.sys(S::Recv, [device, near, 0, 0, 0, 0]).blocked);
+    m.idle();
+    assert_eq!((m.status(m.root), m.k.hal.watch_wakes.get()), (0, 1));
+    // 2 ms later the other thread has something to do.
+    m.k.hal.now.set(near + 1_000_000);
+    m.ok(S::Send, [other, 0, 0, 0, 0, 0]);
+    let waits = if m.k.current() == m.root { t } else { m.root };
+    assert_eq!((m.k.thread_view(t).state, m.k.thread_view(m.root).state), (RUNNABLE, RUNNABLE));
+    // The timer may fire before the turn is over, and is then set again.
+    while m.k.current() != waits {
+        let timer = m.k.hal.timer_at();
+        assert!(
+            timer < near + 11_000_000,
+            "the turn of the waiting thread has not come, and the timer is set to {} s later",
+            (timer - near) / 1_000_000_000
+        );
+        m.k.hal.now.set(m.k.hal.now.get().max(timer));
+        m.k.hal.armed[0].set(false);
+        m.tick();
+    }
+}

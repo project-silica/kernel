@@ -247,8 +247,9 @@ pub trait Hal {
     fn watch_active(&self) -> bool {
         crate::sched::IDLE_WATCH_NS != 0
     }
-    /// Whether this processor's timer is still armed: set and not yet fired.
-    fn timer_armed(&self) -> bool;
+    /// When this processor's timer fires, as it is set now (`u64::MAX`: it
+    /// is not, or it has fired). Never later than it does.
+    fn timer_at(&self) -> u64;
     /// Route interrupt line `line` to processor `cpu`, with the given
     /// trigger and polarity, and let it interrupt. `false` when the machine
     /// has no such line.

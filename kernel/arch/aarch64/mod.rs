@@ -664,6 +664,13 @@ pub(super) fn counter_frequency() -> u64 {
 }
 
 impl Arm {
+    /// The monotonic time of counter value `count`.
+    #[inline(always)]
+    fn ns_at(&self, count: u64) -> u64 {
+        let ticks = count.wrapping_sub(self.count0.get());
+        ((ticks as u128 * self.ns_per_tick.get() as u128) >> 32) as u64
+    }
+
     /// The counter value of monotonic time `deadline`.
     fn count_at(&self, deadline: u64) -> u64 {
         let ticks = (deadline as u128 * self.ticks_per_ns.get() as u128) >> 32;
@@ -898,8 +905,7 @@ impl Hal for Arm {
     }
 
     fn now(&self) -> u64 {
-        let ticks = counter().wrapping_sub(self.count0.get());
-        ((ticks as u128 * self.ns_per_tick.get() as u128) >> 32) as u64
+        self.ns_at(counter())
     }
 
     fn set_timer(&self, deadline: u64) {
@@ -939,8 +945,11 @@ impl Hal for Arm {
         }
     }
 
-    fn timer_armed(&self) -> bool {
-        percpu().deadline.get() != u64::MAX
+    fn timer_at(&self) -> u64 {
+        match percpu().deadline.get() {
+            u64::MAX => u64::MAX,
+            count => self.ns_at(count),
+        }
     }
 
     fn idle(&self, until: u64, words: Option<&[kernel_core::hal::Watched]>) -> bool {

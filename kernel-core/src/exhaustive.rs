@@ -109,8 +109,8 @@ impl Hal for Hal0 {
     fn idle(&self, _: u64, _: Option<&[crate::hal::Watched]>) -> bool {
         true
     }
-    fn timer_armed(&self) -> bool {
-        false
+    fn timer_at(&self) -> u64 {
+        u64::MAX
     }
     fn irq_route(&self, _: usize, _: usize, _: bool, _: bool) -> bool {
         false

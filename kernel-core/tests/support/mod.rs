@@ -303,8 +303,9 @@ impl Hal for TestHal {
         self.now.set(self.now.get().max(self.timers[c].get()));
         true
     }
-    fn timer_armed(&self) -> bool {
-        self.armed[self.cpu.get()].get()
+    fn timer_at(&self) -> u64 {
+        let c = self.cpu.get();
+        if self.armed[c].get() { self.timers[c].get() } else { u64::MAX }
     }
     fn irq_route(&self, line: usize, cpu: usize, level: bool, active_low: bool) -> bool {
         self.irq_log.borrow_mut().push(format!("route {line} cpu{cpu} level={level} low={active_low}"));
