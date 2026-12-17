@@ -1176,9 +1176,60 @@ extern "C" fn read_for_ever(arg: u64) -> ! {
     }
 }
 
-/// Unmapping a page takes it away from a thread using it on another processor at once.
+extern "C" fn check_tp_across_shootdown(arg: u64) -> ! {
+    let want = arg as usize;
+    // SAFETY: `want` is a valid canonical user address (this thread's stack local);
+    // the thread has not switched out yet, so its saved FS_BASE in the kernel frame
+    // is still 0 until the first real switch.
+    unsafe { libsys::block::set(want) };
+    SHARED[0].store(1, SeqCst);
+    while SHARED[1].load(SeqCst) == 0 {
+        let got = libsys::block::thread_pointer();
+        if got != want {
+            SHARED[2].store(got as u64, SeqCst);
+            SHARED[0].store(2, SeqCst);
+            loop {
+                yield_now();
+            }
+        }
+    }
+    SHARED[0].store(3, SeqCst);
+    loop {
+        yield_now();
+    }
+}
+
+/// Unmapping a page takes it away from a thread using it on another processor at once,
+/// and a full TLB shootdown (`> 16` pages -> `tlb_reset` + `forget_root`) preserves the
+/// running thread's user-set thread pointer (`FS_BASE` / `TPIDR_EL0`).
 fn t_smp_shootdown() -> T {
     need_cpus(2)?;
+    // Part 1: verify a >16-page unmap (`tlb_reset` + `forget_root`, where the other
+    // processor re-enters `switch_thread` with `from == to`) does not clobber a
+    // thread's live thread pointer (`FS_BASE` on x86_64).
+    let big = new(ObjectType::Frame, 17);
+    let big_at = region(1 << 17);
+    map(ASPACE, big, big_at, RW).map_err(|_| "map big")?;
+    let mut marker: u64 = 0x51_1C_A7_5B;
+    let want_tp = (&raw mut marker) as usize;
+    SHARED[0].store(0, SeqCst);
+    SHARED[1].store(0, SeqCst);
+    SHARED[2].store(u64::MAX, SeqCst);
+    let ep_tp = new(ObjectType::Endpoint, 0);
+    let (t_tp, _) = spawn_on(1, check_tp_across_shootdown, want_tp as u64, ep_tp);
+    wait_for(&SHARED[0], 1)?;
+    // SAFETY: `big` is mapped solely to trigger a >16-page shootdown on CPU 1.
+    unsafe { unmap(big) }.map_err(|_| "unmap big")?;
+    let until = CLOCK.now() + 20_000_000;
+    while CLOCK.now() < until && SHARED[0].load(SeqCst) == 1 {}
+    let state = SHARED[0].load(SeqCst);
+    SHARED[1].store(1, SeqCst);
+    // SAFETY: `t_tp` is finished with the test.
+    unsafe { cap_delete(t_tp) }.map_err(|_| "delete t_tp")?;
+    if state == 2 {
+        return Err("full TLB shootdown clobbered thread pointer (FS_BASE)");
+    }
+
     let (frame, at) = memory();
     // SAFETY: just mapped read-write.
     unsafe { core::ptr::write_volatile(at as *mut u64, 0xC0FFEE) };

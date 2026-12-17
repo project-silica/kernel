@@ -327,106 +327,115 @@ impl Hal for X86 {
     // --kvm --bench ctx put 47% of the switch in this function's own frame).
     #[inline(always)]
     fn switch_thread(&self, phys: &Phys, from: Paddr, to: Paddr, root: Paddr) {
-        let kind = self.xsave_kind.get();
-        let to_regs = kernel().regs(to);
-        // The writes below cannot fault: a frame's FS and GS bases are only
-        // ever what this function read from the processor or the zero
-        // ThreadStart writes, and no system call or message writes them.
-        // The processor reads back only values its own writes accept
-        // (user mode's WRFSBASE faults on any other, by the same rule of
-        // what is canonical, 48 or 57 bits, that the kernel's WRFSBASE and
-        // WRMSR apply). Making them 48-bit canonical here cost every switch
-        // eight instructions for a case that cannot arise, and on a
-        // processor with 5-level paging zeroed bases user mode had set.
-        let (fs, gs) = (to_regs[REG_FS_BASE].get(), to_regs[REG_GS_BASE].get());
-        // Extended state. A thread that entered the kernel by a system call
-        // has no vector or x87 data to keep: the ABI says a system call
-        // clobbers them, as a function call does. Only its control words are
-        // saved, and when it resumes the registers are cleared so it cannot
-        // see another thread's data. A thread that was interrupted or took a
-        // fault gets a full save and restore.
-        //
-        // SAFETY: `from` and `to` are live Thread objects (4 KiB, so the save
-        // area at FPU_OFFSET is 64-byte aligned and large enough: checked
-        // against CPUID at boot, as were the instructions used here). While
-        // in the kernel the user's GS base is the inactive one, reached by
-        // SWAPGS; interrupts are off, so nothing runs between the two swaps.
-        unsafe {
-            // The control words the processor holds now (the outgoing
-            // thread's): a thread that resumes from a system call gets its
-            // own loaded only where they differ, and they rarely do.
-            let mut hw = [0u32; 2];
-            asm!("stmxcsr [{p}]", "fnstcw [{p} + 4]", p = in(reg) hw.as_mut_ptr(), options(nostack));
-            if from != 0 {
-                let regs = kernel().regs(from);
-                if regs[REG_BY_SYSCALL].get() != 0 {
-                    regs[REG_FPCTL].set(hw[0] as u64 | (hw[1] as u64) << 32);
-                } else {
-                    let area = phys.ptr(from + FPU_OFFSET as u64);
-                    match kind {
-                        2 => asm!("xsaves64 [{}]", in(reg) area, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)),
-                        1 => asm!("xsaveopt64 [{}]", in(reg) area, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)),
-                        _ => asm!("xsave64 [{}]", in(reg) area, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)),
+        // When `from == to` (e.g. after `forget_root` / `tlb_reset` while the
+        // same thread stays loaded on this processor), the thread's FPU state,
+        // `FS_BASE`, `GS_BASE`, and `PerCpu::regs` are already live in hardware;
+        // reading `to_regs[REG_FS_BASE]` before saving would clobber live
+        // user-written `FS_BASE`/`GS_BASE` with the stale frame value (0 on a
+        // thread that has not switched out yet). Only `CR3` needs reloading.
+        if from != to {
+            let kind = self.xsave_kind.get();
+            let to_regs = kernel().regs(to);
+            // The writes below cannot fault: a frame's FS and GS bases are only
+            // ever what this function read from the processor or the zero
+            // ThreadStart writes, and no system call or message writes them.
+            // The processor reads back only values its own writes accept
+            // (user mode's WRFSBASE faults on any other, by the same rule of
+            // what is canonical, 48 or 57 bits, that the kernel's WRFSBASE and
+            // WRMSR apply). Making them 48-bit canonical here cost every switch
+            // eight instructions for a case that cannot arise, and on a
+            // processor with 5-level paging zeroed bases user mode had set.
+            let (fs, gs) = (to_regs[REG_FS_BASE].get(), to_regs[REG_GS_BASE].get());
+            // Extended state. A thread that entered the kernel by a system call
+            // has no vector or x87 data to keep: the ABI says a system call
+            // clobbers them, as a function call does. Only its control words are
+            // saved, and when it resumes the registers are cleared so it cannot
+            // see another thread's data. A thread that was interrupted or took a
+            // fault gets a full save and restore.
+            //
+            // SAFETY: `from` and `to` are live Thread objects (4 KiB, so the save
+            // area at FPU_OFFSET is 64-byte aligned and large enough: checked
+            // against CPUID at boot, as were the instructions used here). While
+            // in the kernel the user's GS base is the inactive one, reached by
+            // SWAPGS; interrupts are off, so nothing runs between the two swaps.
+            unsafe {
+                // The control words the processor holds now (the outgoing
+                // thread's): a thread that resumes from a system call gets its
+                // own loaded only where they differ, and they rarely do.
+                let mut hw = [0u32; 2];
+                asm!("stmxcsr [{p}]", "fnstcw [{p} + 4]", p = in(reg) hw.as_mut_ptr(), options(nostack));
+                if from != 0 {
+                    let regs = kernel().regs(from);
+                    if regs[REG_BY_SYSCALL].get() != 0 {
+                        regs[REG_FPCTL].set(hw[0] as u64 | (hw[1] as u64) << 32);
+                    } else {
+                        let area = phys.ptr(from + FPU_OFFSET as u64);
+                        match kind {
+                            2 => asm!("xsaves64 [{}]", in(reg) area, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)),
+                            1 => asm!("xsaveopt64 [{}]", in(reg) area, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)),
+                            _ => asm!("xsave64 [{}]", in(reg) area, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)),
+                        }
                     }
                 }
-            }
-            if to_regs[REG_BY_SYSCALL].get() != 0 {
-                let ctl = to_regs[REG_FPCTL].get();
-                let ctl = [ctl as u32, (ctl >> 32) as u32];
-                if self.xcr0.get() != 0b111 || !self.xgetbv1.get() {
-                    // Other than exactly x87, SSE and AVX is enabled (more,
-                    // or no AVX, without which VZEROALL is undefined), or
-                    // the processor cannot say what is in use: restore the
-                    // initial image.
-                    self.restore(INIT_STATE.0.get().cast());
-                    hw = [MXCSR_DEFAULT, FCW_DEFAULT];
+                if to_regs[REG_BY_SYSCALL].get() != 0 {
+                    let ctl = to_regs[REG_FPCTL].get();
+                    let ctl = [ctl as u32, (ctl >> 32) as u32];
+                    if self.xcr0.get() != 0b111 || !self.xgetbv1.get() {
+                        // Other than exactly x87, SSE and AVX is enabled (more,
+                        // or no AVX, without which VZEROALL is undefined), or
+                        // the processor cannot say what is in use: restore the
+                        // initial image.
+                        self.restore(INIT_STATE.0.get().cast());
+                        hw = [MXCSR_DEFAULT, FCW_DEFAULT];
+                    } else {
+                        // VZEROALL clears every SSE and AVX register (MXCSR is
+                        // kept). x87 is reset only when XINUSE says it holds
+                        // anything, and FNINIT sets its control word to the default.
+                        let x87: u32;
+                        asm!(
+                            "vzeroall", "mov ecx, 1", "xgetbv", "and eax, 1", "jz 2f", "fninit", "2:",
+                            out("eax") x87, out("ecx") _, out("edx") _, options(nostack, nomem),
+                        );
+                        if x87 != 0 {
+                            hw[1] = FCW_DEFAULT;
+                        }
+                    }
+                    if ctl[0] != hw[0] {
+                        asm!("ldmxcsr [{p}]", p = in(reg) ctl.as_ptr(), options(nostack));
+                    }
+                    if ctl[1] & 0xFFFF != hw[1] & 0xFFFF {
+                        asm!("fldcw [{p} + 4]", p = in(reg) ctl.as_ptr(), options(nostack));
+                    }
                 } else {
-                    // VZEROALL clears every SSE and AVX register (MXCSR is
-                    // kept). x87 is reset only when XINUSE says it holds
-                    // anything, and FNINIT sets its control word to the default.
-                    let x87: u32;
+                    self.restore(phys.ptr(to + FPU_OFFSET as u64));
+                }
+                let (old_fs, old_gs): (u64, u64);
+                if self.fsgsbase.get() {
+                    // Written only when they change: most threads have neither.
                     asm!(
-                        "vzeroall", "mov ecx, 1", "xgetbv", "and eax, 1", "jz 2f", "fninit", "2:",
-                        out("eax") x87, out("ecx") _, out("edx") _, options(nostack, nomem),
+                        "rdfsbase {of}", "cmp {of}, {nf}", "je 2f", "wrfsbase {nf}", "2:",
+                        "swapgs", "rdgsbase {og}", "cmp {og}, {ng}", "je 3f", "wrgsbase {ng}", "3:", "swapgs",
+                        of = out(reg) old_fs, nf = in(reg) fs, og = out(reg) old_gs, ng = in(reg) gs,
+                        options(nostack, nomem),
                     );
-                    if x87 != 0 {
-                        hw[1] = FCW_DEFAULT;
-                    }
+                } else {
+                    old_fs = rdmsr(MSR_FS_BASE);
+                    old_gs = rdmsr(MSR_KERNEL_GS_BASE);
+                    wrmsr(MSR_FS_BASE, fs);
+                    wrmsr(MSR_KERNEL_GS_BASE, gs);
                 }
-                if ctl[0] != hw[0] {
-                    asm!("ldmxcsr [{p}]", p = in(reg) ctl.as_ptr(), options(nostack));
+                if from != 0 {
+                    let regs = kernel().regs(from);
+                    regs[REG_FS_BASE].set(old_fs);
+                    regs[REG_GS_BASE].set(old_gs);
                 }
-                if ctl[1] & 0xFFFF != hw[1] & 0xFFFF {
-                    asm!("fldcw [{p} + 4]", p = in(reg) ctl.as_ptr(), options(nostack));
-                }
-            } else {
-                self.restore(phys.ptr(to + FPU_OFFSET as u64));
+                cpu::set_regs(to_regs.as_ptr() as u64);
             }
-            let (old_fs, old_gs): (u64, u64);
-            if self.fsgsbase.get() {
-                // Written only when they change: most threads have neither.
-                asm!(
-                    "rdfsbase {of}", "cmp {of}, {nf}", "je 2f", "wrfsbase {nf}", "2:",
-                    "swapgs", "rdgsbase {og}", "cmp {og}, {ng}", "je 3f", "wrgsbase {ng}", "3:", "swapgs",
-                    of = out(reg) old_fs, nf = in(reg) fs, og = out(reg) old_gs, ng = in(reg) gs,
-                    options(nostack, nomem),
-                );
-            } else {
-                old_fs = rdmsr(MSR_FS_BASE);
-                old_gs = rdmsr(MSR_KERNEL_GS_BASE);
-                wrmsr(MSR_FS_BASE, fs);
-                wrmsr(MSR_KERNEL_GS_BASE, gs);
-            }
-            if from != 0 {
-                let regs = kernel().regs(from);
-                regs[REG_FS_BASE].set(old_fs);
-                regs[REG_GS_BASE].set(old_gs);
-            }
-            cpu::set_regs(to_regs.as_ptr() as u64);
-            let want = if root == 0 { self.kernel_root.get() } else { root };
-            if cpu::read_cr3() & PTE_ADDR != want {
-                cpu::write_cr3(self.cr3_for(phys, want));
-            }
+        }
+        let want = if root == 0 { self.kernel_root.get() } else { root };
+        if cpu::read_cr3() & PTE_ADDR != want {
+            // SAFETY: `want` is either `self.kernel_root` or a live user aspace root.
+            unsafe { cpu::write_cr3(self.cr3_for(phys, want)) };
         }
     }
 
