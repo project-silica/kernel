@@ -834,31 +834,33 @@ impl Hal for Arm {
     }
 
     fn switch_thread(&self, phys: &Phys, from: Paddr, to: Paddr, root: Paddr) {
-        let k = kernel();
-        let area = |t: Paddr| phys.ptr(t + kernel_core::thread::FPU_OFFSET as u64);
-        // Vector state, as on x86: a thread that entered by SVC keeps only
-        // its control and status words (a system call clobbers the vector
-        // registers, as a call does) and finds them cleared; an interrupted
-        // or faulted thread gets a full save and restore.
-        //
-        // SAFETY: `from` and `to` are live Thread objects of 4 KiB, whose
-        // area from FPU_OFFSET has room for the 512 bytes of q0..q31.
-        unsafe {
-            if from != 0 {
-                let regs = k.regs(from);
-                if regs[cpu::REG_BY_SVC].get() == 0 {
-                    cpu::silica_simd_save(area(from));
+        if from != to {
+            let k = kernel();
+            let area = |t: Paddr| phys.ptr(t + kernel_core::thread::FPU_OFFSET as u64);
+            // Vector state, as on x86: a thread that entered by SVC keeps only
+            // its control and status words (a system call clobbers the vector
+            // registers, as a call does) and finds them cleared; an interrupted
+            // or faulted thread gets a full save and restore.
+            //
+            // SAFETY: `from` and `to` are live Thread objects of 4 KiB, whose
+            // area from FPU_OFFSET has room for the 512 bytes of q0..q31.
+            unsafe {
+                if from != 0 {
+                    let regs = k.regs(from);
+                    if regs[cpu::REG_BY_SVC].get() == 0 {
+                        cpu::silica_simd_save(area(from));
+                    }
+                    regs[cpu::REG_FPCTL].set(cpu::silica_fp_control());
                 }
-                regs[cpu::REG_FPCTL].set(cpu::silica_fp_control());
+                let to_regs = k.regs(to);
+                if to_regs[cpu::REG_BY_SVC].get() != 0 {
+                    cpu::silica_simd_clear();
+                } else {
+                    cpu::silica_simd_load(area(to));
+                }
+                cpu::silica_fp_set_control(to_regs[cpu::REG_FPCTL].get());
+                percpu().regs.set(to_regs.as_ptr() as u64);
             }
-            let to_regs = k.regs(to);
-            if to_regs[cpu::REG_BY_SVC].get() != 0 {
-                cpu::silica_simd_clear();
-            } else {
-                cpu::silica_simd_load(area(to));
-            }
-            cpu::silica_fp_set_control(to_regs[cpu::REG_FPCTL].get());
-            percpu().regs.set(to_regs.as_ptr() as u64);
         }
         let want = if root == 0 { self.empty_root.get() } else { root };
         if ttbr0() != want {
