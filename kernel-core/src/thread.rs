@@ -764,11 +764,12 @@ impl<H: Hal> Kernel<H> {
             self.wait_idle(until);
             // The interrupt may have been the timer: look at deadlines. A
             // timer that fired is armed afresh when one is next needed; one
-            // still armed fires no later than `until`, so it stays armed
-            // (moving it later would leave a virtual machine for nothing,
-            // on every wait for a device).
+            // still armed stays armed (moving it later would leave a virtual
+            // machine for nothing, on every wait for a device). What it is
+            // set to only the architecture knows: a wait that work ended may
+            // have armed nothing for `until`, or a timer after one that fired.
             me.tick.set(true);
-            me.timer_at.set(if self.hal.timer_armed() { me.timer_at.get().min(until) } else { u64::MAX });
+            me.timer_at.set(self.hal.timer_at());
         }
         me.resched.set(false);
         self.arm_timer();

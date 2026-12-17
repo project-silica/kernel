@@ -55,6 +55,7 @@ struct Hal0;
 impl Hal for Hal0 {
     const IP: usize = 0;
     const SP: usize = 1;
+    const FP: usize = 11;
     const FLAGS: usize = 2;
     const SYS: usize = 3;
     const ARG: [usize; 6] = [4, 5, 6, 7, 8, 9];
@@ -108,8 +109,8 @@ impl Hal for Hal0 {
     fn idle(&self, _: u64, _: Option<&[crate::hal::Watched]>) -> bool {
         true
     }
-    fn timer_armed(&self) -> bool {
-        false
+    fn timer_at(&self) -> u64 {
+        u64::MAX
     }
     fn irq_route(&self, _: usize, _: usize, _: bool, _: bool) -> bool {
         false

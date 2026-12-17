@@ -1909,6 +1909,51 @@ fn device_frame_maps_write_combine_and_refuses_exec() {
     assert!(m.k.translate(asp, 0x3000_1000).is_some());
 }
 
+/// A device's memory made cacheable (`FRAME_CACHED`) is so for everyone who
+/// is given it and for no one else: whoever holds a frame cannot choose, so
+/// no two mappings of the same bytes disagree. Nothing but device memory is
+/// made so, it holds no code, and the kernel keeps nothing of its own in it.
+#[test]
+fn device_memory_is_cacheable_only_as_its_frame_was_made() {
+    const CACHED: u64 = 1 << 8;
+    let (wc, uc) = (0x08, 0x10);
+    let m = Machine::with_device(16, 0xE000_0000);
+    let (ut, _) = m.big_untyped();
+    let (dev, _) = m.untyped().into_iter().find(|(_, d)| d.kind == KIND_DEVICE).expect("device untyped");
+    let (r, rw) = (Rights::READ.0 as u64, (Rights::READ.0 | Rights::WRITE.0) as u64);
+    let rx = r | Rights::EXEC.0 as u64;
+    let asp = m.cap(SLOT_ASPACE).unwrap().obj;
+    let cache = |va: u64| m.leaf(asp, va) & (wc | uc);
+    // Not of ordinary memory, nor of what is no frame.
+    assert_eq!(m.err(S::Retype, [ut, T::Frame as u64, 12 | CACHED, SLOT_CAPSPACE, FREE, 1]), Error::BadArg);
+    assert_eq!(m.err(S::Retype, [dev, T::Untyped as u64, 13 | CACHED, SLOT_CAPSPACE, FREE, 1]), Error::BadArg);
+    // Not with a bit nothing is meant by, nor of a size no frame has.
+    assert_eq!(m.err(S::Retype, [dev, T::Frame as u64, 12 | CACHED | 1 << 9, SLOT_CAPSPACE, FREE, 1]), Error::BadArg);
+    assert_eq!(m.err(S::Retype, [dev, T::Frame as u64, 11 | CACHED, SLOT_CAPSPACE, FREE, 1]), Error::BadArg);
+
+    m.retype(dev, T::Frame, 12 | CACHED, FREE, 1);
+    m.retype(dev, T::Frame, 12, FREE + 1, 1);
+    // A copy given to somebody else, with less.
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 2, FREE, r, 0, 0]);
+    m.ok(S::Map, [SLOT_ASPACE, FREE, 0x3000_0000, rw, 0, 0]);
+    m.ok(S::Map, [SLOT_ASPACE, FREE + 1, 0x3000_1000, rw, 0, 0]);
+    m.ok(S::Map, [SLOT_ASPACE, FREE + 2, 0x3000_2000, r, 0, 0]);
+    assert_eq!([cache(0x3000_0000), cache(0x3000_1000), cache(0x3000_2000)], [0, uc, 0], "only the frame made so, however it is held");
+    // It cannot be mapped otherwise, nor run.
+    m.ok(S::Unmap, [FREE + 2, 0, 0, 0, 0, 0]);
+    assert_eq!(m.err(S::Map, [SLOT_ASPACE, FREE + 2, 0x3000_2000, r | silica_abi::MAP_WRITE_COMBINE, 0, 0]), Error::BadArg);
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 3, FREE, Rights::ALL.0 as u64, 0, 0]);
+    assert_eq!(m.err(S::Map, [SLOT_ASPACE, FREE + 3, 0x3000_3000, rx, 0, 0]), Error::NoRights);
+    // No thread's messages are in it: what the device writes is not the kernel's to read.
+    m.retype(ut, T::Thread, 0, FREE + 4, 1);
+    assert_eq!(m.err(S::ThreadConfigure, [FREE + 4, SLOT_CAPSPACE, SLOT_ASPACE, KEEP, FREE, 0]), Error::BadArg);
+    // The same bytes are made otherwise only when nothing of them is left.
+    m.ok(S::CapRevoke, [dev, 0, 0, 0, 0, 0]);
+    m.retype(dev, T::Frame, 12, FREE, 1);
+    m.ok(S::Map, [SLOT_ASPACE, FREE, 0x3000_0000, rw, 0, 0]);
+    assert_eq!(cache(0x3000_0000), uc);
+}
+
 /// Mapping a frame with `Rights::EXEC` in a CPU address space must invoke
 /// `Hal::sync_icache` (for W^X JIT / dynamic loader coherence on non-coherent
 /// instruction caches such as AArch64), while `RW`-only and IO mappings must not.
@@ -1978,4 +2023,146 @@ fn unmap_range_handles_straddling_large_frames_and_sparse_ranges() {
 
     // Sentinel at 512 GiB + 4 KiB remains intact.
     assert!(m.k.translate(asp, 0x80_0000_1000).is_some());
+}
+
+/// A device's word ends an idle wait before its time limit, while the timer
+/// still stands at the far deadline of another thread. The processor must
+/// know what its timer is really set to: before, it took it to stand at the
+/// time limit of the wait, which was never set, so it set none for the turn
+/// of the next thread. The one running kept the processor until the far
+/// deadline, 70 s here: a browser's thread spinning for a lock did, and the
+/// thread holding the lock waited for a turn.
+#[test]
+fn an_idle_wait_ended_by_a_device_leaves_the_next_turns_timer_to_be_set() {
+    use silica_abi::IRQ_MSI;
+    let m = Machine::new(HOSTILE_MIB);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Notification, 0, FREE, 2);
+    m.retype(ut, T::Frame, 12, FREE + 2, 1);
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 3, SLOT_DEVICES, 15, 0x18 | 0x19 << 32, 0]);
+    let (device, other, frame) = (FREE, FREE + 1, FREE + 2);
+    let word = m.cap(frame).unwrap().obj + 8;
+    let set = |v: u32| m.k.phys.write_val(word, &v);
+    m.ok(S::IrqBind, [SLOT_IRQS, 70, device, IRQ_MSI, FREE + 3, 0x18]);
+    set(1);
+    m.ok(S::IrqWatch, [SLOT_IRQS, 70, frame, 8, 0xFFFF, 0]);
+    let t = m.spawn(ut, FREE + 4);
+    // The turns' timer of the two threads fires and is gone.
+    let far = m.k.hal.now.get() + 70_000_000_000;
+    assert!(m.sys_as(t, S::Recv, [other, far, 0, 0, 0, 0]).blocked);
+    m.k.hal.now.set(m.k.hal.timer());
+    m.k.hal.armed[0].set(false);
+    m.tick();
+    assert_eq!(m.k.hal.timer(), far, "the only thing to wait for");
+    // Idle for 1 ms at most; the device is there sooner.
+    let near = m.k.hal.now.get() + 1_000_000;
+    set(2);
+    assert!(m.sys(S::Recv, [device, near, 0, 0, 0, 0]).blocked);
+    m.idle();
+    assert_eq!((m.status(m.root), m.k.hal.watch_wakes.get()), (0, 1));
+    // 2 ms later the other thread has something to do.
+    m.k.hal.now.set(near + 1_000_000);
+    m.ok(S::Send, [other, 0, 0, 0, 0, 0]);
+    let waits = if m.k.current() == m.root { t } else { m.root };
+    assert_eq!((m.k.thread_view(t).state, m.k.thread_view(m.root).state), (RUNNABLE, RUNNABLE));
+    // The timer may fire before the turn is over, and is then set again.
+    while m.k.current() != waits {
+        let timer = m.k.hal.timer_at();
+        assert!(
+            timer < near + 11_000_000,
+            "the turn of the waiting thread has not come, and the timer is set to {} s later",
+            (timer - near) / 1_000_000_000
+        );
+        m.k.hal.now.set(m.k.hal.now.get().max(timer));
+        m.k.hal.armed[0].set(false);
+        m.tick();
+    }
+}
+
+/// One kernel entry of `Retype` as the root task with an interrupt pending
+/// throughout: whether it stopped to be made again.
+fn one_retype_interrupted(m: &Machine, a: [u64; 6]) -> bool {
+    m.k.hal.pending.set(u32::MAX);
+    let r = m.k.regs(m.root);
+    r[TestHal::IP].set(0x40_0002);
+    r[TestHal::SYS].set(S::Retype as u64);
+    r[TestHal::BY_SYSCALL].set(1);
+    for (i, v) in a.iter().enumerate() {
+        r[TestHal::ARG[i]].set(*v);
+    }
+    m.k.enter();
+    m.k.syscall();
+    m.k.leave();
+    m.k.hal.pending.set(0);
+    r[TestHal::IP].get() == 0x40_0000
+}
+
+/// Capabilities forged in plain memory: a program writes what a capability
+/// slot holds into a frame, gives the frame back, and starts a large `Retype`
+/// that is interrupted. The large object begins at an address aligned to its
+/// size, and what lies below that was never cleared; before, the kernel noted
+/// it as cleared, and made the next small object, a CapSpace, of it as it was,
+/// with the forged capabilities in its slots.
+#[test]
+fn an_interrupted_retype_makes_no_capabilities_of_what_a_program_wrote() {
+    let m = Machine::new(HOSTILE_MIB);
+    let (ut, d) = m.big_untyped();
+    let bits: u64 = if cfg!(miri) { 14 } else { 20 };
+    m.retype(ut, T::Frame, bits, FREE, 1);
+    // The forgery: the slot of a capability the program holds, copied.
+    let real = m.k.slot_addr(&m.cs, SLOT_CAPSPACE).unwrap();
+    let frame = m.cap(FREE).unwrap();
+    assert_eq!(frame.obj, d.base);
+    for at in (frame.obj..frame.obj + (1 << bits)).step_by(64) {
+        for w in (0..64).step_by(8) {
+            m.k.phys.write_val(at + w, &m.k.phys.read_word(real + w));
+        }
+    }
+    m.ok(S::CapRevoke, [ut, 0, 0, 0, 0, 0]);
+    assert!(m.cap(FREE).is_none());
+    // Something small first, so that the large object leaves a gap.
+    m.retype(ut, T::Frame, 12, FREE, 1);
+    assert!(one_retype_interrupted(&m, [ut, T::Frame as u64, bits, SLOT_CAPSPACE, FREE + 1, 1]));
+    // Not made again: a small object takes the memory instead.
+    m.retype(ut, T::CapSpace, 6, FREE + 2, 1);
+    let cs = m.cap(FREE + 2).unwrap();
+    assert!(m.is_zero(cs.obj, 4096), "a CapSpace made of memory a program wrote, with what it wrote in its slots");
+}
+
+/// A large `Retype` gets done however often it is interrupted: what it has
+/// cleared stays cleared. Before, one from an Untyped nothing was made from
+/// yet began again each time, and with an interrupt due sooner than its
+/// memory could be cleared it never ended (a browser's 64 MiB buffer, the
+/// lock of its heap held meanwhile).
+#[test]
+fn a_large_retype_interrupted_without_end_is_done_all_the_same() {
+    let m = Machine::new(HOSTILE_MIB);
+    let (ut, _) = m.big_untyped();
+    let bits: u64 = if cfg!(miri) { 15 } else { 22 };
+    let mut entries = 1;
+    while one_retype_interrupted(&m, [ut, T::Frame as u64, bits, SLOT_CAPSPACE, FREE, 1]) {
+        entries += 1;
+        assert!(entries <= 20, "the memory is cleared again from the start each time");
+    }
+    assert!(m.is_zero(m.cap(FREE).unwrap().obj, 1 << bits));
+}
+
+/// Memory is cleared on its holder's time, with no other processor stopped:
+/// every lock is held to make the object, not while its memory is cleared.
+/// Before, a program growing a buffer stopped the machine for as long as
+/// that took and then waited for its share of such time, forty times as long.
+#[test]
+fn clearing_memory_stops_no_other_processor() {
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
+    let (ut, _) = m.big_untyped();
+    let bits: u64 = if cfg!(miri) { 15 } else { 22 };
+    let before = m.k.global_entries();
+    let mut entries = 1;
+    while one_retype_interrupted(&m, [ut, T::Frame as u64, bits, SLOT_CAPSPACE, FREE, 1]) {
+        entries += 1;
+        assert!(entries <= 20, "never done");
+    }
+    assert!(m.is_zero(m.cap(FREE).unwrap().obj, 1 << bits));
+    let took = m.k.global_entries() - before;
+    assert!(took <= 1, "clearing one object's memory took every lock {took} times");
 }

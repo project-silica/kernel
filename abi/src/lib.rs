@@ -165,7 +165,7 @@ pub enum Syscall {
     /// (`INSPECT_DERIVED`).
     /// `a0` a Thread and `a1` 0: returns `a0` state (the `THREAD_` values),
     /// `a1` processor, `a2` instruction pointer, `a3` stack pointer, `a4`
-    /// the identity of what it waits on.
+    /// the identity of what it waits on, `a5` frame pointer.
     /// `a0` a device-identity capability and `a1` a Frame, on a machine
     /// that cannot confine DMA (`RootInfo::dma_top` is 0): returns `a0` the
     /// frame's physical address, which is the address a device reaches it
@@ -360,6 +360,13 @@ pub const IRQ_MSI: u64 = 4;
 /// for linear framebuffers. Refused with `BadArg` on normal RAM, device IO
 /// spaces (`ASPACE_IO`), or executable mappings.
 pub const MAP_WRITE_COMBINE: u64 = 1 << 8;
+/// `Retype` of a Frame, added to the size in bits: memory that a device has
+/// and that the processor may cache (what a GPU shares, say), not registers.
+/// It is mapped cacheable by everyone who is given the frame and cannot be
+/// mapped otherwise, so no two mappings of the same bytes disagree. Only of
+/// device memory (`BadArg`), and without the right to execute. Who makes the
+/// frame vouches for the memory: the driver, which has it from the device.
+pub const FRAME_CACHED: u64 = 1 << 8;
 /// `Retype` of an AddressSpace, added to the size in bits: an address space
 /// for devices. Frames are mapped in it for the devices attached to it
 /// (`DeviceAttach`) to reach by DMA; no thread can run in it.
@@ -460,7 +467,7 @@ impl ObjectType {
     pub fn storage_bits(self, bits: u64) -> Result<u8, Error> {
         match self {
             Self::Untyped if (SLOT_BITS as u64..=UNTYPED_MAX_BITS as u64).contains(&bits) => Ok(bits as u8),
-            Self::Frame if (PAGE_BITS as u64..=UNTYPED_MAX_BITS as u64).contains(&bits) => Ok(bits as u8),
+            Self::Frame if (PAGE_BITS as u64..=UNTYPED_MAX_BITS as u64).contains(&(bits & !FRAME_CACHED)) => Ok(bits as u8),
             Self::CapSpace if (1..=32).contains(&bits) => Ok(bits as u8 + SLOT_BITS),
             Self::AddressSpace if (ASPACE_MIN_BITS as u64..=30).contains(&(bits & !(ASPACE_IO | ASPACE_ISOLATED))) => Ok(bits as u8),
             Self::Thread => Ok(THREAD_BITS),
@@ -720,7 +727,7 @@ pub const IPC_CAP_MINT: u64 = 3;
 /// [`FAULT_FETCH`]; the same on every architecture), for other faults the
 /// architecture's own detail (x86_64: vector in word 1, error code here;
 /// aarch64: the exception syndrome here), 3 stack pointer. Replying resumes the thread
-/// when reply word 0 is [`FAULT_RESUME`] or [`FAULT_MAP`]; otherwise it stays
+/// when reply word 0 is [`FAULT_RESUME`], [`FAULT_MAP`] or [`FAULT_CONTINUE`]; otherwise it stays
 /// suspended.
 pub const FAULT_LABEL: u64 = 0xFFFF_0000_0000;
 
@@ -753,3 +760,10 @@ pub const FAULT_RESUME: u64 = 1;
 /// `FAULT_RESUME` reply does; if the mapping fails, the reply fails with
 /// that error and the fault stays unanswered.
 pub const FAULT_MAP: u64 = 2;
+/// Reply word 0 that resumes the faulted thread at the instruction pointer in
+/// word 1, its other registers as they were; `BadArg`, with the fault still
+/// unanswered, for one no program may run at. How a program that answers for
+/// its own threads takes one out of code that was expected to fault (a
+/// compiled WebAssembly access out of bounds): `Inspect` of the thread says
+/// where its stack and frames are.
+pub const FAULT_CONTINUE: u64 = 3;

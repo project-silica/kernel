@@ -102,6 +102,7 @@ const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
 impl Hal for TestHal {
     const IP: usize = 0;
     const SP: usize = 1;
+    const FP: usize = 11;
     const FLAGS: usize = 2;
     const SYS: usize = 3;
     const ARG: [usize; 6] = [4, 5, 6, 7, 8, 9];
@@ -302,8 +303,9 @@ impl Hal for TestHal {
         self.now.set(self.now.get().max(self.timers[c].get()));
         true
     }
-    fn timer_armed(&self) -> bool {
-        self.armed[self.cpu.get()].get()
+    fn timer_at(&self) -> u64 {
+        let c = self.cpu.get();
+        if self.armed[c].get() { self.timers[c].get() } else { u64::MAX }
     }
     fn irq_route(&self, line: usize, cpu: usize, level: bool, active_low: bool) -> bool {
         self.irq_log.borrow_mut().push(format!("route {line} cpu{cpu} level={level} low={active_low}"));
@@ -467,6 +469,20 @@ impl Machine {
     /// address: what lies below is not described to the kernel.
     pub fn with_usable_from(mib: u64, from: u64) -> Machine {
         Machine::build_with_device(mib, 1, from, 0)
+    }
+
+    /// The page-table entry that maps `va` in the address space object `asp`
+    /// (0: nothing does), whose root is its second page.
+    pub fn leaf(&self, asp: Paddr, va: u64) -> u64 {
+        let mut table = asp + 4096;
+        for level in (0..4u8).rev() {
+            let entry = self.k.phys.read_word(table + ((va >> (12 + 9 * level)) & 511) * 8);
+            if !TestHal::pte_present(entry) || (level < 2 && TestHal::pte_is_leaf(entry, level)) {
+                return entry;
+            }
+            table = TestHal::pte_addr(entry);
+        }
+        unreachable!("the last level is leaves")
     }
 
     /// A machine with a device-memory region up to `device_top` (exposing

@@ -3,15 +3,23 @@
 //! An Untyped is a power-of-two range with a watermark: objects are carved
 //! upward from it and the range is reused only after every object made from
 //! it is gone (`CapRevoke` on the Untyped). Memory is zeroed before it
-//! becomes an object; the zeroing is done in pieces and remembered, so an
-//! interrupt can preempt a large `Retype` without repeating finished work.
+//! becomes an object, and how far is remembered: in an Untyped's slot,
+//! `badge` is the watermark and `aux` how far it is zero, so that everything
+//! from the watermark up to `aux` is zero, always.
+//!
+//! An object is made holding every processor's lock, but more than a page is
+//! zeroed before, holding this processor's alone (`Kernel::clear_ahead`):
+//! what could take the memory away (a revocation, another object) needs
+//! every lock, this one too. So a program clears the memory it asks for on
+//! its own time, and nobody else waits for it. It is done in pieces and
+//! stops for an interrupt; made again, the call goes on where it stopped.
 
-use crate::cap::{Cap, FLAG_IO, FLAG_ISOLATED, FLAG_KEPT};
+use crate::cap::{Cap, FLAG_CACHED, FLAG_DEVICE, FLAG_IO, FLAG_ISOLATED, FLAG_KEPT};
 use crate::hal::Hal;
 use crate::kernel::{Exit, Kernel};
 use crate::mem::Paddr;
 use crate::vm::AsHeader;
-use silica_abi::{ASPACE_IO, ASPACE_ISOLATED, ASPACE_MIN_BITS, Error, ObjectType, PAGE_BITS, RETYPE_MAX, Rights};
+use silica_abi::{ASPACE_IO, ASPACE_ISOLATED, ASPACE_MIN_BITS, Error, FRAME_CACHED, ObjectType, PAGE_BITS, RETYPE_MAX, Rights};
 
 /// Bytes zeroed between checks for a pending interrupt. Smaller under Miri so
 /// preemption tests hit the pause boundary without zeroing 4 MiB in Miri.
@@ -19,15 +27,37 @@ use silica_abi::{ASPACE_IO, ASPACE_ISOLATED, ASPACE_MIN_BITS, Error, ObjectType,
 const ZERO_CHUNK: u64 = 1 << 18;
 #[cfg(miri)]
 const ZERO_CHUNK: u64 = 1 << 12;
+/// The most zeroed while every lock is held.
+const ZERO_HELD: u64 = 1 << PAGE_BITS;
+/// In an Untyped's `aux` (a multiple of the smallest object otherwise): a
+/// processor is zeroing beyond it.
+const ZEROING: u64 = 1;
+
+/// What a `Retype` makes and of which part of its Untyped.
+struct Carve {
+    ut: Cap,
+    /// Size of each object in bits, as memory and as its capability says.
+    obits: u64,
+    cbits: u64,
+    /// The objects' range in the Untyped.
+    start: u64,
+    end: u64,
+    /// Its memory is to be zero.
+    zeroed: bool,
+    cached: bool,
+    io: bool,
+    isolated: bool,
+}
+
+/// How far the Untyped whose slot holds `aux` is zero.
+pub(crate) fn cleared_to(aux: u64) -> u64 {
+    aux & !ZEROING
+}
 
 impl<H: Hal> Kernel<H> {
-    /// Create `count` objects of type `ty` from the Untyped in slot `us`,
-    /// placing their capabilities in `dst` slots `index..index + count`.
-    pub(crate) fn retype(&self, us: Paddr, ty: ObjectType, bits: u64, dst: &Cap, index: u64, count: u64) -> Result<Exit, Error> {
-        // Memory about to be reused: what this entry unmapped is told to
-        // the other processors first (`shoot_later`), as it names the
-        // address space it was in.
-        self.shoot_pending();
+    /// What `retype` with these arguments is to do, checked: nothing is
+    /// changed.
+    fn carve(&self, us: Paddr, ty: ObjectType, bits: u64, dst: &Cap, index: u64, count: u64) -> Result<Carve, Error> {
         let uslot = self.slot(us);
         let ut = uslot.cap().ok_or(Error::BadCap)?;
         if ut.ty != ObjectType::Untyped {
@@ -40,6 +70,11 @@ impl<H: Hal> Kernel<H> {
             return Err(Error::BadArg);
         }
         if count == 0 || count > RETYPE_MAX {
+            return Err(Error::BadArg);
+        }
+        // Only a device's memory has a choice of how it is cached.
+        let cached = ty == ObjectType::Frame && bits & FRAME_CACHED != 0;
+        if cached && ut.flags & FLAG_DEVICE == 0 {
             return Err(Error::BadArg);
         }
         // An address space for devices: one more page than the smallest,
@@ -68,12 +103,10 @@ impl<H: Hal> Kernel<H> {
                 return Err(Error::SlotFull);
             }
         }
-        if !self.has_children(us) {
-            uslot.badge.set(0);
-            uslot.aux.set(0);
-        }
+        // With nothing made from it left, it begins afresh.
+        let used = if self.has_children(us) { uslot.badge.get() } else { 0 };
         let size = 1u64 << obits;
-        let start = (uslot.badge.get() + size - 1) & !(size - 1);
+        let start = (used + size - 1) & !(size - 1);
         let end = start.checked_add(count << obits).ok_or(Error::NoMemory)?;
         if end > 1u64 << ut.bits {
             return Err(Error::NoMemory);
@@ -82,19 +115,86 @@ impl<H: Hal> Kernel<H> {
         // first taken (`vm::take_table`), so creating a space pays for 8 KiB
         // (12 KiB for IO) instead of zeroing the entire table pool up front.
         let zeroed = ty != ObjectType::Untyped && ty != ObjectType::AddressSpace && !kept;
+        Ok(Carve { ut, obits, cbits, start, end, zeroed, cached, io, isolated })
+    }
+
+    /// Zero the memory `retype` with these arguments is to use, as far as
+    /// more than a page of it is not zero yet, holding at least this
+    /// processor's lock. Returns whether to make the call again: an
+    /// interrupt or another processor waits, or another processor is zeroing
+    /// memory of the same Untyped. What is wrong with the arguments is left
+    /// for `retype` to tell.
+    pub(crate) fn clear_ahead(&self, us: Paddr, ty: ObjectType, bits: u64, dst: &Cap, index: u64, count: u64) -> bool {
+        // Not while something destroyed is still being emptied, whose memory
+        // this may be: every lock is needed to finish that.
+        if self.reap_pending() {
+            return false;
+        }
+        let Ok(c) = self.carve(us, ty, bits, dst, index, count) else { return false };
+        let uslot = self.slot(us);
+        let used = uslot.badge.get();
+        // (What was made from it being gone, `retype` sets it back first.)
+        if !c.zeroed || (used != 0 && !self.has_children(us)) {
+            return false;
+        }
+        let aux = uslot.aux.get();
+        let mut at = cleared_to(aux).max(c.start);
+        if at >= c.end || c.end - at <= ZERO_HELD {
+            return false;
+        }
+        // One processor at a time. `aux` only grows while the watermark
+        // stays, so finding it unchanged means that what was read is, too.
+        if aux & ZEROING != 0 || !uslot.aux.swap_if(aux, aux | ZEROING) {
+            return true;
+        }
+        // Memory skipped to align the objects is not zeroed, so it is used:
+        // from the watermark on, all is zero up to `aux`.
+        uslot.badge.set(c.start.max(used));
+        let turns = self.turns_waited();
+        let again = loop {
+            let n = ZERO_CHUNK.min(c.end - at);
+            self.phys.zero(c.ut.obj + at, n);
+            at += n;
+            if at == c.end {
+                break false;
+            }
+            if self.hal.irq_pending() || self.turns_waited() != turns {
+                break true;
+            }
+        };
+        uslot.aux.publish(at);
+        again
+    }
+
+    /// Create `count` objects of type `ty` from the Untyped in slot `us`,
+    /// placing their capabilities in `dst` slots `index..index + count`.
+    /// Made again after [`Kernel::clear_ahead`] when it answers `Preempted`.
+    pub(crate) fn retype(&self, us: Paddr, ty: ObjectType, bits: u64, dst: &Cap, index: u64, count: u64) -> Result<Exit, Error> {
+        // Memory about to be reused: what this entry unmapped is told to
+        // the other processors first (`shoot_later`), as it names the
+        // address space it was in.
+        self.shoot_pending();
+        let Carve { ut, obits, cbits, start, end, zeroed, cached, io, isolated } = self.carve(us, ty, bits, dst, index, count)?;
+        let uslot = self.slot(us);
+        let size = 1u64 << obits;
+        // Nothing made from it is left, and something was: it is all to be
+        // zeroed again. (Nothing was: what is zeroed stays so.)
+        if uslot.badge.get() != 0 && !self.has_children(us) {
+            uslot.badge.set(0);
+            uslot.aux.set(0);
+        }
         if zeroed {
-            // Memory in [free, cleared) is zero. Extend that to `end`.
-            let mut cleared = uslot.aux.get().max(start);
-            while cleared < end {
-                let n = ZERO_CHUNK.min(end - cleared);
-                self.phys.zero(ut.obj + cleared, n);
-                cleared += n;
-                uslot.aux.set(cleared);
-                if cleared < end && self.must_pause() {
+            let at = uslot.aux.get().max(start);
+            if at < end {
+                if end - at > ZERO_HELD {
                     return Ok(Exit::Preempted);
                 }
+                self.phys.zero(ut.obj + at, end - at);
+                uslot.aux.set(end);
             }
         }
+        // Used from here on, whatever becomes of the objects.
+        uslot.badge.set(end);
         let cleared = uslot.aux.get();
         for i in 0..count {
             let obj = ut.obj + start + (i << obits);
@@ -127,6 +227,10 @@ impl<H: Hal> Kernel<H> {
             }
             if ty == ObjectType::Frame {
                 cap.rights = Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::EXEC.0);
+                if cached {
+                    cap.flags |= FLAG_CACHED;
+                    cap.rights = Rights(Rights::READ.0 | Rights::WRITE.0);
+                }
             }
             let s = self.slot_in(dst, index + i)?;
             self.insert_child(us, s, &cap)?;
@@ -136,7 +240,6 @@ impl<H: Hal> Kernel<H> {
                 self.slot(s).aux.set(cleared.saturating_sub(off).min(size));
             }
         }
-        uslot.badge.set(end);
         Ok(Exit::Done)
     }
 }

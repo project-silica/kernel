@@ -26,7 +26,7 @@ mod sync {
 #[path = "../src/lock.rs"]
 mod lock;
 
-use lock::{Leave, Lock, Presence, go_global, go_local, go_pair};
+use lock::{Leave, Lock, Presence, Word, go_global, go_local, go_pair};
 use loom::cell::UnsafeCell;
 use loom::sync::Arc;
 use loom::sync::atomic::{AtomicBool, Ordering};
@@ -537,5 +537,70 @@ fn a_root_is_reused_only_after_the_processor_on_it_has_left_it() {
         s.root.with_mut(|p| unsafe { *p = 1 }); // the memory reused
         s.lock.unlock();
         on_root.join().unwrap();
+    });
+}
+
+/// Memory is zeroed holding one lock only (`Kernel::clear_ahead`): two
+/// processors asking for objects of one Untyped never zero the same piece at
+/// once, nor one that the other, holding every lock, has made an object of;
+/// and the object is zero, whoever zeroed it.
+#[test]
+fn memory_is_zeroed_by_one_processor_at_a_time_and_never_once_it_is_an_object() {
+    const PIECES: u64 = 2;
+    const ZEROING: u64 = 1;
+    struct S {
+        locks: [Lock; 2],
+        /// How far it is zero, times two (`aux`; bit 0: being zeroed).
+        aux: Word,
+        memory: [UnsafeCell<u32>; PIECES as usize],
+        /// Changed holding every lock only.
+        made: UnsafeCell<bool>,
+    }
+    let request = |s: &S, me: usize| {
+        loop {
+            s.locks[me].lock();
+            let made = s.made.with(|p| unsafe { *p });
+            let aux = s.aux.get();
+            if !made && aux != PIECES * 2 {
+                // One piece, then the call is made again.
+                if aux & ZEROING == 0 && s.aux.swap_if(aux, aux | ZEROING) {
+                    s.memory[aux as usize / 2].with_mut(|p| unsafe { *p = 0 });
+                    s.aux.publish(aux + 2);
+                }
+                s.locks[me].unlock();
+                thread::yield_now();
+                continue;
+            }
+            go_global(&s.locks[me], s.locks.iter(), |_, _| {});
+            s.made.with_mut(|made| unsafe {
+                if !*made {
+                    assert_eq!(s.aux.get(), PIECES * 2);
+                    for m in &s.memory {
+                        m.with_mut(|p| assert_eq!(core::mem::replace(&mut *p, 7), 0, "an object of memory not zeroed"));
+                    }
+                    *made = true;
+                }
+            });
+            go_local(me, s.locks.iter());
+            s.locks[me].unlock();
+            return;
+        }
+    };
+    let mut b = loom::model::Builder::new();
+    b.preemption_bound = Some(3);
+    b.check(move || {
+        let s = Arc::new(S {
+            locks: [Lock::new(), Lock::new()],
+            aux: Word::new(),
+            memory: [UnsafeCell::new(5), UnsafeCell::new(5)],
+            made: UnsafeCell::new(false),
+        });
+        let other = {
+            let s = s.clone();
+            thread::spawn(move || request(&s, 0))
+        };
+        request(&s, 1);
+        other.join().unwrap();
+        assert!(s.made.with(|p| unsafe { *p }));
     });
 }

@@ -31,6 +31,11 @@ pub(crate) const REAP_STEP: u64 = 16;
 /// Capability flag: device memory, mapped with device attributes
 /// (uncached; on Arm also no unaligned access). Always also [`FLAG_KEPT`].
 pub const FLAG_DEVICE: u8 = 1;
+/// Frame flag, with [`FLAG_DEVICE`]: the device's memory is cacheable
+/// (`FRAME_CACHED`). On the capability, and so on every copy of it: all
+/// mappings of the frame are alike.
+/// (Bit 1 means a port range on a Hw capability; a Frame is never one.)
+pub const FLAG_CACHED: u8 = 2;
 /// Hw capability flag: a range of I/O ports.
 pub const FLAG_PORTS: u8 = 2;
 /// Hw capability flag: a range of interrupt lines.
