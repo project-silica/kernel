@@ -2078,3 +2078,91 @@ fn an_idle_wait_ended_by_a_device_leaves_the_next_turns_timer_to_be_set() {
         m.tick();
     }
 }
+
+/// One kernel entry of `Retype` as the root task with an interrupt pending
+/// throughout: whether it stopped to be made again.
+fn one_retype_interrupted(m: &Machine, a: [u64; 6]) -> bool {
+    m.k.hal.pending.set(u32::MAX);
+    let r = m.k.regs(m.root);
+    r[TestHal::IP].set(0x40_0002);
+    r[TestHal::SYS].set(S::Retype as u64);
+    r[TestHal::BY_SYSCALL].set(1);
+    for (i, v) in a.iter().enumerate() {
+        r[TestHal::ARG[i]].set(*v);
+    }
+    m.k.enter();
+    m.k.syscall();
+    m.k.leave();
+    m.k.hal.pending.set(0);
+    r[TestHal::IP].get() == 0x40_0000
+}
+
+/// Capabilities forged in plain memory: a program writes what a capability
+/// slot holds into a frame, gives the frame back, and starts a large `Retype`
+/// that is interrupted. The large object begins at an address aligned to its
+/// size, and what lies below that was never cleared; before, the kernel noted
+/// it as cleared, and made the next small object, a CapSpace, of it as it was,
+/// with the forged capabilities in its slots.
+#[test]
+fn an_interrupted_retype_makes_no_capabilities_of_what_a_program_wrote() {
+    let m = Machine::new(HOSTILE_MIB);
+    let (ut, d) = m.big_untyped();
+    let bits: u64 = if cfg!(miri) { 14 } else { 20 };
+    m.retype(ut, T::Frame, bits, FREE, 1);
+    // The forgery: the slot of a capability the program holds, copied.
+    let real = m.k.slot_addr(&m.cs, SLOT_CAPSPACE).unwrap();
+    let frame = m.cap(FREE).unwrap();
+    assert_eq!(frame.obj, d.base);
+    for at in (frame.obj..frame.obj + (1 << bits)).step_by(64) {
+        for w in (0..64).step_by(8) {
+            m.k.phys.write_val(at + w, &m.k.phys.read_word(real + w));
+        }
+    }
+    m.ok(S::CapRevoke, [ut, 0, 0, 0, 0, 0]);
+    assert!(m.cap(FREE).is_none());
+    // Something small first, so that the large object leaves a gap.
+    m.retype(ut, T::Frame, 12, FREE, 1);
+    assert!(one_retype_interrupted(&m, [ut, T::Frame as u64, bits, SLOT_CAPSPACE, FREE + 1, 1]));
+    // Not made again: a small object takes the memory instead.
+    m.retype(ut, T::CapSpace, 6, FREE + 2, 1);
+    let cs = m.cap(FREE + 2).unwrap();
+    assert!(m.is_zero(cs.obj, 4096), "a CapSpace made of memory a program wrote, with what it wrote in its slots");
+}
+
+/// A large `Retype` gets done however often it is interrupted: what it has
+/// cleared stays cleared. Before, one from an Untyped nothing was made from
+/// yet began again each time, and with an interrupt due sooner than its
+/// memory could be cleared it never ended (a browser's 64 MiB buffer, the
+/// lock of its heap held meanwhile).
+#[test]
+fn a_large_retype_interrupted_without_end_is_done_all_the_same() {
+    let m = Machine::new(HOSTILE_MIB);
+    let (ut, _) = m.big_untyped();
+    let bits: u64 = if cfg!(miri) { 15 } else { 22 };
+    let mut entries = 1;
+    while one_retype_interrupted(&m, [ut, T::Frame as u64, bits, SLOT_CAPSPACE, FREE, 1]) {
+        entries += 1;
+        assert!(entries <= 20, "the memory is cleared again from the start each time");
+    }
+    assert!(m.is_zero(m.cap(FREE).unwrap().obj, 1 << bits));
+}
+
+/// Memory is cleared on its holder's time, with no other processor stopped:
+/// every lock is held to make the object, not while its memory is cleared.
+/// Before, a program growing a buffer stopped the machine for as long as
+/// that took and then waited for its share of such time, forty times as long.
+#[test]
+fn clearing_memory_stops_no_other_processor() {
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
+    let (ut, _) = m.big_untyped();
+    let bits: u64 = if cfg!(miri) { 15 } else { 22 };
+    let before = m.k.global_entries();
+    let mut entries = 1;
+    while one_retype_interrupted(&m, [ut, T::Frame as u64, bits, SLOT_CAPSPACE, FREE, 1]) {
+        entries += 1;
+        assert!(entries <= 20, "never done");
+    }
+    assert!(m.is_zero(m.cap(FREE).unwrap().obj, 1 << bits));
+    let took = m.k.global_entries() - before;
+    assert!(took <= 1, "clearing one object's memory took every lock {took} times");
+}

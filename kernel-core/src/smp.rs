@@ -545,11 +545,19 @@ impl<H: Hal> Kernel<H> {
             return false;
         }
         let me = self.me();
-        let sum = self.others().fold(0u64, |s, (_, c)| s.wrapping_add(c.spins.load(core::sync::atomic::Ordering::Relaxed)));
+        let sum = self.turns_waited();
         let (entry, seen) = me.pause_seen.get();
         let now = self.globals.get();
         me.pause_seen.set((now, sum));
         entry == now && seen != sum
+    }
+
+    /// Turns the other processors have spent waiting for a lock, ever: one
+    /// waits while this moves. Their locks need not be held.
+    pub(crate) fn turns_waited(&self) -> u64 {
+        let me = self.hal.cpu();
+        let others = self.cpus.iter(self.ncpu()).enumerate().filter(|(i, _)| *i != me);
+        others.fold(0u64, |s, (_, c)| s.wrapping_add(c.spins.load(core::sync::atomic::Ordering::Relaxed)))
     }
 
     /// From holding this processor's lock to holding every processor's.

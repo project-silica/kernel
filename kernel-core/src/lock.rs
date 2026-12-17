@@ -141,6 +141,12 @@ pub fn go_local<'a>(mine: usize, all: impl Iterator<Item = &'a Lock>) {
 pub struct Word(AtomicU64);
 
 impl Word {
+    ctor! {
+        /// The word 0.
+        pub fn new() -> Word {
+            Word(AtomicU64::new(0))
+        }
+    }
     /// The current value.
     pub fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
@@ -149,12 +155,28 @@ impl Word {
     pub fn set(&self, v: u64) {
         self.0.store(v, Ordering::Relaxed);
     }
+    /// Make the word `v` if it is `old`, seeing what was written before it
+    /// was published so. Returns whether it was.
+    pub fn swap_if(&self, old: u64, v: u64) -> bool {
+        self.0.compare_exchange(old, v, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    }
+    /// Store `v`, what was written before it seen by whoever finds it
+    /// ([`Word::swap_if`]).
+    pub fn publish(&self, v: u64) {
+        self.0.store(v, Ordering::Release);
+    }
     /// Make the word `v` if it is 0. Returns whether it is `v` afterwards.
     pub fn claim(&self, v: u64) -> bool {
         match self.0.compare_exchange(0, v, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => true,
             Err(now) => now == v,
         }
+    }
+}
+
+impl Default for Word {
+    fn default() -> Word {
+        Word::new()
     }
 }
 

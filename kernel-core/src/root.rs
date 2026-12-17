@@ -88,7 +88,9 @@ impl From<Error> for BootError {
 
 impl<H: Hal> Kernel<H> {
     fn boot_retype(&self, us: Paddr, ty: ObjectType, bits: u8, cs: &Cap, index: u64, count: u64) -> Result<(), Error> {
-        while self.retype(us, ty, bits as u64, cs, index, count)? != Exit::Done {}
+        while self.retype(us, ty, bits as u64, cs, index, count)? != Exit::Done {
+            while self.clear_ahead(us, ty, bits as u64, cs, index, count) {}
+        }
         Ok(())
     }
 

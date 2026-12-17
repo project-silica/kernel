@@ -454,6 +454,10 @@ impl<H: Hal> Kernel<H> {
         let r = &self.thread(t).regs;
         let g = |i: usize| r[H::ARG[i]].get();
         let a = [g(0), g(1), g(2), g(3), g(4), g(5)];
+        if s == Syscall::Retype && self.retype_clears(t, &a) {
+            r[H::IP].set(r[H::IP].get().wrapping_sub(H::SYSCALL_LEN));
+            return;
+        }
         let mut global = !self.is_local(s, t, &a);
         if global {
             match self.try_pair(s, t, &a) {
@@ -485,6 +489,16 @@ impl<H: Hal> Kernel<H> {
             self.go_local();
         }
         self.leave_pair();
+    }
+
+    /// The part of `Retype` that stops no other processor
+    /// (`Kernel::clear_ahead`): whether the call is to be made again for
+    /// more of it.
+    #[inline(never)]
+    fn retype_clears(&self, t: Paddr, a: &[u64; 6]) -> bool {
+        let (Ok(us), Some(ty)) = (self.cslot(t, a[0]), ObjectType::from_u64(a[1])) else { return false };
+        let Ok((_, dst)) = self.ccap(t, a[3], ObjectType::CapSpace, Rights::WRITE) else { return false };
+        self.clear_ahead(us, ty, a[2], &dst, a[4], a[5])
     }
 
     /// `DeviceAttach`. Out of line, as are the other calls a driver makes
@@ -1335,7 +1349,7 @@ impl<H: Hal> Kernel<H> {
         let slot = self.slot(s);
         let cap = slot.cap()?;
         let mapped = (cap.ty == ObjectType::Frame && slot.badge.get() & 1 != 0).then(|| (slot.aux.get(), slot.badge.get() & !0xFFF));
-        let watermark = if cap.ty == ObjectType::Untyped { (slot.badge.get(), slot.aux.get()) } else { (0, 0) };
+        let watermark = if cap.ty == ObjectType::Untyped { (slot.badge.get(), crate::untyped::cleared_to(slot.aux.get())) } else { (0, 0) };
         let m = slot.meta.get();
         let watched_by = if m & crate::cap::META_WATCHED != 0 { slot.mnext.get() } else { 0 };
         let notice_of = if m & crate::cap::META_NOTICE != 0 { slot.mprev.get() } else { 0 };
