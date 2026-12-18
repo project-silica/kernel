@@ -774,7 +774,7 @@ impl<H: Hal> Kernel<H> {
         me.resched.set(false);
         self.arm_timer();
         let cur = me.cur.get();
-        let root = self.thread(cur).aspace.cap().map_or(0, |c| c.obj + 4096);
+        let root = self.thread(cur).aspace.cap_local().map_or(0, |c| c.obj + 4096);
         if me.loaded.get() != cur || me.loaded_root.get() != root {
             // Into or out of an address space isolated against speculation:
             // looked at, out of line, once the machine has one.
@@ -795,7 +795,7 @@ impl<H: Hal> Kernel<H> {
     #[cold]
     #[inline(never)]
     fn isolate(&self, me: &Cpu, cur: Paddr, root: Paddr) {
-        let flags = self.thread(cur).aspace.cap().map_or(0, |c| c.flags) & crate::cap::FLAG_ISOLATED;
+        let flags = self.thread(cur).aspace.cap_local().map_or(0, |c| c.flags) & crate::cap::FLAG_ISOLATED;
         if me.loaded_root.get() != root && flags | me.isolated.get() != 0 {
             self.hal.isolate(flags != 0);
             me.isolated.set(flags);
@@ -841,7 +841,7 @@ impl<H: Hal> Kernel<H> {
             && !me.resched.get()
             && me.direct.get() == 0
             && me.loaded.get() == cur
-            && me.loaded_root.get() == self.thread(cur).aspace.cap().map_or(0, |c| c.obj + 4096)
+            && me.loaded_root.get() == self.thread(cur).aspace.cap_local().map_or(0, |c| c.obj + 4096)
             && me.timer_at.get() <= me.preempt_at.get()
             && (me.timers.get() == 0 || me.timer_at.get() <= self.thread(me.timers.get()).deadline.get())
     }

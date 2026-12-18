@@ -68,12 +68,23 @@ pub const FLAG_SCHED: u8 = 1;
 pub const FLAG_DMA: u8 = 128;
 
 /// `meta` bits above the depth, for `CapNotice`: the capability is watched
-/// (`mnext` is the slot of its notice), or the slot is a notice (`mprev` is
-/// the slot it watches). Never on a Frame, whose `mprev`/`mnext` link its
-/// mappings. A notice is never copied or watched itself, so ending a watch
-/// deletes a leaf and never recurses further.
+/// (non-Frame: `mnext` is the slot of its notice; Frame: packed into the
+/// unused high bits of `badge`/`aux` so mapped Frames remain watchable), or
+/// the slot is a notice (`mprev` is the slot it watches). A notice is never
+/// copied or watched itself, so ending a watch deletes a leaf and never
+/// recurses further.
 pub(crate) const META_WATCHED: u64 = 1 << 48;
 pub(crate) const META_NOTICE: u64 = 1 << 49;
+
+/// Mask for 4 KiB-aligned 48-bit virtual or physical addresses stored in a
+/// Frame slot's `badge` / `aux` (bits 12..48).
+pub(crate) const FRAME_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
+/// Low bits of a Frame slot's `badge` when donated via `Syscall::Grow`.
+pub(crate) const GROW_ASPACE: u64 = 1 << 1;
+pub(crate) const GROW_CSPACE: u64 = 1 << 2;
+/// `reap` tag for an extended `CapSpace` chunk whose slots are being emptied
+/// after its parent `Untyped` was revoked.
+pub(crate) const REAP_CS_CHUNK: u64 = 5;
 
 /// One capability slot.
 ///
@@ -117,8 +128,25 @@ pub struct Cap {
 }
 
 impl Slot {
-    /// The capability in this slot.
+    /// The capability in this slot. Uses Acquire on `meta` so concurrent
+    /// insertions under `Kernel::cdt_lock` (`Slot::set` with Release) publish
+    /// `obj` and `badge` cleanly on weak-memory architectures and under Miri.
     pub fn cap(&self) -> Option<Cap> {
+        let m = self.meta.load_acquire();
+        Some(Cap {
+            ty: ObjectType::from_u64(m & 0xFF)?,
+            rights: Rights((m >> 8) as u8),
+            bits: (m >> 16) as u8,
+            flags: (m >> 24) as u8,
+            obj: self.obj.get(),
+            badge: self.badge.get(),
+        })
+    }
+    /// The capability in an embedded Thread slot (`aspace`, `ipcbuf`,
+    /// `fault_ep`) which is only mutated under `go_global()`, so plain relaxed
+    /// loads suffice without inhibiting compiler optimizations on hot paths.
+    #[inline(always)]
+    pub(crate) fn cap_local(&self) -> Option<Cap> {
         let m = self.meta.get();
         Some(Cap {
             ty: ObjectType::from_u64(m & 0xFF)?,
@@ -129,19 +157,85 @@ impl Slot {
             badge: self.badge.get(),
         })
     }
+    #[inline(always)]
+    pub(crate) fn frame_vaddr(&self) -> u64 {
+        self.badge.get() & FRAME_ADDR_MASK
+    }
+    /// AddressSpace physical address of a mapped Frame slot (bits 12..48 of `aux`).
+    #[inline(always)]
+    pub(crate) fn frame_aspace(&self) -> Paddr {
+        self.aux.get() & FRAME_ADDR_MASK
+    }
+    /// Record mapping `(a, vaddr)` in a Frame slot while preserving any
+    /// packed `CapNotice` pointer in the unused upper/lower bits.
+    #[inline(always)]
+    pub(crate) fn frame_set_mapping(&self, a: Paddr, vaddr: u64, publish: bool) {
+        debug_assert_eq!(a & !FRAME_ADDR_MASK, 0);
+        debug_assert_eq!(vaddr & !FRAME_ADDR_MASK, 0);
+        let ax = self.aux.get();
+        self.aux.set((ax & !FRAME_ADDR_MASK) | a);
+        let b = self.badge.get();
+        let val = (b & !0x0000_FFFF_FFFF_FFFF) | vaddr | MAPPED;
+        if publish {
+            self.badge.publish(val);
+        } else {
+            self.badge.set(val);
+        }
+    }
+    /// Clear a Frame slot's mapping fields while preserving any packed
+    /// `CapNotice` pointer.
+    #[inline(always)]
+    pub(crate) fn frame_clear_mapping(&self) {
+        let b = self.badge.get();
+        self.badge.set(b & !0x0000_FFFF_FFFF_FFFF);
+        let ax = self.aux.get();
+        self.aux.set(ax & !FRAME_ADDR_MASK);
+    }
+    /// Notice slot address watching this slot (`META_WATCHED` must be set).
+    pub(crate) fn watch_notice(&self) -> Paddr {
+        let ty = self.meta.get() & 0xFF;
+        if ty == ObjectType::Frame as u64 {
+            let b = self.badge.get();
+            let ax = self.aux.get();
+            let lo = b >> 48;
+            let mid = ax >> 48;
+            let hi = ax & 0x3FF;
+            (lo | (mid << 16) | (hi << 32)) << 6
+        } else {
+            self.mnext.get()
+        }
+    }
+    /// Store or clear (`notice == 0`) the notice slot address watching this slot.
+    pub(crate) fn set_watch_notice(&self, ty: ObjectType, notice: Paddr) {
+        if ty == ObjectType::Frame {
+            debug_assert_eq!(notice & 63, 0);
+            let val = notice >> 6;
+            debug_assert!(val < (1u64 << 42));
+            let lo = val & 0xFFFF;
+            let mid = (val >> 16) & 0xFFFF;
+            let hi = (val >> 32) & 0x3FF;
+            let b = self.badge.get();
+            self.badge.set((b & 0x0000_FFFF_FFFF_FFFF) | (lo << 48));
+            let ax = self.aux.get();
+            self.aux.set((ax & FRAME_ADDR_MASK) | (mid << 48) | hi);
+        } else {
+            self.mnext.set(notice);
+        }
+    }
     /// Whether the slot holds no capability.
     pub fn is_empty(&self) -> bool {
-        self.meta.get() & 0xFF == 0
+        self.meta.load_acquire() & 0xFF == 0
     }
     pub(crate) fn depth(&self) -> u16 {
         (self.meta.get() >> 32) as u16
     }
     pub(crate) fn set(&self, cap: &Cap, depth: u16) {
         self.obj.set(cap.obj);
-        self.meta
-            .set(cap.ty as u64 | (cap.rights.0 as u64) << 8 | (cap.bits as u64) << 16 | (cap.flags as u64) << 24 | (depth as u64) << 32);
         self.badge.set(cap.badge);
         self.aux.set(0);
+        self.meta.publish(
+            cap.ty as u64 | (cap.rights.0 as u64) << 8 | (cap.bits as u64) << 16 | (cap.flags as u64) << 24 | (depth as u64) << 32,
+        );
     }
     fn wipe(&self) {
         for c in [&self.obj, &self.meta, &self.badge, &self.aux, &self.prev, &self.next, &self.mprev, &self.mnext] {
@@ -157,16 +251,126 @@ impl<H: Hal> Kernel<H> {
 
     /// The address of slot `index` of the CapSpace `cs` refers to. Inlined:
     /// a few instructions, on every capability operation (out of line it
-    /// cost the page fault 16).
+    /// cost the page fault 16). Indices beyond the base table fall through
+    /// to the cold extension-chunk lookup (`Syscall::Grow`).
     #[inline(always)]
     pub(crate) fn slot_in(&self, cs: &Cap, index: u64) -> Result<Paddr, Error> {
         if cs.ty != ObjectType::CapSpace {
             return Err(Error::WrongType);
         }
-        if index == 0 || index >= 1u64 << cs.bits {
+        if index == 0 {
             return Err(Error::BadCap);
         }
-        Ok(cs.obj + (index << SLOT_BITS))
+        let base_n = 1u64 << cs.bits;
+        if index < base_n {
+            return Ok(cs.obj + (index << SLOT_BITS));
+        }
+        self.slot_in_extended(cs.obj, index)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn slot_in_extended(&self, cs_obj: Paddr, index: u64) -> Result<Paddr, Error> {
+        let mut chunk = self.slot(cs_obj).mnext.load_acquire();
+        while chunk != 0 {
+            let s0 = self.slot(chunk);
+            let start = s0.mprev.get();
+            let cbits = ((s0.meta.get() >> 16) as u8) - SLOT_BITS;
+            let count = (1u64 << cbits) - 1;
+            if index >= start && index < start + count {
+                return Ok(chunk + ((index - start + 1) << SLOT_BITS));
+            }
+            chunk = s0.mnext.load_acquire();
+        }
+        Err(Error::BadCap)
+    }
+
+    /// Donate an unmapped normal RAM `Frame` (`bits >= 13`, sole capability,
+    /// `READ|WRITE`) to expand `CapSpace` `cs`'s slot range dynamically.
+    /// Slot 0 of the chunk Frame holds the moved Frame capability (with
+    /// `GROW_CSPACE` in `badge` and `cs.obj` in `aux`), keeping it in its
+    /// ancestor Untyped's CDT so revoking either `cs` or the Untyped cleans
+    /// up every slot in the chunk with zero UAF.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn grow_cspace(&self, cs: &Cap, fs: Paddr) -> Result<(), Error> {
+        let fslot = self.slot(fs);
+        let fcap = fslot.cap().ok_or(Error::BadCap)?;
+        if fcap.ty != ObjectType::Frame {
+            return Err(Error::WrongType);
+        }
+        if !fcap.rights.has(Rights(Rights::READ.0 | Rights::WRITE.0)) {
+            return Err(Error::NoRights);
+        }
+        if fcap.bits < 13
+            || fcap.flags & (FLAG_DEVICE | FLAG_KEPT) != 0
+            || fslot.badge.get() & (MAPPED | GROW_ASPACE | GROW_CSPACE) != 0
+            || fslot.meta.get() & (META_WATCHED | META_NOTICE) != 0
+        {
+            return Err(Error::BadArg);
+        }
+        if self.same_obj(fslot.prev.get(), &fcap) || self.same_obj(fslot.next.get(), &fcap) {
+            return Err(Error::InUse);
+        }
+        // Zero the donated frame so all new slots start empty.
+        self.phys.zero(fcap.obj, 1u64 << fcap.bits);
+        // Compute the next contiguous slot index across base + existing chunks.
+        let base_s0 = self.slot(cs.obj);
+        let mut next_idx = 1u64 << cs.bits;
+        let mut tail = cs.obj;
+        loop {
+            let nxt = self.slot(tail).mnext.get();
+            if nxt == 0 {
+                break;
+            }
+            let s0 = self.slot(nxt);
+            let start = s0.mprev.get();
+            let cbits = ((s0.meta.get() >> 16) as u8) - SLOT_BITS;
+            let count = (1u64 << cbits) - 1;
+            let end = start.checked_add(count).ok_or(Error::NoMemory)?;
+            if end > next_idx {
+                next_idx = end;
+            }
+            tail = nxt;
+        }
+        let chunk_slots = (1u64 << (fcap.bits - SLOT_BITS)) - 1;
+        if next_idx.checked_add(chunk_slots).is_none() {
+            return Err(Error::NoMemory);
+        }
+        // Move the Frame capability into slot 0 of the chunk itself.
+        let chunk = fcap.obj;
+        self.move_slot(fs, chunk);
+        let s0 = self.slot(chunk);
+        s0.badge.set(GROW_CSPACE);
+        s0.aux.set(cs.obj);
+        s0.mprev.set(next_idx);
+        s0.mnext.set(0);
+        // Link chunk at tail of CapSpace's extension list (Release publish).
+        if tail == cs.obj {
+            base_s0.mnext.publish(chunk);
+        } else {
+            self.slot(tail).mnext.publish(chunk);
+        }
+        Ok(())
+    }
+
+    /// Unlink an extension chunk from its parent `CapSpace` when the chunk's
+    /// ancestor `Untyped` is revoked before the `CapSpace` is destroyed.
+    #[cold]
+    #[inline(never)]
+    fn unlink_cspace_chunk(&self, cs_obj: Paddr, chunk: Paddr) {
+        let mut prev = cs_obj;
+        loop {
+            let nxt = self.slot(prev).mnext.get();
+            if nxt == 0 {
+                break;
+            }
+            if nxt == chunk {
+                self.slot(prev).mnext.set(self.slot(chunk).mnext.get());
+                break;
+            }
+            prev = nxt;
+        }
     }
 
     /// Whether any capability derives from the one in slot `s`.
@@ -207,7 +411,7 @@ impl<H: Hal> Kernel<H> {
         self.slot(s).set(cap, 0);
     }
 
-    fn same_obj(&self, s: Paddr, cap: &Cap) -> bool {
+    pub(crate) fn same_obj(&self, s: Paddr, cap: &Cap) -> bool {
         s != 0 && self.slot(s).cap().is_some_and(|c| c.ty == cap.ty && c.obj == cap.obj && c.ty != ObjectType::Hw)
     }
 
@@ -221,7 +425,36 @@ impl<H: Hal> Kernel<H> {
             self.end_watch(s);
         }
         if cap.ty == ObjectType::Frame {
-            self.unmap_slot(s);
+            let b = slot.badge.get();
+            if b & GROW_ASPACE != 0 {
+                let a = slot.aux.get();
+                self.detach_grow_aspace_chunk(a, cap.obj);
+            } else if b & GROW_CSPACE != 0 {
+                let cs_obj = slot.aux.get();
+                if cs_obj != 0 {
+                    self.unlink_cspace_chunk(cs_obj, cap.obj);
+                }
+                // Queue the chunk's remaining slots to be emptied before its
+                // Untyped memory can be reused (`REAP_CS_CHUNK`).
+                let chunk_cbits = (cap.bits - SLOT_BITS) as u64;
+                let (p, n) = (slot.prev.get(), slot.next.get());
+                if p != 0 {
+                    self.slot(p).next.set(n);
+                }
+                if n != 0 {
+                    self.slot(n).prev.set(p);
+                }
+                slot.wipe();
+                slot.next.set(self.reap.get());
+                slot.badge.set(chunk_cbits);
+                self.reap.set(cap.obj | REAP_CS_CHUNK);
+                if self.watched.get() != 0 {
+                    self.unwatch_space(cap.obj, cap.obj + (1u64 << cap.bits));
+                }
+                return;
+            } else {
+                self.unmap_slot(s);
+            }
         }
         if cap.ty == ObjectType::AddressSpace && cap.flags & FLAG_IO == 0 {
             // It may be a running thread's own, on any processor: each
@@ -283,8 +516,8 @@ impl<H: Hal> Kernel<H> {
     pub(crate) fn notice(&self, watched: Paddr, n: Paddr, notice: Paddr, bits: u64) -> Result<(), Error> {
         let w = self.slot(watched);
         let cap = w.cap().ok_or(Error::BadCap)?;
-        if cap.ty == ObjectType::Frame {
-            return Err(Error::WrongType);
+        if cap.ty == ObjectType::Frame && w.badge.get() & (GROW_ASPACE | GROW_CSPACE) != 0 {
+            return Err(Error::InUse);
         }
         if bits == 0 || watched == notice || n == notice {
             return Err(Error::BadArg);
@@ -298,8 +531,8 @@ impl<H: Hal> Kernel<H> {
         let ns = self.slot(notice);
         ns.meta.set(ns.meta.get() | META_NOTICE);
         ns.mprev.set(watched);
+        w.set_watch_notice(cap.ty, notice);
         w.meta.set(w.meta.get() | META_WATCHED);
-        w.mnext.set(notice);
         Ok(())
     }
 
@@ -310,16 +543,23 @@ impl<H: Hal> Kernel<H> {
     fn end_watch(&self, s: Paddr) {
         let slot = self.slot(s);
         let m = slot.meta.get();
+        let ty = ObjectType::from_u64(m & 0xFF);
         slot.meta.set(m & !(META_WATCHED | META_NOTICE));
         if m & META_NOTICE != 0 {
-            let w = self.slot(slot.mprev.get());
-            w.meta.set(w.meta.get() & !META_WATCHED);
-            w.mnext.set(0);
+            let wp = slot.mprev.get();
+            let w = self.slot(wp);
+            let wm = w.meta.get();
+            w.meta.set(wm & !META_WATCHED);
+            if let Some(wty) = ObjectType::from_u64(wm & 0xFF) {
+                w.set_watch_notice(wty, 0);
+            }
             slot.mprev.set(0);
         }
         if m & META_WATCHED != 0 {
-            let at = slot.mnext.get();
-            slot.mnext.set(0);
+            let at = slot.watch_notice();
+            if let Some(t) = ty {
+                slot.set_watch_notice(t, 0);
+            }
             let ns = self.slot(at);
             ns.meta.set(ns.meta.get() & !META_NOTICE);
             ns.mprev.set(0);
@@ -362,6 +602,18 @@ impl<H: Hal> Kernel<H> {
                         return false;
                     }
                 }
+                // Before wiping base slot 0, detach and delete any extension
+                // chunks donated via `Syscall::Grow` (each chunk's `clear_slot`
+                // queues its slots on `reap` via `REAP_CS_CHUNK`).
+                let mut chunk = s0.mnext.get();
+                s0.mnext.set(0);
+                while chunk != 0 {
+                    let next = self.slot(chunk).mnext.get();
+                    self.slot(chunk).aux.set(0);
+                    self.slot(chunk).mnext.set(0);
+                    self.clear_slot(chunk);
+                    chunk = next;
+                }
                 s0.wipe();
                 self.reaping.set(0);
                 continue;
@@ -402,6 +654,15 @@ impl<H: Hal> Kernel<H> {
                     for s in crate::thread::Thread::embedded_slots(t) {
                         self.delete_shallow(s);
                     }
+                }
+                5 => {
+                    // An extended CapSpace chunk being emptied (`REAP_CS_CHUNK`).
+                    let chunk = e & !7;
+                    let s0 = self.slot(chunk);
+                    self.reap.set(s0.next.get());
+                    s0.next.set(0);
+                    s0.aux.set(1);
+                    self.reaping.set(chunk);
                 }
                 _ => {
                     // Off the list before it is emptied: what it holds may put
@@ -512,10 +773,14 @@ impl<H: Hal> Kernel<H> {
         // A watch follows its slots (`CapNotice`): each names the other.
         let m = s.meta.get();
         if m & META_WATCHED != 0 {
-            self.slot(mn).mprev.set(dst);
+            let notice = s.watch_notice();
+            self.slot(notice).mprev.set(dst);
         }
         if m & META_NOTICE != 0 {
-            self.slot(mp).mnext.set(dst);
+            let w = self.slot(mp);
+            if let Some(wty) = ObjectType::from_u64(w.meta.get() & 0xFF) {
+                w.set_watch_notice(wty, dst);
+            }
         }
         if let Some(c) = s.cap().filter(|c| c.ty == ObjectType::Frame)
             && s.badge.get() & MAPPED != 0
@@ -523,8 +788,8 @@ impl<H: Hal> Kernel<H> {
             if mp != 0 {
                 self.slot(mp).mnext.set(dst);
             } else {
-                let vaddr = s.badge.get() & !((1u64 << silica_abi::PAGE_BITS) - 1);
-                self.aspace_replace_head(s.aux.get(), vaddr, c.bits, dst);
+                let vaddr = s.frame_vaddr();
+                self.aspace_replace_head(s.frame_aspace(), vaddr, c.bits, dst);
             }
             if mn != 0 {
                 self.slot(mn).mprev.set(dst);

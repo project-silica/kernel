@@ -919,17 +919,17 @@ fn a_flood_beside_idle_processors_pays_the_whole_time_it_holds_every_lock() {
     let flood = m.spawn(ut, FREE + 2);
     m.ok(S::ThreadControl, [FREE + 2, 2, FREE, 0, 0, 0]);
     m.retype(ut, T::Endpoint, 0, FREE + 4, 1);
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 5, FREE + 4, 15, 0, 0]);
     // Every reading of the clock is 10 us later than the last, so a call
     // that takes every lock holds them at least that long.
     let step = if cfg!(miri) { 250_000 } else { 10_000 };
     m.k.hal.now_step.set(step);
     let mut calls = 0u64;
     while m.k.thread_view(flood).state != THROTTLED {
-        let slot = FREE + 5;
-        let call = if m.cap(slot).is_none() {
-            (S::CapCopy, [SLOT_CAPSPACE, slot, FREE + 4, 15, 0, 0])
+        let call = if m.cap(FREE + 5).is_some() {
+            (S::CapMove, [SLOT_CAPSPACE, FREE + 6, FREE + 5, 0, 0, 0])
         } else {
-            (S::CapDelete, [slot, 0, 0, 0, 0, 0])
+            (S::CapMove, [SLOT_CAPSPACE, FREE + 5, FREE + 6, 0, 0, 0])
         };
         let r = m.sys_as(flood, call.0, call.1);
         assert!(r.blocked || r.status == 0, "{:?}", Error::result(r.status));
@@ -969,12 +969,13 @@ fn a_context_that_owes_many_bursts_waits_for_them_once() {
     let slow = m.spawn(ut, FREE + 2);
     m.ok(S::ThreadControl, [FREE + 2, 2, FREE, 0, 0, 0]);
     m.retype(ut, T::Endpoint, 0, FREE + 4, 1);
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 6, FREE + 4, 15, 0, 0]);
     // One call that takes every lock, each reading of the clock during it
     // eight bursts later than the last.
     let step = 8 * GLOBAL_BURST_NS;
     let before = m.k.hal.now.get();
     m.k.hal.now_step.set(step);
-    let r = m.sys_as(slow, S::CapCopy, [SLOT_CAPSPACE, FREE + 5, FREE + 4, 15, 0, 0]);
+    let r = m.sys_as(slow, S::CapMove, [SLOT_CAPSPACE, FREE + 5, FREE + 6, 0, 0, 0]);
     m.k.hal.now_step.set(0);
     assert!(!r.blocked && r.status == 0, "{:?}", Error::result(r.status));
     let held = m.k.hal.now.get() - before;
@@ -2165,4 +2166,224 @@ fn clearing_memory_stops_no_other_processor() {
     assert!(m.is_zero(m.cap(FREE).unwrap().obj, 1 << bits));
     let took = m.k.global_entries() - before;
     assert!(took <= 1, "clearing one object's memory took every lock {took} times");
+}
+
+/// Wave 1 trust-boundary regression tests (written before implementation).
+/// 1. `CapNotice` must work on `Frame` capabilities (both unmapped and mapped) so
+///    services like `compositor` receive revocation signals on client-lent frames.
+#[test]
+fn wave1_cap_notice_works_on_mapped_frame() {
+    let m = Machine::new(16);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Frame, 12, FREE, 1);
+    m.retype(ut, T::Notification, 0, FREE + 1, 1);
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 2, FREE, Rights::READ.0 as u64, 0, 0]);
+    m.ok(S::Map, [SLOT_ASPACE, FREE + 2, 0x2000_0000, Rights::READ.0 as u64, 0, 0]);
+    m.ok(S::CapNotice, [FREE + 2, FREE + 1, FREE + 3, 0x42, 0, 0]);
+    // Revoking the lender's frame must delete the derived frame AND signal the notice.
+    m.ok(S::CapRevoke, [FREE, 0, 0, 0, 0, 0]);
+    m.ok(S::Recv, [FREE + 1, 1, 0, 0, 0, 0]);
+    assert_eq!(m.arg(m.root, 0), 0x42, "CapNotice on mapped Frame did not signal on revocation");
+}
+
+/// 2. Capability-passing IPC, `CapCopy`, and leaf `Retype` must not serialize
+///    the whole machine through `go_global()`.
+#[test]
+fn wave1_cap_copy_and_retype_avoid_go_global() {
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
+    let (ut, _) = m.big_untyped();
+    // Pre-create an endpoint so we have something to copy.
+    m.retype(ut, T::Endpoint, 0, FREE, 1);
+    let before = m.k.global_entries();
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 1, FREE, Rights::ALL.0 as u64, 0, 0]);
+    m.ok(S::Retype, [ut, T::Frame as u64, 12, SLOT_CAPSPACE, FREE + 2, 1]);
+    let took = m.k.global_entries() - before;
+    assert_eq!(took, 0, "CapCopy/Retype took go_global() {took} times");
+}
+
+/// 3. `FAULT_CONTINUE` must support optional `SP` (word 2) and `ARG[0]` (word 3)
+///    so Wasm/JIT trap handlers can redirect to a trap stub with stack & arg in one reply.
+#[test]
+fn wave1_fault_continue_updates_sp_and_arg0() {
+    let m = Machine::new(16);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Thread, 0, FREE, 1);
+    m.retype(ut, T::Endpoint, 0, FREE + 1, 1);
+    let child = m.cap(FREE).unwrap().obj;
+    m.ok(S::ThreadConfigure, [FREE, silica_abi::SAME, silica_abi::SAME, FREE + 1, 0, 0]);
+    m.ok(S::ThreadControl, [FREE, 2, SLOT_CONTEXT, 0, 0, 0]);
+    m.ok(S::ThreadStart, [FREE, 0x10_0000, 0x20_0000, 0, 1, 0]);
+    // Put handler receiving on fault endpoint, then switch to child and fault.
+    m.sys(S::Recv, [FREE + 1, 0, 0, 0, 0, 0]);
+    assert_eq!(m.k.current(), child);
+    m.k.enter();
+    m.k.fault(Fault::Page, 0xDEAD_0000, 0);
+    m.k.schedule();
+    m.k.leave();
+    // Handler woke up; reply with FAULT_CONTINUE + new IP + new SP + new ARG[0].
+    let info = MsgInfo::new(0, 4).0;
+    m.ok(S::ReplyRecv, [0, info, silica_abi::FAULT_CONTINUE, 0x30_0000, 0x40_0000, 0x1234]);
+    let r = m.k.regs(child);
+    assert_eq!(r[TestHal::IP].get(), 0x30_0000);
+    assert_eq!(r[TestHal::SP].get(), 0x40_0000, "FAULT_CONTINUE ignored SP in word 2");
+    assert_eq!(r[TestHal::ARG[0]].get(), 0x1234, "FAULT_CONTINUE ignored ARG[0] in word 3");
+}
+
+/// 4. `Syscall::Protect` enforces W^X, never escalates beyond the mapped Frame
+///    capability's rights, supports `PROT_NONE`, splits 2 MiB leaves cleanly,
+///    and never leaks split page tables on `Unmap`.
+#[test]
+fn wave1_protect_enforces_wx_and_frame_rights_and_splits_2m() {
+    let m = Machine::new(HOSTILE_MIB);
+    let (ut, _) = m.big_untyped();
+    let rw = (Rights::READ.0 | Rights::WRITE.0) as u64;
+    let rx = (Rights::READ.0 | Rights::EXEC.0) as u64;
+    let rwx = (Rights::READ.0 | Rights::WRITE.0 | Rights::EXEC.0) as u64;
+
+    // Map a read-only Frame and attempt escalation via Protect.
+    m.retype(ut, T::Frame, 12, FREE, 1);
+    narrowed(&m, FREE, FREE + 1, Rights::READ);
+    m.ok(S::Map, [SLOT_ASPACE, FREE + 1, 0x2000_0000, Rights::READ.0 as u64, 0, 0]);
+    assert_eq!(m.err(S::Protect, [SLOT_ASPACE, 0x2000_0000, 4096, rw, 0, 0]), Error::NoRights, "escalated RO frame to RW");
+    assert_eq!(m.err(S::Protect, [SLOT_ASPACE, 0x2000_0000, 4096, rx, 0, 0]), Error::NoRights, "escalated RO frame to RX");
+    assert_eq!(m.err(S::Protect, [SLOT_ASPACE, 0x2000_0000, 4096, rwx, 0, 0]), Error::BadArg, "W^X violation");
+    // PROT_NONE -> READ round-trip works without unmapping.
+    m.ok(S::Protect, [SLOT_ASPACE, 0x2000_0000, 4096, Rights::NONE.0 as u64, 0, 0]);
+    assert_eq!(m.err(S::Map, [SLOT_ASPACE, FREE, 0x2000_0000, rw, 0, 0]), Error::Overlap, "PROT_NONE page must stay reserved");
+    m.ok(S::Protect, [SLOT_ASPACE, 0x2000_0000, 4096, Rights::READ.0 as u64, 0, 0]);
+
+    // RW -> RX atomic JIT flip on a full-rights Frame (syncs icache).
+    m.retype(ut, T::Frame, 12, FREE + 2, 1);
+    m.ok(S::Map, [SLOT_ASPACE, FREE + 2, 0x2001_0000, rw, 0, 0]);
+    let syncs = m.k.hal.icache_syncs.get();
+    m.ok(S::Protect, [SLOT_ASPACE, 0x2001_0000, 4096, rx, 0, 0]);
+    assert_eq!(m.k.hal.icache_syncs.get(), syncs + 1, "Protect granting EXEC must sync icache");
+    m.ok(S::Protect, [SLOT_ASPACE, 0x2001_0000, 4096, rw, 0, 0]);
+
+    // 2 MiB leaf partial Protect splits atomically and unmaps without leaking page tables.
+    m.retype(ut, T::Frame, 21, FREE + 3, 1);
+    m.ok(S::Map, [SLOT_ASPACE, FREE + 3, 0x2200_0000, rw, 0, 0]);
+    m.ok(S::Protect, [SLOT_ASPACE, 0x2200_1000, 4096, rx, 0, 0]);
+    assert!(m.k.translate(m.cap(SLOT_ASPACE).unwrap().obj, 0x2200_0000).is_some());
+    assert!(m.k.translate(m.cap(SLOT_ASPACE).unwrap().obj, 0x2200_1000).is_some());
+    m.ok(S::Unmap, [FREE + 3, 0, 0, 0, 0, 0]);
+    assert!(m.k.translate(m.cap(SLOT_ASPACE).unwrap().obj, 0x2200_1000).is_none());
+}
+
+/// 5. `Syscall::Grow` expands both `AddressSpace` page tables and `CapSpace`
+///    slot tables dynamically, rejects non-sole frames, and safely tears down
+///    if the donated chunk's ancestor Untyped is revoked early (zero UAF).
+#[test]
+fn wave1_grow_aspace_and_cspace_and_revocation_safety() {
+    let m = Machine::new(HOSTILE_MIB);
+    let (ut, _) = m.big_untyped();
+    // Split two separate child Untypeds to test cross-Untyped early revocation.
+    m.retype(ut, T::Untyped, 18, FREE, 2);
+    let (u_obj, u_chunk) = (FREE, FREE + 1);
+
+    // Minimal 16 KiB AddressSpace (only 2 table pages — cannot even map 1 page!).
+    m.retype(u_obj, T::AddressSpace, 14, FREE + 2, 1);
+    m.retype(u_obj, T::Frame, 12, FREE + 3, 1);
+    assert_eq!(m.err(S::Map, [FREE + 2, FREE + 3, 0x1000_0000, 3, 0, 0]), Error::NoMemory);
+
+    // Non-sole Frame cannot be donated (prevents attacker mapping page tables!).
+    m.retype(u_chunk, T::Frame, 14, FREE + 4, 1);
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 5, FREE + 4, 3, 0, 0]);
+    assert_eq!(m.err(S::Grow, [FREE + 2, FREE + 4, 0, 0, 0, 0]), Error::InUse);
+    m.ok(S::CapDelete, [FREE + 5, 0, 0, 0, 0, 0]);
+
+    // Sole 16 KiB Frame adds 3 table pages -> Map now succeeds!
+    m.ok(S::Grow, [FREE + 2, FREE + 4, 0, 0, 0, 0]);
+    assert!(m.cap(FREE + 4).is_none(), "Grow must consume caller's Frame slot");
+    m.ok(S::Map, [FREE + 2, FREE + 3, 0x1000_0000, 3, 0, 0]);
+    assert!(m.k.translate(m.cap(FREE + 2).unwrap().obj, 0x1000_0000).is_some());
+
+    // Early revocation of `u_chunk` must cleanly detach and clear mappings in FREE+2 (zero UAF!).
+    m.ok(S::CapRevoke, [u_chunk, 0, 0, 0, 0, 0]);
+    assert!(m.k.translate(m.cap(FREE + 2).unwrap().obj, 0x1000_0000).is_none());
+
+    // CapSpace growth: 16-slot base CapSpace (bits=4) grows with an 8 KiB Frame (+127 slots).
+    m.retype(u_obj, T::CapSpace, 4, FREE + 6, 1);
+    m.retype(u_chunk, T::Frame, 13, FREE + 7, 1);
+    m.retype(u_obj, T::Endpoint, 0, FREE + 8, 1);
+    assert_eq!(m.err(S::CapCopy, [FREE + 6, 20, FREE + 8, 15, 0, 0]), Error::BadCap);
+    m.ok(S::Grow, [FREE + 6, FREE + 7, 0, 0, 0, 0]);
+    m.ok(S::CapCopy, [FREE + 6, 20, FREE + 8, 15, 0, 0]);
+    m.ok(S::CapCopy, [FREE + 6, 140, FREE + 8, 15, 0, 0]);
+    // Early revocation of `u_chunk` reaps the extended slots cleanly.
+    m.ok(S::CapRevoke, [u_chunk, 0, 0, 0, 0, 0]);
+    assert_eq!(m.err(S::CapCopy, [FREE + 6, 20, FREE + 8, 15, 0, 0]), Error::BadCap);
+}
+
+/// 6. `Syscall::ThreadRegs` refuses live threads, reads/writes full GPR, TLS,
+///    and FPU state on suspended/faulted threads, and blocks non-canonical or
+///    privileged flag injection.
+#[test]
+fn wave1_thread_regs_reads_writes_and_blocks_escalation() {
+    let m = Machine::new(16);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Thread, 0, FREE, 1);
+    m.retype(ut, T::Frame, 12, FREE + 1, 1);
+    let child = m.cap(FREE).unwrap().obj;
+    let buf_pa = m.cap(FREE + 1).unwrap().obj;
+    m.ok(S::ThreadConfigure, [FREE, silica_abi::SAME, silica_abi::SAME, 0, 0, 0]);
+    m.ok(S::ThreadControl, [FREE, 2, SLOT_CONTEXT, 0, 0, 0]);
+    // Running thread cannot be mutated (`InUse`).
+    m.ok(S::ThreadStart, [FREE, 0x10_0000, 0x20_0000, 0xABCD, 1, 0]);
+    assert_eq!(m.err(S::ThreadRegs, [FREE, silica_abi::REGS_READ, FREE + 1, 0, 0, 0]), Error::InUse);
+
+    // Suspend thread -> read full register snapshot + FPU.
+    m.ok(S::ThreadControl, [FREE, 0, 0, 0, 0, 0]);
+    m.ok(S::ThreadRegs, [FREE, silica_abi::REGS_READ | silica_abi::REGS_INCLUDE_FPU, FREE + 1, 0, 0, 0]);
+    let regs_off = core::mem::offset_of!(silica_abi::ThreadRegsBuf, regs) as u64;
+    assert_eq!(m.k.phys.read_word(buf_pa + regs_off + TestHal::IP as u64 * 8), 0x10_0000);
+    assert_eq!(m.k.phys.read_word(buf_pa + regs_off + TestHal::ARG[0] as u64 * 8), 0xABCD);
+
+    // Try hostile write with non-canonical IP -> BadArg.
+    m.k.phys.write_val(buf_pa + regs_off + TestHal::IP as u64 * 8, &0xFFFF_8000_0000_0000u64);
+    assert_eq!(m.err(S::ThreadRegs, [FREE, silica_abi::REGS_WRITE, FREE + 1, 0, 0, 0]), Error::BadArg);
+
+    // Try hostile write with IOPL=3 & IF=0 in RFLAGS -> must be sanitized to IF=1, IOPL=0!
+    m.k.phys.write_val(buf_pa + regs_off + TestHal::IP as u64 * 8, &0x55_0000u64);
+    m.k.phys.write_val(buf_pa + regs_off + TestHal::FLAGS as u64 * 8, &0x3001u64); // CF=1, IOPL=3, IF=0
+    m.k.phys.write_val(buf_pa + 40, &0x70_0000u64); // tls_base
+    m.ok(S::ThreadRegs, [FREE, silica_abi::REGS_WRITE, FREE + 1, 0, 0, 0]);
+    assert_eq!(m.k.regs(child)[TestHal::IP].get(), 0x55_0000);
+    assert_eq!(m.k.regs(child)[TestHal::TLS_REG].get(), 0x70_0000);
+    let fl = m.k.regs(child)[TestHal::FLAGS].get();
+    assert_eq!(fl & 0x3000, 0, "IOPL must be stripped");
+    assert_eq!(fl & 0x200, 0x200, "IF must remain set");
+    assert_eq!(fl & 1, 1, "user CF preserved");
+}
+
+/// 7. Capability-passing `Call` + `ReplyRecv` (DERIVE/DUPLICATE/MINT) across
+///    two processors must not invoke `go_global()`.
+#[test]
+fn wave1_cap_passing_ipc_avoids_go_global() {
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Endpoint, 0, FREE, 1);
+    m.retype(ut, T::Frame, 12, FREE + 1, 1);
+    m.retype(ut, T::Frame, 13, FREE + 2, 1); // server IPC buffer
+    let srv = m.spawn(ut, FREE + 3);
+    m.ok(S::ThreadConfigure, [FREE + 3, silica_abi::SAME, silica_abi::SAME, 0, FREE + 2, 0]);
+    m.move_to(FREE + 3, 1);
+    m.settle(1);
+    m.on(1);
+    let srv_buf = m.cap(FREE + 2).unwrap().obj;
+    m.k.phys.write_val(srv_buf + silica_abi::IPC_RECV as u64, &(FREE + 10));
+    assert!(m.sys_as(srv, S::Recv, [FREE, 0, 0, 0, 0, 0]).blocked);
+
+    m.on(0);
+    let cli_buf = m.cap(SLOT_IPCBUF).unwrap().obj;
+    m.k.phys.write_val(cli_buf + silica_abi::IPC_CAPS as u64, &((silica_abi::IPC_CAP_DERIVE << 60) | (FREE + 1)));
+    let before = m.k.global_entries();
+    let info = MsgInfo::with_caps(0, 0, 1).0;
+    assert!(m.sys(S::Call, [FREE, info, 0, 0, 0, 0]).blocked);
+    m.on(1);
+    m.settle(1);
+    assert!(m.cap(FREE + 10).is_some(), "derived frame capability was not received");
+    assert!(m.sys_as(srv, S::ReplyRecv, [FREE, 0, 0, 0, 0, 0]).blocked);
+    let took = m.k.global_entries() - before;
+    assert_eq!(took, 0, "cap-passing Call/ReplyRecv took go_global() {took} times");
 }

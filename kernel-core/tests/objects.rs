@@ -1077,9 +1077,10 @@ fn unmapping_brings_a_processor_running_in_that_address_space_into_the_kernel() 
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::Frame, 12, FREE + 5, 1);
     m.ok(S::Map, [SLOT_ASPACE, FREE + 5, 0x3000_0000, 3, 0, 0]);
-    let (kicks, flushes) = (m.k.hal.kicks.borrow().len(), m.k.hal.flushes.get());
+    let (kicks, waited, flushes) = (m.k.hal.kicks.borrow().len(), m.k.hal.waited.borrow().len(), m.k.hal.flushes.get());
     m.ok(S::Unmap, [FREE + 5, 0, 0, 0, 0, 0]);
-    assert_eq!(m.k.hal.kicks.borrow()[kicks..], [(1, true)], "processor 1 runs a thread in the root address space");
+    assert_eq!(m.k.hal.kicks.borrow()[kicks..], [(1, false)], "processor 1 kicked in parallel pass 1");
+    assert_eq!(m.k.hal.waited.borrow()[waited..], [1], "processor 1 waited on in pass 2");
     assert_eq!(m.k.hal.resets.get(), 0);
     m.settle(1);
     assert_eq!(m.k.hal.resets.get(), 0, "1-page shootdown flushes selectively without a full TLB reset");
@@ -2250,11 +2251,17 @@ fn a_notice_is_signalled_once_whenever_its_capability_goes_and_never_otherwise()
     assert_eq!(watch_of(&m, mine), (0, 0));
     m.ok(S::CapDelete, [mine, 0, 0, 0, 0, 0]);
 
-    // Refusals.
+    // Refusals (and Frame watch support).
     m.ok(S::CapCopy, [SLOT_CAPSPACE, mine, ep, 15, 0, 0]);
     let frame = FREE + 8;
     m.retype(ut, T::Frame, 12, frame, 1);
-    assert_eq!(m.err(S::CapNotice, [frame, n, notice, 1, 0, 0]), Error::WrongType, "a Frame");
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 13, frame, 3, 0, 0]);
+    m.ok(S::Map, [SLOT_ASPACE, FREE + 13, 0x2200_0000, 3, 0, 0]);
+    m.ok(S::CapNotice, [FREE + 13, n, notice, 0b10_0000, 0, 0]);
+    m.ok(S::CapMove, [SLOT_CAPSPACE, FREE + 14, FREE + 13, 0, 0, 0]);
+    m.ok(S::CapRevoke, [frame, 0, 0, 0, 0, 0]);
+    assert!(m.cap(FREE + 14).is_none() && m.cap(notice).is_none());
+    assert_eq!(pending(), 0b10_0000, "mapped and moved Frame triggers CapNotice on revoke");
     assert_eq!(m.err(S::CapNotice, [mine, ep, notice, 1, 0, 0]), Error::WrongType, "not a notification");
     assert_eq!(m.err(S::CapNotice, [mine, n, notice, 0, 0, 0]), Error::BadArg, "no bits");
     assert_eq!(m.err(S::CapNotice, [mine, n, mine, 1, 0, 0]), Error::BadArg, "the notice in the watched slot");

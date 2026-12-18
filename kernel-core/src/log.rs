@@ -300,19 +300,24 @@ impl<H: Hal> fmt::Write for Console<'_, H> {
     }
 }
 
+/// Out-of-line formatting helper for [`crate::klog!`]: keeps every cold log call site
+/// to a single call instruction instead of inlining a 200-byte stack buffer,
+/// `write_str`, and `flush` at dozens of boot/error sites.
+#[cold]
+#[inline(never)]
+pub fn klog_fmt<H: Hal>(k: &crate::kernel::Kernel<H>, args: fmt::Arguments<'_>) {
+    use core::fmt::Write as _;
+    let mut c = Console::new_klog(&k.hal, &k.phys, k.klog_pa.load(Ordering::Acquire));
+    let _ = c.write_fmt(args);
+    let _ = c.write_str("\r\n");
+    c.flush();
+}
+
 /// Write one line to the kernel console and mirror it to the kernel log ring.
 #[macro_export]
 macro_rules! klog {
     ($k:expr, $($arg:tt)*) => {{
-        use core::fmt::Write as _;
-        let mut c = $crate::log::Console::new_klog(
-            &$k.hal,
-            &$k.phys,
-            $k.klog_pa.load(core::sync::atomic::Ordering::Acquire),
-        );
-        let _ = write!(c, $($arg)*);
-        let _ = c.write_str("\r\n");
-        c.flush();
+        $crate::log::klog_fmt(&*($k), core::format_args!($($arg)*));
     }};
 }
 

@@ -771,6 +771,10 @@ const AP_EL0: u64 = 1 << 6;
 const AP_RO: u64 = 1 << 7;
 const SH_INNER: u64 = 3 << 8;
 const NG: u64 = 1 << 11;
+/// Software-available PTE bits (55..56) recording the underlying Frame
+/// capability's maximum rights for `Syscall::Protect` (ignored by hardware).
+const PTE_SW_MAX_W: u64 = 1 << 55;
+const PTE_SW_MAX_X: u64 = 1 << 56;
 
 impl Hal for Arm {
     const IP: usize = cpu::REG_PC;
@@ -786,14 +790,47 @@ impl Hal for Arm {
     const USER_TOP: u64 = 0x0000_7FFF_FFFF_F000;
     /// The kernel runs on TTBR1; TTBR0 holds only the program's half.
     const KERNEL_IN_ROOT: bool = false;
+    const BROADCAST_TLB: bool = true;
+    const ARCH_ID: u32 = silica_abi::ARCH_AARCH64;
+    const TLS_REG: usize = cpu::REG_TLS;
+
+    fn sanitize_flags(flags: u64) -> u64 {
+        // Keep user NZCV condition flags only; EL0t mode and DAIF remain 0.
+        flags & 0xF000_0000
+    }
+
+    fn fpu_size(&self) -> usize {
+        512
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_thread_state(&self, phys: &Phys, thread: Paddr) {
+        let area = phys.ptr(thread + kernel_core::thread::FPU_OFFSET as u64);
+        let regs = kernel().regs(thread);
+        // SAFETY: `thread` is the live loaded 4 KiB Thread object on this CPU.
+        unsafe {
+            cpu::silica_simd_save(area);
+            regs[cpu::REG_FPCTL].set(cpu::silica_fp_control());
+        }
+    }
+
+    fn has_1g(&self) -> bool {
+        true
+    }
 
     fn pte_table(table: Paddr) -> u64 {
         table | 0b11
     }
     fn pte_leaf(frame: Paddr, rights: Rights, level: u8, cache: kernel_core::hal::Cache) -> u64 {
-        // User memory: EL0 access, not global (tagged by address space),
-        // never executable by the kernel.
-        let mut e = frame | AF | NG | AP_EL0 | SH_INNER | PXN;
+        Self::pte_leaf_max(frame, rights, rights, level, cache)
+    }
+    fn pte_leaf_max(frame: Paddr, rights: Rights, cap_rights: Rights, level: u8, cache: kernel_core::hal::Cache) -> u64 {
+        // User memory: not global (tagged by ASID), never executable by EL1.
+        let mut e = frame | AF | NG | SH_INNER | PXN;
+        if rights.has(Rights::READ) {
+            e |= AP_EL0;
+        }
         e |= if level == 0 { PAGE_L3 } else { BLOCK_L2 };
         if !rights.has(Rights::WRITE) {
             e |= AP_RO;
@@ -801,12 +838,46 @@ impl Hal for Arm {
         if !rights.has(Rights::EXEC) {
             e |= UXN;
         }
+        if cap_rights.has(Rights::WRITE) {
+            e |= PTE_SW_MAX_W;
+        }
+        if cap_rights.has(Rights::EXEC) {
+            e |= PTE_SW_MAX_X;
+        }
         match cache {
             kernel_core::hal::Cache::Normal => {}
             kernel_core::hal::Cache::Device => e |= ATTR_DEVICE,
             kernel_core::hal::Cache::WriteCombine => e |= ATTR_WC,
         }
         e
+    }
+    fn pte_meta(pte: u64) -> (Rights, Rights, kernel_core::hal::Cache) {
+        let mut cur = 0u8;
+        if pte & AP_EL0 != 0 {
+            cur |= Rights::READ.0;
+        }
+        if pte & AP_RO == 0 {
+            cur |= Rights::WRITE.0;
+        }
+        if pte & UXN == 0 {
+            cur |= Rights::EXEC.0;
+        }
+        let mut max = Rights::READ.0;
+        if pte & PTE_SW_MAX_W != 0 {
+            max |= Rights::WRITE.0;
+        }
+        if pte & PTE_SW_MAX_X != 0 {
+            max |= Rights::EXEC.0;
+        }
+        let attr = pte & (7 << 2);
+        let cache = if attr == ATTR_DEVICE {
+            kernel_core::hal::Cache::Device
+        } else if attr == ATTR_WC {
+            kernel_core::hal::Cache::WriteCombine
+        } else {
+            kernel_core::hal::Cache::Normal
+        };
+        (Rights(cur), Rights(max), cache)
     }
     fn pte_present(pte: u64) -> bool {
         pte & 1 != 0
@@ -901,6 +972,30 @@ impl Hal for Arm {
                 }
             }
             asm!("dsb nsh", "isb", options(nostack, preserves_flags));
+        }
+    }
+
+    fn tlb_flush_all(&self, root: Paddr, vaddr: u64, len: u64) {
+        if ttbr0() != root {
+            // Broadcast VMALLE1IS when modifying an address space not loaded on
+            // this CPU (its per-CPU ASIDs differ across cores).
+            // SAFETY: TLB maintenance only drops cached translations.
+            unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack, preserves_flags)) }
+            return;
+        }
+        // Because each CPU allocates its own per-CPU ASID for `root`, broadcast
+        // by VA across all ASIDs (`vaae1is`) or `vmalle1is` for large ranges.
+        // SAFETY: TLB maintenance only drops cached translations.
+        unsafe {
+            asm!("dsb ishst", options(nostack, preserves_flags));
+            if len > 32 * 4096 {
+                asm!("tlbi vmalle1is", options(nostack, preserves_flags));
+            } else {
+                for page in (vaddr..vaddr + len).step_by(4096) {
+                    asm!("tlbi vaae1is, {}", in(reg) (page >> 12) & 0xFFF_FFFF_FFFF, options(nostack, preserves_flags));
+                }
+            }
+            asm!("dsb ish", "isb", options(nostack, preserves_flags));
         }
     }
 
@@ -1044,6 +1139,24 @@ impl Hal for Arm {
         let mut stall = kernel_core::smp::Stall::new();
         let mut resent = false;
         while wait && them.mode.is_user() {
+            let now = self.now();
+            stall.turn(now, cpu, "entered the kernel when asked");
+            if !resent && stall.longer_than(now, 1_000_000_000) {
+                resent = true;
+                gic::kick(them.mpidr.load(Ordering::Relaxed));
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    fn wait_in_kernel(&self, cpu: usize) {
+        let Some(them) = cpu::percpu_of(cpu) else { return };
+        if !them.online.load(Ordering::Acquire) {
+            return;
+        }
+        let mut stall = kernel_core::smp::Stall::new();
+        let mut resent = false;
+        while them.mode.is_user() {
             let now = self.now();
             stall.turn(now, cpu, "entered the kernel when asked");
             if !resent && stall.longer_than(now, 1_000_000_000) {

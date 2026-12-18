@@ -604,3 +604,95 @@ fn memory_is_zeroed_by_one_processor_at_a_time_and_never_once_it_is_an_object() 
         assert!(s.made.with(|p| unsafe { *p }));
     });
 }
+
+/// Wave 1: `Slot::set` under `cdt_lock` publishes `obj`/`badge` before `meta`
+/// with Release, so a concurrent lock-free reader (`Slot::cap` with Acquire)
+/// either sees an empty slot or the complete capability — never a torn half.
+#[test]
+fn cdt_lock_publishes_slot_cleanly_to_concurrent_reader() {
+    struct S {
+        cpu_locks: [Lock; 2],
+        cdt_lock: Lock,
+        obj: Word,
+        badge: Word,
+        meta: Word,
+    }
+    loom::model(|| {
+        let s = Arc::new(S {
+            cpu_locks: [Lock::new(), Lock::new()],
+            cdt_lock: Lock::new(),
+            obj: Word::new(),
+            badge: Word::new(),
+            meta: Word::new(),
+        });
+        let writer = {
+            let s = s.clone();
+            thread::spawn(move || {
+                s.cpu_locks[0].lock();
+                s.cdt_lock.lock();
+                s.obj.set(0x1234_0000);
+                s.badge.set(0xBEEF);
+                s.meta.publish(5); // Frame type tag
+                s.cdt_lock.unlock();
+                s.cpu_locks[0].unlock();
+            })
+        };
+        s.cpu_locks[1].lock();
+        if s.meta.load_acquire() != 0 {
+            assert_eq!(s.obj.get(), 0x1234_0000);
+            assert_eq!(s.badge.get(), 0xBEEF);
+        }
+        s.cpu_locks[1].unlock();
+        writer.join().unwrap();
+    });
+}
+
+/// Wave 1: Two processors concurrently mapping the same `Frame` slot into two
+/// distinct `AddressSpace`s under per-`AddressSpace` locks (`AsHeader::lock`)
+/// + atomic `MAPPING_BUSY` claim on `Slot::badge`: exactly one succeeds and
+/// publishes `(aspace, vaddr | MAPPED)`, and the other fails with `Mapped`.
+#[test]
+fn per_aspace_lock_and_frame_claim_prevent_double_map() {
+    const MAPPED: u64 = 1;
+    struct S {
+        cpu_locks: [Lock; 2],
+        as_locks: [Lock; 2],
+        badge: Word,
+        aux: Word,
+    }
+    fn try_map(s: &S, cpu: usize, as_id: u64) -> bool {
+        const MAPPED: u64 = 1;
+        const BUSY: u64 = 1 << 3;
+        s.cpu_locks[cpu].lock();
+        s.as_locks[cpu].lock();
+        let cur = s.badge.load_acquire();
+        let ok = if cur & (MAPPED | BUSY) == 0 && s.badge.swap_if(cur, cur | BUSY) {
+            s.aux.set(as_id);
+            s.badge.publish((as_id << 12) | MAPPED);
+            true
+        } else {
+            false
+        };
+        s.as_locks[cpu].unlock();
+        s.cpu_locks[cpu].unlock();
+        ok
+    }
+    loom::model(|| {
+        let s = Arc::new(S {
+            cpu_locks: [Lock::new(), Lock::new()],
+            as_locks: [Lock::new(), Lock::new()],
+            badge: Word::new(),
+            aux: Word::new(),
+        });
+        let t0 = {
+            let s = s.clone();
+            thread::spawn(move || try_map(&s, 0, 1))
+        };
+        let r1 = try_map(&s, 1, 2);
+        let r0 = t0.join().unwrap();
+        assert_ne!(r0, r1, "exactly one CPU must win mapping the same Frame slot");
+        let winner = if r0 { 1 } else { 2 };
+        assert_eq!(s.badge.load_acquire(), (winner << 12) | MAPPED);
+        assert_eq!(s.aux.get(), winner);
+    });
+}

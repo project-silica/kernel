@@ -46,10 +46,11 @@ use silica_abi::NONBLOCK;
 pub use silica_abi::Syscall;
 pub use silica_abi::root;
 pub use silica_abi::{
-    ASPACE_IO, ASPACE_ISOLATED, Error, FAULT_CONTINUE, FAULT_FETCH, FAULT_LABEL, FAULT_MAP, FAULT_PRESENT, FAULT_RESUME, FAULT_WRITE,
-    FRAME_CACHED, Fault, IPC_BUFFER_BITS, IRQ_ACTIVE_LOW, IRQ_LEVEL, IRQ_LINES, IRQ_MSI, KEEP, LARGE_BITS, LISTEN_SHIFT, MsgInfo,
-    ObjectType, PAGE_BITS, Rights, SAME, SCHED_DEADLINE, SCHED_DEFAULT_WEIGHT, SCHED_FAIR, SCHED_MAX_WEIGHT, THREAD_INACTIVE,
-    THREAD_RECEIVING, THREAD_REPLY, THREAD_RUNNABLE, THREAD_SENDING,
+    ARCH_AARCH64, ARCH_RISCV64, ARCH_X86_64, ASPACE_IO, ASPACE_ISOLATED, Error, FAULT_CONTINUE, FAULT_FETCH, FAULT_LABEL, FAULT_MAP,
+    FAULT_PRESENT, FAULT_RESUME, FAULT_WRITE, FRAME_CACHED, Fault, GIGA_BITS, IPC_BUFFER_BITS, IRQ_ACTIVE_LOW, IRQ_LEVEL, IRQ_LINES,
+    IRQ_MSI, KEEP, LARGE_BITS, LISTEN_SHIFT, MsgInfo, ObjectType, PAGE_BITS, REGS_HAS_FPU, REGS_INCLUDE_FPU, REGS_READ, REGS_VERSION,
+    REGS_WRITE, Rights, SAME, SCHED_DEADLINE, SCHED_DEFAULT_WEIGHT, SCHED_FAIR, SCHED_MAX_WEIGHT, THREAD_FPU_BYTES, THREAD_INACTIVE,
+    THREAD_RECEIVING, THREAD_REGS_WORDS, THREAD_REPLY, THREAD_RUNNABLE, THREAD_SENDING, ThreadRegsBuf,
 };
 
 /// Platform API level (`spec/CI_RELEASE.md` section 7).
@@ -275,6 +276,16 @@ pub unsafe fn fault_continue(ip: u64) -> Result<()> {
     sys(Syscall::ReplyRecv, [0, MsgInfo::new(0, 2).0, FAULT_CONTINUE, ip, 0, 0]).map(|_| ())
 }
 
+/// Like [`fault_continue`], also setting the thread's stack pointer (when
+/// `sp != 0`) and first argument register (`arg0`) in the same reply.
+///
+/// # Safety
+/// `ip` and `sp` must be valid code and stack addresses in the thread's space.
+#[allow(unsafe_code)]
+pub unsafe fn fault_continue_regs(ip: u64, sp: u64, arg0: u64) -> Result<()> {
+    sys(Syscall::ReplyRecv, [0, MsgInfo::new(0, 4).0, FAULT_CONTINUE, ip, sp, arg0]).map(|_| ())
+}
+
 /// Let another runnable thread use the processor.
 pub fn yield_now() {
     let _ = sys(Syscall::Yield, [0; 6]);
@@ -378,6 +389,43 @@ pub unsafe fn unmap(frame: Cap) -> Result<()> {
 #[allow(unsafe_code)]
 pub unsafe fn unmap_range(space: Cap, at: usize, len: usize) -> Result<u64> {
     sys(Syscall::Unmap, [space.0, at as u64, len as u64, 0, 0, 0]).map(|r| r[0])
+}
+
+/// Atomically update page-table permissions for `[vaddr, vaddr + len)` in
+/// `aspace` without unmapping, enforcing W^X and every mapped frame's rights.
+/// `Rights::NONE` marks pages inaccessible (`PROT_NONE` guard pages).
+///
+/// # Safety
+/// Tightening permissions while other threads execute or write in the range
+/// may cause faults once the protection takes effect.
+#[allow(unsafe_code)]
+pub unsafe fn protect(aspace: Cap, vaddr: usize, len: usize, rights: Rights) -> Result<()> {
+    sys(Syscall::Protect, [aspace.0, vaddr as u64, len as u64, rights.0 as u64, 0, 0]).map(|_| ())
+}
+
+/// Donate an unmapped normal RAM `frame` (`READ|WRITE`, `bits >= 13`, sole
+/// capability) to dynamically expand an `AddressSpace` page-table pool or a
+/// `CapSpace`'s slot capacity (`Syscall::Grow`). Moves `frame` out of its slot.
+pub fn grow(target: Cap, frame: Cap) -> Result<()> {
+    sys(Syscall::Grow, [target.0, frame.0, 0, 0, 0, 0]).map(|_| ())
+}
+
+/// Read a suspended or fault-blocked thread's registers into `frame` at
+/// 8-byte-aligned byte offset `offset` as a [`ThreadRegsBuf`].
+pub fn thread_regs_read(thread: Cap, frame: Cap, offset: usize, include_fpu: bool) -> Result<()> {
+    let op = REGS_READ | if include_fpu { REGS_INCLUDE_FPU } else { 0 };
+    sys(Syscall::ThreadRegs, [thread.0, op, frame.0, offset as u64, 0, 0]).map(|_| ())
+}
+
+/// Write validated registers from a [`ThreadRegsBuf`] in `frame` at `offset`
+/// into a suspended or fault-blocked thread.
+///
+/// # Safety
+/// The target thread will resume execution with the supplied user registers.
+#[allow(unsafe_code)]
+pub unsafe fn thread_regs_write(thread: Cap, frame: Cap, offset: usize, include_fpu: bool) -> Result<()> {
+    let op = REGS_WRITE | if include_fpu { REGS_INCLUDE_FPU } else { 0 };
+    sys(Syscall::ThreadRegs, [thread.0, op, frame.0, offset as u64, 0, 0]).map(|_| ())
 }
 
 /// Be told when the capability in slot `watched` goes: whatever deletes it
