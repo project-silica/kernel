@@ -696,3 +696,76 @@ fn per_aspace_lock_and_frame_claim_prevent_double_map() {
         assert_eq!(s.aux.get(), winner);
     });
 }
+
+/// Wave 1 TOCTOU regression: processor 0 concurrently populates an empty slot
+/// via `CapCopy` (holding only `cpu[0].lock` + `cdt_lock`) with an endpoint
+/// owned by processor 1, while processor 2 executes `Call` through that slot.
+/// Even if `is_local` on processor 2 observed the slot empty (`None`), the
+/// re-check in `dispatch` observes `!queue_is_local` and returns `Preempted`
+/// instead of mutating processor 1's queue without `cpu[1].lock`.
+#[test]
+fn concurrent_capcopy_cannot_cause_unlocked_remote_queue_access() {
+    struct S {
+        cpu_locks: [Lock; 3],
+        cdt_lock: Lock,
+        slot_meta: Word,
+        slot_owner: Word,
+        ep1_queue: UnsafeCell<u64>,
+    }
+    loom::model(|| {
+        let s = Arc::new(S {
+            cpu_locks: [Lock::new(), Lock::new(), Lock::new()],
+            cdt_lock: Lock::new(),
+            slot_meta: Word::new(),
+            slot_owner: Word::new(),
+            ep1_queue: UnsafeCell::new(0),
+        });
+        // CPU 0: CapCopy populates the slot with CPU 1's endpoint.
+        let copier = {
+            let s = s.clone();
+            thread::spawn(move || {
+                s.cpu_locks[0].lock();
+                s.cdt_lock.lock();
+                s.slot_owner.set(1);
+                s.slot_meta.publish(1);
+                s.cdt_lock.unlock();
+                s.cpu_locks[0].unlock();
+            })
+        };
+        // CPU 1: server mutates its own endpoint queue under `cpu_locks[1]`.
+        let server = {
+            let s = s.clone();
+            thread::spawn(move || {
+                s.cpu_locks[1].lock();
+                s.ep1_queue.with_mut(|q| unsafe { *q += 1 });
+                s.cpu_locks[1].unlock();
+            })
+        };
+        // CPU 2: Call through the slot — first `is_local`, then `dispatch` re-check.
+        s.cpu_locks[2].lock();
+        let seen_local = s.slot_meta.load_acquire() == 0;
+        let mut held_cpu1 = false;
+        if !seen_local {
+            go_pair(&s.cpu_locks[2], &s.cpu_locks[1], true, |_, _| {});
+            held_cpu1 = true;
+        }
+        // `dispatch`: reads slot again; only touches `ep1_queue` if `cpu[1]` is held!
+        if s.slot_meta.load_acquire() != 0 {
+            let owner = s.slot_owner.get();
+            if owner == 1 && held_cpu1 {
+                s.ep1_queue.with_mut(|q| unsafe { *q += 10 });
+            } else {
+                // Otherwise returns `Exit::Preempted` without touching `ep1_queue`.
+                assert!(!held_cpu1);
+            }
+        }
+        if held_cpu1 {
+            s.cpu_locks[1].unlock();
+        }
+        s.cpu_locks[2].unlock();
+        copier.join().unwrap();
+        server.join().unwrap();
+        let final_q = s.ep1_queue.with(|q| unsafe { *q });
+        assert!(final_q == 1 || final_q == 11);
+    });
+}

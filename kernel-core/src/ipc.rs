@@ -233,9 +233,10 @@ impl<H: Hal> Kernel<H> {
             let q = self.queue(n.obj);
             let cpu = self.thread(server).cpu.get() + 1;
             // A notification nobody waits on, which nobody owns yet or
-            // whose owner's lock is held (every entry that gets here has
-            // made sure of that): it becomes the server's processor's.
-            if q.head.get() == 0 && q.word.get() == 0 && (q.owner.claim(cpu) || self.holds(q.owner.get() - 1)) {
+            // whose owner's lock is held (claim/holds checked FIRST so a
+            // concurrent `CapCopy` filling `park` with a remote notification
+            // never touches its queue fields without its owner's lock).
+            if (q.owner.claim(cpu) || self.holds(q.owner.get() - 1)) && q.head.get() == 0 && q.word.get() == 0 {
                 q.owner.set(cpu);
                 // One call at most is parked on a notification, so it is
                 // the whole queue; the caller's links stay the endpoint's.

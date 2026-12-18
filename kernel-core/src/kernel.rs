@@ -393,6 +393,12 @@ impl<H: Hal> Kernel<H> {
     #[inline(never)]
     fn signal_recv(&self, t: Paddr, a: &[u64; 6]) -> Result<Exit, Error> {
         let (_, n) = self.ccap(t, a[3], ObjectType::Notification, Rights::WRITE)?;
+        // A concurrent `CapCopy`/`Retype` under `cdt_lock` may have populated
+        // slot `a[3]` after `is_local` saw it empty: restart so the caller
+        // acquires the notification owner's lock before signalling it.
+        if self.ncpu() > 1 && !self.global.get() && !self.queue_is_local(self.held(), t, &n) {
+            return Ok(Exit::Preempted);
+        }
         // A signal, never a message: a call parked on the notification is
         // not answered by it (this call's registers hold a deadline, not a
         // message), and the bits accumulate for whoever answers it.
@@ -662,6 +668,9 @@ impl<H: Hal> Kernel<H> {
         };
         let need_th = if write { Rights(Rights::READ.0 | Rights::WRITE.0) } else { Rights::READ };
         let (_, th_cap) = self.ccap(t, a[0], ObjectType::Thread, need_th)?;
+        if self.ncpu() > 1 && !self.global.get() && !self.held().has(self.thread(th_cap.obj).cpu.get()) {
+            return Ok(Exit::Preempted);
+        }
         let need_fr = if write { Rights::READ } else { Rights::WRITE };
         let (_, fr_cap) = self.ccap(t, a[2], ObjectType::Frame, need_fr)?;
         if fr_cap.flags & FLAG_DEVICE != 0 {
@@ -768,6 +777,9 @@ impl<H: Hal> Kernel<H> {
                     return Err(Error::BadArg);
                 }
                 let (slot, ep) = self.ccap(t, a[0] & CALL_SLOT, ObjectType::Endpoint, Rights::WRITE)?;
+                if self.ncpu() > 1 && !self.global.get() && !self.queue_is_local(self.held(), t, &ep) {
+                    return Ok(Exit::Preempted);
+                }
                 self.thread(t).via_slot.set(slot);
                 let us = a[0] >> CALL_TIMEOUT_SHIFT;
                 let deadline = if us == 0 { 0 } else { self.hal.now().saturating_add(us * 1000) };
@@ -778,6 +790,9 @@ impl<H: Hal> Kernel<H> {
                 let cap = self.slot(slot).cap().ok_or(Error::BadCap)?;
                 if !cap.rights.has(Rights::WRITE) {
                     return Err(Error::NoRights);
+                }
+                if self.ncpu() > 1 && !self.global.get() && !self.queue_is_local(self.held(), t, &cap) {
+                    return Ok(Exit::Preempted);
                 }
                 self.thread(t).via_slot.set(slot);
                 match cap.ty {
@@ -938,6 +953,9 @@ impl<H: Hal> Kernel<H> {
                         }
                     }
                     ObjectType::AddressSpace => {
+                        if self.ncpu() > 1 && !self.global.get() {
+                            return Ok(Exit::Preempted);
+                        }
                         if !cap.rights.has(Rights::WRITE) {
                             return Err(Error::NoRights);
                         }
@@ -1230,6 +1248,22 @@ impl<H: Hal> Kernel<H> {
                 if !cap.rights.has(Rights::READ) {
                     return Err(Error::NoRights);
                 }
+                if self.ncpu() > 1 && !self.global.get() {
+                    let h = self.held();
+                    let local = match cap.ty {
+                        ObjectType::CapSpace => a[2] == 0,
+                        ObjectType::Notification => self.owned(h, cap.obj),
+                        ObjectType::Thread => a[1] == 0 && a[2] == 0 && h.has(self.thread(cap.obj).cpu.get()),
+                        ObjectType::SchedContext => {
+                            let c = self.sched(cap.obj).cpu.get();
+                            c != 0 && h.has(c - 1)
+                        }
+                        _ => false,
+                    };
+                    if !local {
+                        return Ok(Exit::Preempted);
+                    }
+                }
                 let r = &self.thread(t).regs;
                 let thread = |obj: Paddr| {
                     let th = self.thread(obj);
@@ -1260,7 +1294,12 @@ impl<H: Hal> Kernel<H> {
                     }
                     ObjectType::CapSpace if a[2] == 0 => {
                         let s = self.slot_in(&cap, a[1])?;
-                        match self.view(s) {
+                        let lock_cdt = self.ncpu() > 1 && !self.global.get();
+                        if lock_cdt {
+                            let me = self.me();
+                            self.cdt_lock.lock_while(|began| self.lock_wait_turn(me, &self.cdt_lock, began));
+                        }
+                        let row = match self.view(s) {
                             Some(v) => [
                                 v.cap.ty as u64,
                                 v.cap.rights.0 as u64,
@@ -1274,7 +1313,11 @@ impl<H: Hal> Kernel<H> {
                                 v.depth as u64 | isolated(&v.cap) | derived(s),
                             ],
                             None => [0; 6],
+                        };
+                        if lock_cdt {
+                            self.cdt_lock.unlock();
                         }
+                        row
                     }
                     ObjectType::Thread if a[1] == 0 && a[2] == 0 => thread(cap.obj),
                     ObjectType::SchedContext => {
@@ -1457,6 +1500,12 @@ impl<H: Hal> Kernel<H> {
         let cap = self.slot(slot).cap().ok_or(Error::BadCap)?;
         if !cap.rights.has(Rights::READ) {
             return Err(Error::NoRights);
+        }
+        if self.ncpu() > 1 && !self.global.get() {
+            let h = self.held();
+            if !self.queue_is_local(h, t, &cap) || !self.park_is_local(h, t, park) || !self.listen_is_local(h, t, a0) {
+                return Ok(Exit::Preempted);
+            }
         }
         let listen = crate::ipc::listen_slot(a0);
         match cap.ty {
