@@ -63,6 +63,14 @@ pub struct RootSpec<'a> {
     pub cpus: u64,
     /// Last-level cache / cluster domain ID per logical processor (`0..cpus`).
     pub cpu_llc: &'a [u16],
+    /// SMT sibling logical processor index per processor (`SMT_NONE` if none).
+    pub cpu_smt_sibling: &'a [u16],
+    /// NUMA proximity domain ID per logical processor (`0` on UMA).
+    pub cpu_numa: &'a [u8],
+    /// Core performance class per logical processor (`CPU_KIND_STANDARD` or `CPU_KIND_EFFICIENCY`).
+    pub cpu_kind: &'a [u8],
+    /// Physical memory NUMA proximity ranges `(base, end, numa_node)` from ACPI SRAT / FDT.
+    pub numa_ranges: &'a [(u64, u64, u8)],
     /// The last boot's crash record, as the kernel found it (empty: none).
     pub last_panic: &'a [u8],
 }
@@ -182,7 +190,12 @@ impl<H: Hal> Kernel<H> {
                 };
                 let cap = Cap { ty: ObjectType::Untyped, rights: Rights::ALL, bits, flags, obj: a, badge: 0 };
                 self.insert_root(slot(SLOT_FIRST_UNTYPED + count), &cap);
-                let d = UntypedDesc { base: a, bits, kind, reserved: [0; 6] };
+                let numa_node = if kind == KIND_RAM {
+                    spec.numa_ranges.iter().find(|&&(lo, hi, _)| a >= lo && a < hi).map_or(0, |&(_, _, n)| n)
+                } else {
+                    0
+                };
+                let d = UntypedDesc { base: a, bits, kind, numa_node, reserved: [0; 5] };
                 self.phys.write_val(info + (offset_of!(RootInfo, untyped) + count as usize * size_of::<UntypedDesc>()) as u64, &d);
                 count += 1;
                 a += 1u64 << bits;
@@ -290,8 +303,22 @@ impl<H: Hal> Kernel<H> {
         put(offset_of!(RootInfo, last_panic_len), &[last.len() as u64]);
         self.phys.write_bytes(info + offset_of!(RootInfo, last_panic) as u64, last);
         let llc_off = offset_of!(RootInfo, cpu_llc) as u64;
-        for (i, &id) in spec.cpu_llc.iter().take(silica_abi::root::MAX_CPUS).enumerate() {
-            self.phys.write_bytes(info + llc_off + (i * 2) as u64, &id.to_le_bytes());
+        let smt_off = offset_of!(RootInfo, cpu_smt_sibling) as u64;
+        let numa_off = offset_of!(RootInfo, cpu_numa) as u64;
+        let kind_off = offset_of!(RootInfo, cpu_kind) as u64;
+        let ncpus = (spec.cpus as usize).min(silica_abi::root::MAX_CPUS);
+        for i in 0..silica_abi::root::MAX_CPUS {
+            let llc = spec.cpu_llc.get(i).copied().unwrap_or(0);
+            let smt = spec.cpu_smt_sibling.get(i).copied().unwrap_or(silica_abi::root::SMT_NONE);
+            let numa = spec.cpu_numa.get(i).copied().unwrap_or(0);
+            let kind = spec.cpu_kind.get(i).copied().unwrap_or(silica_abi::root::CPU_KIND_STANDARD);
+            self.phys.write_bytes(info + llc_off + (i * 2) as u64, &llc.to_le_bytes());
+            self.phys.write_bytes(info + smt_off + (i * 2) as u64, &smt.to_le_bytes());
+            self.phys.write_bytes(info + numa_off + i as u64, &[numa]);
+            self.phys.write_bytes(info + kind_off + i as u64, &[kind]);
+            if i < ncpus {
+                self.set_cpu_topology(i, llc, smt, numa, kind);
+            }
         }
 
         // The thread: its CapSpace, address space and IPC buffer, then go.
@@ -326,7 +353,7 @@ impl<H: Hal> Kernel<H> {
         // the root task holds like any context it will make for others.
         let sc = self.slot(slot(SLOT_CONTEXT)).obj.get();
         let here = self.hal.cpu() as u64;
-        self.sched_configure(sc, silica_abi::SCHED_FAIR, silica_abi::SCHED_DEFAULT_WEIGHT, 0, here, here..here + 1)?;
+        self.sched_configure(sc, silica_abi::SCHED_FAIR, silica_abi::SCHED_DEFAULT_WEIGHT, 0, here, here..here + 1, 0)?;
         self.sched_bind(t, sc)?;
         self.make_runnable(t);
         self.root_thread.set(t);

@@ -428,3 +428,63 @@ fn rmrr_budget_overflow_fails_closed() {
         Err(RmrrBudgetError::PageBudgetExceeded { needed: 7, limit: 6 })
     );
 }
+
+#[test]
+fn wave2_topology_and_mwait_cpuid_helpers() {
+    use kernel_core::x86::{core_kind, mwait_info, smt_shift};
+    use silica_abi::root::{CPU_KIND_EFFICIENCY, CPU_KIND_STANDARD};
+
+    // Intel 0x1F SMT shift = 1 (2 threads/core), hybrid E-core (0x20), MWAIT C1..C6.
+    let intel_ecore = |leaf: u32, sub: u32| -> [u32; 4] {
+        match (leaf, sub) {
+            (0, 0) => [0x1F, 0, 0, 0],
+            (1, 0) => [0, 0, 1 << 3, 0],
+            (5, 0) => [64, 64, 0x3, 0x0111_1110], // C1..C6 supported
+            (7, 0) => [0, 0, 0, 1 << 15],         // Hybrid
+            (0x1A, 0) => [0x20 << 24, 0, 0, 0],   // Atom / E-core
+            (0x1F, 0) => [1, 2, 1 << 8, 0],       // SMT level, shift 1
+            _ => [0; 4],
+        }
+    };
+    assert_eq!(smt_shift(intel_ecore), 1);
+    assert_eq!(core_kind(intel_ecore), CPU_KIND_EFFICIENCY);
+    assert_eq!(mwait_info(intel_ecore), Some(0x50)); // C6 -> hint (6 - 1) << 4
+
+    // Under a hypervisor (ECX[31]), MWAIT is declined in favor of HLT.
+    let hv = |leaf: u32, sub: u32| -> [u32; 4] {
+        let mut r = intel_ecore(leaf, sub);
+        if (leaf, sub) == (1, 0) {
+            r[2] |= 1 << 31;
+        }
+        r
+    };
+    assert_eq!(mwait_info(hv), None);
+
+    // Intel P-core (0x40), no MWAIT interrupt-break -> None.
+    let intel_pcore = |leaf: u32, sub: u32| -> [u32; 4] {
+        match (leaf, sub) {
+            (0, 0) => [0x1A, 0, 0, 0],
+            (1, 0) => [0, 0, 1 << 3, 0],
+            (5, 0) => [64, 64, 0x1, 0x0010], // missing ECX[1]
+            (7, 0) => [0, 0, 0, 1 << 15],
+            (0x1A, 0) => [0x40 << 24, 0, 0, 0],
+            (0x0B, 0) => [1, 2, 1 << 8, 0],
+            _ => [0; 4],
+        }
+    };
+    assert_eq!(smt_shift(intel_pcore), 1);
+    assert_eq!(core_kind(intel_pcore), CPU_KIND_STANDARD);
+    assert_eq!(mwait_info(intel_pcore), None);
+
+    // AMD TOPOEXT 0x8000_001E: 2 threads per core -> shift 1.
+    let amd_smt = |leaf: u32, sub: u32| -> [u32; 4] {
+        match (leaf, sub) {
+            (0x8000_0000, 0) => [0x8000_001E, 0, 0, 0],
+            (0x8000_0001, 0) => [0, 0, 1 << 22, 0],
+            (0x8000_001E, 0) => [0, 1 << 8, 0, 0], // threads_per_core - 1 = 1 -> 2
+            _ => [0; 4],
+        }
+    };
+    assert_eq!(smt_shift(amd_smt), 1);
+    assert_eq!(core_kind(amd_smt), CPU_KIND_STANDARD);
+}

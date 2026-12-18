@@ -545,6 +545,9 @@ pub const SCHED_DEADLINE: u64 = 1;
 pub const SCHED_DEFAULT_WEIGHT: u64 = 1024;
 /// The largest weight.
 pub const SCHED_MAX_WEIGHT: u64 = 1 << 20;
+/// `SchedConfigure` `a4` flag: low 63 bits specify a multi-CPU affinity bitmask
+/// (`mask == 0` inherits the full authorized CPU set of `a5`).
+pub const SCHED_CPU_MASK: u64 = 1 << 63;
 /// Smallest AddressSpace: a header page and the root table. Each further
 /// page is one page table.
 pub const ASPACE_MIN_BITS: u8 = 13;

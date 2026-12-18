@@ -279,8 +279,11 @@ impl<H: Hal> Kernel<H> {
             if flags & IPC_CALL != 0 {
                 // The caller waits for the receiver, so the receiver runs now.
                 self.thread(r).regs[H::SYS].set(0);
-                self.hand_off(r);
                 self.await_reply(t, r, ep, deadline);
+                if self.more_urgent(self.active_sc(t), self.active_sc(r)) {
+                    self.propagate_boost(t, r);
+                }
+                self.hand_off(r);
                 return Ok(Exit::Blocked);
             }
             self.thread(r).park.set(0);
@@ -296,6 +299,17 @@ impl<H: Hal> Kernel<H> {
         q.kind.set(SENDERS);
         self.q_push(&q.head, &q.tail, t);
         self.block(t, SENDING, ep, deadline);
+        // Contended Call: propagate urgency to the server currently serving
+        // this endpoint so an urgent caller does not invert behind fair work.
+        if flags & IPC_CALL != 0 {
+            let p = q.pend_head.get();
+            if p != 0 && self.thread(p).ipc_flags.get() & IPC_PARKED == 0 {
+                let srv = self.thread(p).blocked_on.get();
+                if self.more_urgent(self.active_sc(t), self.active_sc(srv)) {
+                    self.propagate_boost(t, srv);
+                }
+            }
+        }
         Ok(Exit::Blocked)
     }
 
@@ -359,6 +373,9 @@ impl<H: Hal> Kernel<H> {
             self.transfer(s, t, st.ipc_badge.get(), st.ipc_flags.get() & IPC_GRANT != 0);
             if st.ipc_flags.get() & IPC_CALL != 0 {
                 self.await_reply(s, t, ep, 0);
+                if self.more_urgent(self.active_sc(s), self.active_sc(t)) {
+                    self.propagate_boost(s, t);
+                }
             } else {
                 st.ipc_flags.set(0);
                 self.wake(s, Ok(()));
@@ -976,6 +993,7 @@ impl<H: Hal> Kernel<H> {
         // thread resumes where it faulted, a caller gets the message.
         self.unpend(c);
         th.caller.set(0);
+        th.eff_sc.set(0);
         ct.ipc_flags.set(0);
         if !fault {
             self.fast_transfer(a, t, c, 0);

@@ -528,3 +528,156 @@ pub fn dmar_rmrr(dmar: &[u8], segment: u16) -> impl Iterator<Item = DmarRmrr> + 
 pub fn dmar_rmrr_all(dmar: &[u8]) -> impl Iterator<Item = DmarRmrr> + '_ {
     dmar_rmrr_entries(dmar).map(|(r, _)| r)
 }
+
+/// One enabled CPU affinity entry from an ACPI SRAT table (types 0, 2, 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SratCpu {
+    /// Local APIC ID (type 0), x2APIC ID (type 2), or GICC ACPI Processor UID (type 3).
+    pub id: u32,
+    /// Proximity (NUMA) domain identifier.
+    pub domain: u32,
+    /// True for ARM64 GICC affinity (type 3); false for x86 LAPIC/x2APIC.
+    pub is_gicc: bool,
+}
+
+/// One enabled memory affinity range from an ACPI SRAT table (type 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SratMem {
+    pub base: u64,
+    pub len: u64,
+    pub domain: u32,
+}
+
+/// Every enabled processor affinity entry in an ACPI SRAT table (`b"SRAT"`).
+/// Malformed or truncated subtables end iteration cleanly without panicking.
+pub fn srat_cpus(srat: &[u8]) -> impl Iterator<Item = SratCpu> + '_ {
+    let mut o = if srat.len() >= 48 && &srat[..4] == b"SRAT" { 48usize } else { srat.len() };
+    core::iter::from_fn(move || {
+        while o + 2 <= srat.len() {
+            let ty = srat[o];
+            let len = srat[o + 1] as usize;
+            if len < 2 || o.checked_add(len).is_none_or(|e| e > srat.len()) {
+                o = srat.len();
+                return None;
+            }
+            let e = &srat[o..o + len];
+            o += len;
+            match ty {
+                // Processor Local APIC/SAPIC Affinity (len >= 16).
+                0 if e.len() >= 16 => {
+                    let flags = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
+                    if flags & 1 != 0 {
+                        let domain = (e[2] as u32) | ((e[9] as u32) << 8) | ((e[10] as u32) << 16) | ((e[11] as u32) << 24);
+                        return Some(SratCpu { id: e[3] as u32, domain, is_gicc: false });
+                    }
+                }
+                // Processor Local x2APIC Affinity (len >= 24).
+                2 if e.len() >= 24 => {
+                    let flags = u32::from_le_bytes([e[12], e[13], e[14], e[15]]);
+                    if flags & 1 != 0 {
+                        let domain = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
+                        let id = u32::from_le_bytes([e[8], e[9], e[10], e[11]]);
+                        return Some(SratCpu { id, domain, is_gicc: false });
+                    }
+                }
+                // GICC Affinity (ARM64, len >= 18).
+                3 if e.len() >= 18 => {
+                    let flags = u32::from_le_bytes([e[12], e[13], e[14], e[15]]);
+                    if flags & 1 != 0 {
+                        let domain = u32::from_le_bytes([e[2], e[3], e[4], e[5]]);
+                        let id = u32::from_le_bytes([e[6], e[7], e[8], e[9]]);
+                        return Some(SratCpu { id, domain, is_gicc: true });
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
+/// Every enabled memory affinity range in an ACPI SRAT table (`b"SRAT"`).
+pub fn srat_mem(srat: &[u8]) -> impl Iterator<Item = SratMem> + '_ {
+    let mut o = if srat.len() >= 48 && &srat[..4] == b"SRAT" { 48usize } else { srat.len() };
+    core::iter::from_fn(move || {
+        while o + 2 <= srat.len() {
+            let ty = srat[o];
+            let len = srat[o + 1] as usize;
+            if len < 2 || o.checked_add(len).is_none_or(|e| e > srat.len()) {
+                o = srat.len();
+                return None;
+            }
+            let e = &srat[o..o + len];
+            o += len;
+            if ty == 1 && e.len() >= 40 {
+                let flags = u32::from_le_bytes([e[28], e[29], e[30], e[31]]);
+                if flags & 1 != 0 {
+                    let domain = u32::from_le_bytes([e[2], e[3], e[4], e[5]]);
+                    let base = u64::from_le_bytes([e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]]);
+                    let length = u64::from_le_bytes([e[16], e[17], e[18], e[19], e[20], e[21], e[22], e[23]]);
+                    if length != 0 && base.checked_add(length).is_some() {
+                        return Some(SratMem { base, len: length, domain });
+                    }
+                }
+            }
+        }
+        None
+    })
+}
+
+#[cfg(test)]
+mod srat_tests {
+    use super::*;
+
+    #[test]
+    fn parses_srat_lapic_x2apic_gicc_and_mem() {
+        let mut srat = [0u8; 48 + 16 + 24 + 18 + 40 + 40];
+        srat[..4].copy_from_slice(b"SRAT");
+        let len = srat.len() as u32;
+        srat[4..8].copy_from_slice(&len.to_le_bytes());
+        // Type 0: LAPIC id=2, domain=1, enabled
+        let mut o = 48;
+        srat[o] = 0;
+        srat[o + 1] = 16;
+        srat[o + 2] = 1;
+        srat[o + 3] = 2;
+        srat[o + 4..o + 8].copy_from_slice(&1u32.to_le_bytes());
+        o += 16;
+        // Type 2: x2APIC id=260, domain=3, enabled
+        srat[o] = 2;
+        srat[o + 1] = 24;
+        srat[o + 4..o + 8].copy_from_slice(&3u32.to_le_bytes());
+        srat[o + 8..o + 12].copy_from_slice(&260u32.to_le_bytes());
+        srat[o + 12..o + 16].copy_from_slice(&1u32.to_le_bytes());
+        o += 24;
+        // Type 3: GICC uid=7, domain=2, enabled
+        srat[o] = 3;
+        srat[o + 1] = 18;
+        srat[o + 2..o + 6].copy_from_slice(&2u32.to_le_bytes());
+        srat[o + 6..o + 10].copy_from_slice(&7u32.to_le_bytes());
+        srat[o + 12..o + 16].copy_from_slice(&1u32.to_le_bytes());
+        o += 18;
+        // Type 1: Memory [0x1_0000_0000, +0x8000_0000) domain 1, enabled
+        srat[o] = 1;
+        srat[o + 1] = 40;
+        srat[o + 2..o + 6].copy_from_slice(&1u32.to_le_bytes());
+        srat[o + 8..o + 16].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        srat[o + 16..o + 24].copy_from_slice(&0x8000_0000u64.to_le_bytes());
+        srat[o + 28..o + 32].copy_from_slice(&1u32.to_le_bytes());
+        o += 40;
+        // Type 1: Disabled memory entry (must be skipped)
+        srat[o] = 1;
+        srat[o + 1] = 40;
+        srat[o + 16..o + 24].copy_from_slice(&0x1000u64.to_le_bytes());
+
+        let mut cpus = srat_cpus(&srat);
+        assert_eq!(cpus.next(), Some(SratCpu { id: 2, domain: 1, is_gicc: false }));
+        assert_eq!(cpus.next(), Some(SratCpu { id: 260, domain: 3, is_gicc: false }));
+        assert_eq!(cpus.next(), Some(SratCpu { id: 7, domain: 2, is_gicc: true }));
+        assert_eq!(cpus.next(), None);
+
+        let mut mems = srat_mem(&srat);
+        assert_eq!(mems.next(), Some(SratMem { base: 0x1_0000_0000, len: 0x8000_0000, domain: 1 }));
+        assert_eq!(mems.next(), None);
+    }
+}

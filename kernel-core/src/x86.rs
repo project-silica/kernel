@@ -432,6 +432,68 @@ pub fn llc_shift(cpuid: impl Fn(u32, u32) -> Leaf) -> u32 {
     0
 }
 
+/// Number of low APIC ID bits that distinguish SMT hardware threads sharing
+/// one physical core (0 when SMT is absent or not enumerated).
+pub fn smt_shift(cpuid: impl Fn(u32, u32) -> Leaf) -> u32 {
+    let max = cpuid(0, 0)[0];
+    for leaf in [0x1F, 0x0B] {
+        if max >= leaf {
+            let [eax, ebx, ecx, _] = cpuid(leaf, 0);
+            if ((ecx >> 8) & 0xFF) == 1 && (ebx & 0xFFFF) != 0 {
+                return eax & 0x1F;
+            }
+        }
+    }
+    let ext_max = cpuid(0x8000_0000, 0)[0];
+    if ext_max >= 0x8000_001E && cpuid(0x8000_0001, 0)[2] & (1 << 22) != 0 {
+        let threads_per_core = ((cpuid(0x8000_001E, 0)[1] >> 8) & 0xFF) + 1;
+        return threads_per_core.next_power_of_two().trailing_zeros();
+    }
+    0
+}
+
+/// Core performance class (`CPU_KIND_STANDARD` or `CPU_KIND_EFFICIENCY`) from
+/// Intel Hybrid Information Enumeration (CPUID leaf `0x1A`).
+pub fn core_kind(cpuid: impl Fn(u32, u32) -> Leaf) -> u8 {
+    let max = cpuid(0, 0)[0];
+    if max >= 0x1A && (cpuid(7, 0)[3] & (1 << 15)) != 0 {
+        let core_type = (cpuid(0x1A, 0)[0] >> 24) & 0xFF;
+        if core_type == 0x20 {
+            return silica_abi::root::CPU_KIND_EFFICIENCY;
+        }
+    }
+    silica_abi::root::CPU_KIND_STANDARD
+}
+
+/// Whether hardware `MONITOR`/`MWAIT` with `ECX[0]=1` (interrupts break MWAIT
+/// even with `RFLAGS.IF=0`) is enumerated by CPUID, together with the deepest
+/// supported C-state hint (`EAX`) from CPUID leaf `0x5` EDX.
+/// Returns `None` when `MONITOR`/`MWAIT` or interrupt-as-break is absent.
+pub fn mwait_info(cpuid: impl Fn(u32, u32) -> Leaf) -> Option<u32> {
+    let max = cpuid(0, 0)[0];
+    let f1 = cpuid(1, 0);
+    // On a hypervisor (`ECX[31]`), `HLT` yields the vCPU cleanly and `MWAIT`
+    // may fault or spin in the host; use `MONITOR`/`MWAIT` on bare metal only.
+    if (f1[2] & (1 << 31)) != 0 || (f1[2] & (1 << 3)) == 0 || max < 5 {
+        return None;
+    }
+    let f5 = cpuid(5, 0);
+    // ECX[0] = MWAIT extensions supported, ECX[1] = interrupts break MWAIT with IF=0.
+    if (f5[2] & 0x3) != 0x3 {
+        return None;
+    }
+    // Find deepest supported C-state in EDX (nibbles 1..=7 map to C1..C7;
+    // MWAIT EAX[7:4] = state - 1, EAX[3:0] = substate 0).
+    let edx = f5[3];
+    let mut deep_hint = 0u32; // C1 (state 1 -> hint 0x00)
+    for c in 1u32..=7 {
+        if ((edx >> (c * 4)) & 0xF) != 0 {
+            deep_hint = (c - 1) << 4;
+        }
+    }
+    Some(deep_hint)
+}
+
 /// Whether machine-wide VT-d Interrupt Remapping should be enabled given
 /// per-unit `(include_pci_all, has_ioapic_scope, supports_ir_and_eim)` tuples
 /// for segment 0. Enables IR whenever at least one unit supports IR+EIM and

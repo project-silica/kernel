@@ -35,6 +35,9 @@ static SPIS: AtomicU64 = AtomicU64::new(0);
 /// Each processor's redistributor (virtual) and affinity (MPIDR, Aff3..Aff0).
 pub static GICR: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 pub static MPIDR: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
+/// Raw `MPIDR_EL1` (including bit 24 `MT`) and `MIDR_EL1` per CPU, for topology.
+pub static RAW_MPIDR: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+pub static MIDR: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Device lines configured level-triggered.
 static LEVEL: [AtomicBool; IRQ_LINES as usize] = [const { AtomicBool::new(false) }; IRQ_LINES as usize];
 
@@ -139,6 +142,13 @@ pub fn wake(gicr: u64) -> bool {
 /// already: `wake`) and turn on its CPU interface. `gicr` is the
 /// redistributor's virtual address.
 pub fn init_processor(cpu: usize, gicr: u64) {
+    let (raw_mpidr, midr): (u64, u64);
+    // SAFETY: read-only architectural ID registers at EL1.
+    unsafe {
+        asm!("mrs {}, mpidr_el1", "mrs {}, midr_el1", out(reg) raw_mpidr, out(reg) midr, options(nomem, nostack, preserves_flags));
+    }
+    RAW_MPIDR[cpu].store(raw_mpidr, Ordering::Relaxed);
+    MIDR[cpu].store(midr, Ordering::Relaxed);
     GICR[cpu].store(gicr, Ordering::Relaxed);
     let sgi = gicr + 0x1_0000;
     wr32(sgi + 0x080, u32::MAX); // IGROUPR0: Group 1

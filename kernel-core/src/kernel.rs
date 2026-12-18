@@ -65,6 +65,10 @@ pub struct Kernel<H: Hal> {
     /// Physical address of the read-only kernel log ring (`SLOT_KLOG`), 0 until
     /// `boot_root` creates it.
     pub klog_pa: core::sync::atomic::AtomicU64,
+    /// Bitmask of CPUs `0..64` currently idling in `wait_idle`: checked when
+    /// a multi-CPU fair thread is enqueued on a busy CPU so an idle peer wakes
+    /// immediately to steal it.
+    pub(crate) idle_mask: core::sync::atomic::AtomicU64,
 }
 
 impl<H: Hal> Kernel<H> {
@@ -91,6 +95,7 @@ impl<H: Hal> Kernel<H> {
             watched: Cell::new(0),
             root_thread: Cell::new(0),
             klog_pa: core::sync::atomic::AtomicU64::new(0),
+            idle_mask: core::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -693,8 +698,10 @@ impl<H: Hal> Kernel<H> {
         let fpu_buf_off = core::mem::offset_of!(silica_abi::ThreadRegsBuf, fpu) as u64;
         let regs_off = core::mem::offset_of!(silica_abi::ThreadRegsBuf, regs) as u64;
         if !write {
-            if self.me().loaded.get() == target {
-                self.hal.flush_thread_state(&self.phys, target);
+            let home_idx = th.cpu.get() as usize;
+            if self.cpus.get(home_idx).loaded.get() == target {
+                self.flush_loaded(home_idx, target);
+                self.cpus.get(home_idx).dirty.set(true);
             }
             let fpu_len = if include_fpu { self.hal.fpu_size().min(silica_abi::THREAD_FPU_BYTES) } else { 0 };
             let header = [
@@ -1325,7 +1332,14 @@ impl<H: Hal> Kernel<H> {
                         let deadline = sc.class.get() == silica_abi::SCHED_DEADLINE;
                         let size = if deadline { sc.budget.get() } else { sc.weight.get() };
                         let cpu = sc.cpu.get().saturating_sub(1);
-                        [sc.class.get(), size, sc.period.get(), sc.remaining.get(), sc.consumed.get(), cpu]
+                        [
+                            sc.class.get(),
+                            size,
+                            sc.period.get(),
+                            sc.remaining.get(),
+                            sc.consumed.load(core::sync::atomic::Ordering::Relaxed),
+                            cpu,
+                        ]
                     }
                     ObjectType::CapSpace | ObjectType::Thread => return Err(Error::BadArg),
                     // A device address space: the devices attached, and how
@@ -1364,18 +1378,34 @@ impl<H: Hal> Kernel<H> {
             }
             Syscall::SchedConfigure => {
                 let (_, sc) = self.ccap(t, a[0], ObjectType::SchedContext, Rights::WRITE)?;
-                // The processors whose time the caller may give out (a5: a
-                // processor-time capability; 0: none, its own share only).
-                let time = if a[5] == 0 {
-                    0..0
+                // Authority (`a5`): either `Hw(FLAG_SCHED)` with WRITE (CPU range
+                // authority for root/init), or a parent fair `SchedContext` with
+                // GRANT (attenuated child minting for sessiond / browser sandboxes).
+                let (time, parent_sc) = if a[5] == 0 {
+                    (0..0, 0)
                 } else {
-                    let (_, hw) = self.ccap(t, a[5], ObjectType::Hw, Rights::WRITE)?;
-                    if hw.flags & crate::cap::FLAG_SCHED == 0 {
-                        return Err(Error::WrongType);
+                    let s_auth = self.cslot(t, a[5])?;
+                    let auth = self.slot(s_auth).cap().ok_or(Error::BadCap)?;
+                    match auth.ty {
+                        ObjectType::Hw => {
+                            if !auth.rights.has(Rights::WRITE) {
+                                return Err(Error::NoRights);
+                            }
+                            if auth.flags & crate::cap::FLAG_SCHED == 0 {
+                                return Err(Error::WrongType);
+                            }
+                            (auth.obj..auth.badge, 0)
+                        }
+                        ObjectType::SchedContext => {
+                            if !auth.rights.has(Rights::GRANT) {
+                                return Err(Error::NoRights);
+                            }
+                            (0..0, auth.obj)
+                        }
+                        _ => return Err(Error::WrongType),
                     }
-                    hw.obj..hw.badge
                 };
-                self.sched_configure(sc.obj, a[1], a[2], a[3], a[4], time)?;
+                self.sched_configure(sc.obj, a[1], a[2], a[3], a[4], time, parent_sc)?;
                 // Its threads' processors look at their queues again.
                 let mut b = self.sched(sc.obj).threads.get();
                 while b != 0 {
@@ -1650,7 +1680,7 @@ impl<H: Hal> Kernel<H> {
     /// of the queue's class on that processor. For tests and fuzzing.
     pub fn check_runqueues(&self) -> Result<(), &'static str> {
         use crate::order;
-        use crate::sched::{Members, Shares};
+        use crate::sched::{Deadlines, Members, Shares};
         for (i, cpu) in self.cpus.iter(self.ncpu()).enumerate() {
             let shares = Shares(self, cpu);
             let ns = order::check(&shares, 1 << 20)?;
@@ -1659,7 +1689,7 @@ impl<H: Hal> Kernel<H> {
                 if th.cpu.get() as usize != i || th.state.get() != RUNNABLE || t == cpu.cur.get() {
                     return Err("a run queue holds a thread that is not a waiting runnable thread of its processor");
                 }
-                if th.sc.get() == 0 || self.sched(th.sc.get()).cpu.get() != i as u64 + 1 {
+                if th.sc.get() == 0 || !self.sched(th.sc.get()).allows_cpu(i) {
                     return Err("a run queue holds a thread with no time on its processor");
                 }
                 if self.dl_of(t).is_some() != dl {
@@ -1669,26 +1699,31 @@ impl<H: Hal> Kernel<H> {
             };
             let (mut s, mut seen) = (cpu.fq_first.get(), 0usize);
             while s != 0 {
-                if self.sched(s).class.get() != silica_abi::SCHED_FAIR || self.sched(s).cpu.get() != i as u64 + 1 {
-                    return Err("a processor's run queue holds a context that is not a fair one of its own");
-                }
-                let sh = &self.sched(s).share;
-                if sh.first.get() == 0 {
-                    return Err("a context with no thread waiting is on its processor's run queue");
-                }
-                let members = Members(self, sh);
-                let n = order::check(&members, 1 << 20)?;
-                let (mut t, mut m) = (sh.first.get(), 0usize);
-                while t != 0 {
+                if s & 1 != 0 {
+                    let t = s & !1;
                     waiting(t, false)?;
-                    if self.thread(t).sc.get() != s {
-                        return Err("a context's run queue holds a thread bound to another");
+                } else {
+                    if self.sched(s).class.get() != silica_abi::SCHED_FAIR || self.sched(s).cpu.get() != i as u64 + 1 {
+                        return Err("a processor's run queue holds a context that is not a fair one of its own");
                     }
-                    m += 1;
-                    t = order::next(&members, t);
-                }
-                if m != n {
-                    return Err("a context's run queue's order does not reach every thread in it");
+                    let sh = &self.sched(s).share;
+                    if sh.first.get() == 0 {
+                        return Err("a context with no thread waiting is on its processor's run queue");
+                    }
+                    let members = Members(self, sh);
+                    let n = order::check(&members, 1 << 20)?;
+                    let (mut t, mut m) = (sh.first.get(), 0usize);
+                    while t != 0 {
+                        waiting(t, false)?;
+                        if self.thread(t).sc.get() != s {
+                            return Err("a context's run queue holds a thread bound to another");
+                        }
+                        m += 1;
+                        t = order::next(&members, t);
+                    }
+                    if m != n {
+                        return Err("a context's run queue's order does not reach every thread in it");
+                    }
                 }
                 seen += 1;
                 s = order::next(&shares, s);
@@ -1696,21 +1731,16 @@ impl<H: Hal> Kernel<H> {
             if seen != ns {
                 return Err("the fair run queue's order does not reach every context in it");
             }
-            let (mut t, mut prev, mut n) = (cpu.dl_head.get(), 0, 0usize);
+            let dls = Deadlines(self, cpu);
+            let nd = order::check(&dls, 1 << 20)?;
+            let (mut t, mut seen_d) = (cpu.dl_first.get(), 0usize);
             while t != 0 {
-                let th = self.thread(t);
-                if th.qprev.get() != prev {
-                    return Err("a run queue's back link is wrong");
-                }
                 waiting(t, true)?;
-                n += 1;
-                if n > 1 << 20 {
-                    return Err("a run queue does not end");
-                }
-                (prev, t) = (t, th.qnext.get());
+                seen_d += 1;
+                t = order::next(&dls, t);
             }
-            if cpu.dl_tail.get() != prev {
-                return Err("a run queue's tail is wrong");
+            if seen_d != nd {
+                return Err("the deadline run queue's order does not reach every thread in it");
             }
         }
         Ok(())
@@ -1760,13 +1790,13 @@ impl<H: Hal> Kernel<H> {
         } else {
             while t != 0 {
                 let th = self.thread(t);
-                if !matches!(th.state.get(), SENDING | RECEIVING) || th.blocked_on.get() != q || th.qprev.get() != prev {
+                if !matches!(th.state.get(), SENDING | RECEIVING) || th.blocked_on.get() != q || th.rq.left.get() != prev {
                     return Err("a queued thread does not wait on the queue it is linked in");
                 }
                 if !through(t) {
                     return Err("a thread waits through a slot that no longer holds the capability");
                 }
-                (prev, t) = (t, th.qnext.get());
+                (prev, t) = (t, th.rq.right.get());
             }
             if qu.tail.get() != prev || (prev == 0) != (qu.kind.get() == 0) {
                 return Err("the queue's tail or kind does not match its contents");
@@ -1775,13 +1805,13 @@ impl<H: Hal> Kernel<H> {
         let (mut c, mut prev) = (qu.pend_head.get(), 0);
         while c != 0 {
             let ct = self.thread(c);
-            if ct.state.get() != REPLY || ct.via.get() != q || ct.qprev.get() != prev {
+            if ct.state.get() != REPLY || ct.via.get() != q || ct.rq.left.get() != prev {
                 return Err("a call in progress is not linked to its endpoint");
             }
             if !through(c) {
                 return Err("a call in progress came through a slot that no longer holds the capability");
             }
-            (prev, c) = (c, ct.qnext.get());
+            (prev, c) = (c, ct.rq.right.get());
         }
         if notification {
             // Where an endpoint keeps that list's tail, a notification
@@ -1802,7 +1832,7 @@ impl<H: Hal> Kernel<H> {
         let c = me.cur.get();
         (c != 0 && self.thread(c).state.get() == RUNNABLE)
             || me.fq_first.get() != 0
-            || me.dl_head.get() != 0
+            || me.dl_first.get() != 0
             || me.direct.get() != 0
             || me.timers.get() != 0
     }

@@ -150,7 +150,11 @@ fn a_deadline_reservation_gets_its_budget_and_no_more() {
     let dl = m.spawn(ut, FREE + 3);
     sched(&m, ut, FREE + 4, SCHED_DEADLINE, 2 * MS, 10 * MS);
     m.ok(S::ThreadControl, [FREE + 3, 2, FREE + 4, 0, 0, 0]);
-    suspend_root(&m);
+    // Binding a runnable thread to a deadline reservation immediately preempts
+    // the fair root thread; suspend the root thread from `dl` (same CapSpace).
+    assert_eq!(m.k.current(), dl);
+    let r = m.sys_as(dl, S::ThreadControl, [SLOT_THREAD, 0, 0, 0, 0, 0]);
+    assert_eq!(r.status, 0);
     let ms = if cfg!(miri) { 100 } else { 1000 };
     let ran = run(&m, ms * MS);
     let share = ran[&dl] as f64 / (ms * MS) as f64;
@@ -201,6 +205,12 @@ fn bindings_follow_what_happens_to_contexts_and_threads() {
     let t = m.spawn(ut, FREE);
     sched(&m, ut, FREE + 1, SCHED_DEADLINE, MS, 10 * MS);
     m.ok(S::ThreadControl, [FREE, 2, FREE + 1, 0, 0, 0]);
+    // Binding a runnable thread to a deadline context preempts fair root;
+    // advance one budget so root regains the processor for the checks below.
+    assert_eq!(m.k.current(), t);
+    m.k.hal.now.set(m.k.hal.now.get() + MS);
+    m.tick();
+    assert_eq!(m.k.current(), m.root);
     // A context with threads bound keeps its class and processor.
     assert_eq!(m.err(S::SchedConfigure, [FREE + 1, SCHED_FAIR, 1024, 0, 0, SLOT_SCHED]), Error::InUse);
     // Binding needs a scheduling context, and one that is somebody's time:
@@ -221,7 +231,8 @@ fn bindings_follow_what_happens_to_contexts_and_threads() {
     m.ok(S::ThreadControl, [FREE, 2, SLOT_CONTEXT, 0, 0, 0]);
     m.ok(S::ThreadControl, [FREE, 1, 0, 0, 0, 0]);
     suspend_root(&m);
-    let ran = run(&m, 50 * MS);
+    let until = m.k.hal.now.get() + 50 * MS;
+    let ran = run(&m, until);
     assert!(ran.get(&t).copied().unwrap_or(0) >= 49 * MS, "the thread did not run on the time it was bound to");
     m.k.check_runqueues().unwrap();
 }
@@ -262,9 +273,9 @@ fn the_idle_watch_learns_how_long_to_watch() {
     use kernel_core::sched::{IDLE_WATCH_GROW_NS, IDLE_WATCH_MAX_NS, IDLE_WATCH_NS, Watch};
     let w = Watch::new();
     assert_eq!(w.length(), IDLE_WATCH_NS);
-    // A disk read every 20 us: one halt, and the watch covers the next.
-    w.woken_after(20_000);
-    assert_eq!(w.length(), 25_000);
+    // A short halt every 8 us: one halt, and the watch covers the next.
+    w.woken_after(8_000);
+    assert_eq!(w.length(), 10_000);
     // Never beyond the most a watch may cost.
     for _ in 0..20 {
         w.woken_after(IDLE_WATCH_GROW_NS);

@@ -213,6 +213,8 @@ impl Hal for X86 {
 
     #[cold]
     #[inline(never)]
+    #[cold]
+    #[inline(never)]
     fn flush_thread_state(&self, phys: &Phys, thread: Paddr) {
         let regs = kernel().regs(thread);
         let area = phys.ptr(thread + FPU_OFFSET as u64);
@@ -220,6 +222,9 @@ impl Hal for X86 {
         // SAFETY: `thread` is the currently loaded live 4 KiB Thread object on
         // this CPU; interrupts are off and its FPU save area is 64-byte aligned.
         unsafe {
+            let mut hw = [0u32; 2];
+            asm!("stmxcsr [{p}]", "fnstcw [{p} + 4]", p = in(reg) hw.as_mut_ptr(), options(nostack));
+            regs[REG_FPCTL].set(hw[0] as u64 | (hw[1] as u64) << 32);
             match kind {
                 2 => asm!("xsaves64 [{}]", in(reg) area, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)),
                 1 => asm!("xsaveopt64 [{}]", in(reg) area, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)),
@@ -659,82 +664,99 @@ impl Hal for X86 {
         // capped so that a rare long stall (the host core leaving a deep
         // sleep state) neither drags it up nor makes every wake spin long.
         let me = percpu();
-        // First watch for work for a while (`me.watch.length()` when watching
-        // devices, `IDLE_WATCH_NS` for cross-CPU pokes when the CPU has no
-        // decayed device watch): a processor that has work pokes this one's
-        // presence word instead of sending an interrupt, which in a virtual
-        // machine saves leaving it twice (the sender's interrupt and this
-        // processor's halt), and on any machine the wake from a sleep state.
-        // Without `words` (or once a device-watching CPU's watch decayed to 0),
-        // halt immediately.
-        let budget = if kernel_core::sched::IDLE_WATCH_NS == 0 {
-            0
-        } else if words.is_some_and(|w| !w.is_empty()) {
-            me.watch.length()
-        } else if me.watch.length() == 0 {
-            // This CPU's watch decayed to 0 (long halts / paced traffic):
-            // halt immediately instead of spinning IDLE_WATCH_NS every wake.
-            0
-        } else {
-            kernel_core::sched::IDLE_WATCH_NS
-        };
-        if let Some(words) = words
-            && budget != 0
-        {
-            let end = self.now().saturating_add(budget);
-            loop {
-                // SAFETY: STI takes effect after the next instruction, so
-                // the window is the NOP; the handler returns here.
-                unsafe { asm!("sti", "nop", "cli", options(nomem, nostack)) }
-                if !me.mode.watching() {
-                    break;
-                }
-                // A device wrote a watched line's news (`IrqWatch`): the
-                // kernel delivers it as the interrupt, which has not come yet.
-                if changed(words) {
-                    me.mode.enter_kernel();
-                    return true;
-                }
-                let now = self.now();
-                if now >= until {
-                    // The deadline came while watching: no timer was needed.
-                    me.mode.enter_kernel();
-                    return true;
-                }
-                if now >= end {
-                    if !words.is_empty() {
-                        me.watch.expired();
-                        // The kernel tells the devices to interrupt before
-                        // this processor halts (`IrqQuiet`).
-                        me.mode.enter_kernel();
-                        return false;
+        let early = me.wake_ns.get();
+        let armed = if until == u64::MAX { u64::MAX } else { until.saturating_sub(early).max(1) };
+        let use_mwait = HAS_MWAIT.load(Ordering::Relaxed) && words.is_none_or(|w| w.is_empty());
+        if !use_mwait {
+            // First watch for work for a while (`me.watch.length()` when watching
+            // devices, `IDLE_WATCH_NS` for cross-CPU pokes when the CPU has no
+            // decayed device watch): a processor that has work pokes this one's
+            // presence word instead of sending an interrupt, which in a virtual
+            // machine saves leaving it twice (the sender's interrupt and this
+            // processor's halt), and on any machine the wake from a sleep state.
+            // Without `words` (or once a device-watching CPU's watch decayed to 0),
+            // halt immediately.
+            let budget = if kernel_core::sched::IDLE_WATCH_NS == 0 {
+                0
+            } else if words.is_some_and(|w| !w.is_empty()) {
+                me.watch.length()
+            } else if me.watch.length() == 0 {
+                // This CPU's watch decayed to 0 (long halts / paced traffic):
+                // halt immediately instead of spinning IDLE_WATCH_NS every wake.
+                0
+            } else {
+                kernel_core::sched::IDLE_WATCH_NS
+            };
+            if let Some(words) = words
+                && budget != 0
+            {
+                let end = self.now().saturating_add(budget);
+                loop {
+                    // SAFETY: STI takes effect after the next instruction, so
+                    // the window is the NOP; the handler returns here.
+                    unsafe { asm!("sti", "nop", "cli", options(nomem, nostack)) }
+                    if !me.mode.watching() {
+                        break;
                     }
-                    break;
+                    // A device wrote a watched line's news (`IrqWatch`): the
+                    // kernel delivers it as the interrupt, which has not come yet.
+                    if changed(words) {
+                        me.mode.enter_kernel();
+                        return true;
+                    }
+                    let now = self.now();
+                    if now >= until {
+                        // The deadline came while watching: no timer was needed.
+                        me.mode.enter_kernel();
+                        return true;
+                    }
+                    if now >= end {
+                        if !words.is_empty() {
+                            me.watch.expired();
+                            // The kernel tells the devices to interrupt before
+                            // this processor halts (`IrqQuiet`).
+                            me.mode.enter_kernel();
+                            return false;
+                        }
+                        break;
+                    }
+                    core::hint::spin_loop();
                 }
-                core::hint::spin_loop();
-            }
-            if !me.mode.stop_watching() {
+                if !me.mode.stop_watching() {
+                    me.mode.enter_kernel();
+                    return true;
+                }
+            } else if kernel_core::sched::IDLE_WATCH_NS != 0 && !me.mode.stop_watching() {
+                // Poked since `idle_begin`: there is work to look for.
                 me.mode.enter_kernel();
                 return true;
             }
-        } else if kernel_core::sched::IDLE_WATCH_NS != 0 && !me.mode.stop_watching() {
-            // Poked since `idle_begin`: there is work to look for.
-            me.mode.enter_kernel();
-            return true;
         }
-        let early = me.wake_ns.get();
-        let armed = if until == u64::MAX { u64::MAX } else { until.saturating_sub(early).max(1) };
         // Only ever earlier (`Hal::idle`): a timer armed sooner fires early
         // once and the scheduler comes back here.
         if self.tsc_at(armed) < me.deadline.get() {
             self.set_timer(armed);
         }
         let halted = self.now();
-        // SAFETY: STI takes effect after the next instruction, so no
-        // interrupt can arrive between the decision to wait and HLT (one
-        // that is already pending ends the HLT at once). The handler runs
-        // on this stack and returns here.
-        unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) }
+        if use_mwait {
+            let hint = if me.watch.length() != 0 { 0u32 } else { MWAIT_DEEP_HINT.load(Ordering::Relaxed) };
+            // SAFETY: CPUID verified MONITOR/MWAIT + ECX[0]=1 (bare metal only).
+            // Monitoring `&me.mode` before checking `watching()` closes the
+            // race with a concurrent `Presence::poke()`.
+            unsafe {
+                asm!("monitor", in("rax") me.mode.as_ptr(), in("rcx") 0u64, in("rdx") 0u64, options(nostack, preserves_flags));
+                if me.mode.watching() {
+                    asm!("mwait", in("rax") hint as u64, in("rcx") 1u64, options(nostack, preserves_flags));
+                }
+                asm!("sti", "nop", "cli", options(nomem, nostack));
+            }
+        } else {
+            // SAFETY: STI takes effect after the next instruction, so no
+            // interrupt can arrive between the decision to wait and HLT (one
+            // that is already pending ends the HLT at once). The handler runs
+            // on this stack and returns here.
+            unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) }
+        }
         // Work, not the deadline, ended the halt: the watch learns how long
         // it would have had to be (`Watch`).
         // Woken before the armed time: work ended the halt (or a timer left
@@ -1572,6 +1594,11 @@ pub(super) fn init_processor(first: bool) {
     if first && v.tsc_trusted {
         klog!(k, "kernel: the hypervisor reports no invariant TSC; the clock trusts it to count at a constant rate");
     }
+    cpu::percpu().cpu_kind.store(kernel_core::x86::core_kind(cpuid), Ordering::Relaxed);
+    if first && let Some(deep_hint) = kernel_core::x86::mwait_info(cpuid) {
+        MWAIT_DEEP_HINT.store(deep_hint, Ordering::Relaxed);
+        HAS_MWAIT.store(true, Ordering::Relaxed);
+    }
     // SAFETY: boot-time processor setup with interrupts off. Each bit set
     // is one the processor reports supporting.
     unsafe {
@@ -2129,14 +2156,14 @@ fn kmain_on_cpu(entered: u64, bi: BootInfo) -> ! {
     // firmware puts 64-bit device registers above all memory.
     let width = if cpuid(0x8000_0000, 0)[0] >= 0x8000_0008 { (cpuid(0x8000_0008, 0)[0] & 0xFF) as u64 } else { 36 };
     let top = regions.last().map_or(0, |r| r.base + r.len).max(1 << width.clamp(32, 46));
-    // Last-level cache sharing width (AMD 0x8000_001D via TOPOEXT, or Intel leaf 0x4).
-    let llc_shift = kernel_core::x86::llc_shift(cpuid);
+    // Collect CPU topology (LLC, SMT siblings, hybrid P/E-cores, SRAT NUMA).
     let mut cpu_llc = [0u16; silica_abi::root::MAX_CPUS];
-    for (i, dst) in cpu_llc.iter_mut().take(cpus).enumerate() {
-        if let Some(pc) = cpu::percpu_of(i) {
-            *dst = (pc.apic_id >> llc_shift) as u16;
-        }
-    }
+    let mut cpu_smt_sibling = [silica_abi::root::SMT_NONE; silica_abi::root::MAX_CPUS];
+    let mut cpu_numa = [0u8; silica_abi::root::MAX_CPUS];
+    let mut cpu_kind = [silica_abi::root::CPU_KIND_STANDARD; silica_abi::root::MAX_CPUS];
+    let mut numa_ranges = [(0u64, 0u64, 0u8); 64];
+    let numa_range_n =
+        collect_x86_topology(&bi, &k.phys, cpus, &mut cpu_llc, &mut cpu_smt_sibling, &mut cpu_numa, &mut cpu_kind, &mut numa_ranges);
     let spec = RootSpec {
         regions,
         elf: image,
@@ -2154,6 +2181,10 @@ fn kmain_on_cpu(entered: u64, bi: BootInfo) -> ! {
         cmdline,
         cpus: cpus as u64,
         cpu_llc: &cpu_llc[..cpus],
+        cpu_smt_sibling: &cpu_smt_sibling[..cpus],
+        cpu_numa: &cpu_numa[..cpus],
+        cpu_kind: &cpu_kind[..cpus],
+        numa_ranges: &numa_ranges[..numa_range_n],
         last_panic,
     };
     if let Err(e) = k.boot_root(&spec) {
@@ -2442,4 +2473,80 @@ fn pm_timer_hz(port: u16) -> Option<u64> {
         klog!(kernel(), "kernel: the ACPI PM timer does not count; the timestamp counter is not measured against it");
     }
     hz
+}
+
+static HAS_MWAIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static MWAIT_DEEP_HINT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn collect_x86_topology(
+    bi: &BootInfo,
+    phys: &Phys,
+    cpus: usize,
+    cpu_llc: &mut [u16; silica_abi::root::MAX_CPUS],
+    cpu_smt_sibling: &mut [u16; silica_abi::root::MAX_CPUS],
+    cpu_numa: &mut [u8; silica_abi::root::MAX_CPUS],
+    cpu_kind: &mut [u8; silica_abi::root::MAX_CPUS],
+    numa_ranges: &mut [(u64, u64, u8); 64],
+) -> usize {
+    let llc_shift = kernel_core::x86::llc_shift(cpuid);
+    let smt_shift = kernel_core::x86::smt_shift(cpuid);
+    let mut apic = [0u32; silica_abi::root::MAX_CPUS];
+    for i in 0..cpus {
+        if let Some(pc) = cpu::percpu_of(i) {
+            apic[i] = pc.apic_id;
+            cpu_llc[i] = (pc.apic_id >> llc_shift) as u16;
+            cpu_kind[i] = pc.cpu_kind.load(Ordering::Relaxed);
+        }
+    }
+    if smt_shift > 0 {
+        for i in 0..cpus {
+            let core_i = apic[i] >> smt_shift;
+            for j in 0..cpus {
+                if i != j && (apic[j] >> smt_shift) == core_i {
+                    cpu_smt_sibling[i] = j as u16;
+                    break;
+                }
+            }
+        }
+    }
+    // Map ACPI SRAT proximity domains to compact 0-based NUMA node IDs.
+    let mut n_ranges = 0usize;
+    let Some(srat) = acpi_table(bi, phys, b"SRAT") else {
+        return 0;
+    };
+    let mut domains = [u32::MAX; 32];
+    let mut n_domains = 0usize;
+    let mut map_domain = |d: u32| -> u8 {
+        if let Some(pos) = domains[..n_domains].iter().position(|&x| x == d) {
+            return pos as u8;
+        }
+        if n_domains < domains.len() {
+            let id = n_domains;
+            domains[id] = d;
+            n_domains += 1;
+            id as u8
+        } else {
+            0
+        }
+    };
+    for c in silica_formats::acpi::srat_cpus(srat) {
+        if !c.is_gicc {
+            let node = map_domain(c.domain);
+            for i in 0..cpus {
+                if apic[i] == c.id {
+                    cpu_numa[i] = node;
+                }
+            }
+        }
+    }
+    for m in silica_formats::acpi::srat_mem(srat) {
+        if n_ranges < numa_ranges.len() {
+            numa_ranges[n_ranges] = (m.base, m.len, map_domain(m.domain));
+            n_ranges += 1;
+        }
+    }
+    n_ranges
 }

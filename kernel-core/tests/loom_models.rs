@@ -769,3 +769,78 @@ fn concurrent_capcopy_cannot_cause_unlocked_remote_queue_access() {
         assert!(final_q == 1 || final_q == 11);
     });
 }
+
+/// Wave 2 pair-locked idle-pull work stealing: CPU 0 has one stealable thread
+/// queued; CPU 1 (idle) reads the relaxed `stealable` hint and attempts
+/// `try_steal` from CPU 0 using `go_pair` while CPU 0 concurrently tries to
+/// pick from its own queue. The thread is picked by exactly one CPU (never
+/// double-run, never lost) and `stealable` reaches 0.
+#[test]
+fn idle_work_stealing_under_pair_lock_never_double_runs_or_deadlocks() {
+    use loom::sync::atomic::AtomicUsize;
+    struct S {
+        cpu_locks: [Lock; 2],
+        stealable0: AtomicUsize,
+        q0_has_thread: UnsafeCell<bool>,
+        thread_owner: UnsafeCell<usize>,
+        runs: AtomicUsize,
+    }
+    loom::model(|| {
+        let s = Arc::new(S {
+            cpu_locks: [Lock::new(), Lock::new()],
+            stealable0: AtomicUsize::new(1),
+            q0_has_thread: UnsafeCell::new(true),
+            thread_owner: UnsafeCell::new(0),
+            runs: AtomicUsize::new(0),
+        });
+
+        // CPU 0: tries to pick the queued thread locally under `cpu_locks[0]`.
+        let cpu0 = {
+            let s = s.clone();
+            thread::spawn(move || {
+                s.cpu_locks[0].lock();
+                let taken = s.q0_has_thread.with_mut(|q| unsafe {
+                    if *q {
+                        *q = false;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if taken {
+                    s.stealable0.fetch_sub(1, Ordering::Relaxed);
+                    s.runs.fetch_add(1, Ordering::SeqCst);
+                }
+                s.cpu_locks[0].unlock();
+            })
+        };
+
+        // CPU 1 (idle): checks relaxed `stealable0` hint, then acquires pair
+        // lock `(0, 1)` via `go_pair(..., other < me = true)` and steals if still queued.
+        s.cpu_locks[1].lock();
+        if s.stealable0.load(Ordering::Relaxed) != 0 {
+            go_pair(&s.cpu_locks[1], &s.cpu_locks[0], true, |_, _| {});
+            let stolen = s.q0_has_thread.with_mut(|q| unsafe {
+                if *q {
+                    *q = false;
+                    true
+                } else {
+                    false
+                }
+            });
+            if stolen {
+                s.stealable0.fetch_sub(1, Ordering::Relaxed);
+                s.thread_owner.with_mut(|o| unsafe { *o = 1 });
+                s.runs.fetch_add(1, Ordering::SeqCst);
+            }
+            s.cpu_locks[0].unlock();
+        }
+        s.cpu_locks[1].unlock();
+
+        cpu0.join().unwrap();
+        assert_eq!(s.runs.load(Ordering::SeqCst), 1, "thread must run on exactly one CPU");
+        assert_eq!(s.stealable0.load(Ordering::SeqCst), 0);
+        let owner = s.thread_owner.with(|o| unsafe { *o });
+        assert!(owner == 0 || owner == 1);
+    });
+}

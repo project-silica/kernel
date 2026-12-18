@@ -2387,3 +2387,165 @@ fn wave1_cap_passing_ipc_avoids_go_global() {
     let took = m.k.global_entries() - before;
     assert_eq!(took, 0, "cap-passing Call/ReplyRecv took go_global() {took} times");
 }
+
+// ---------- Wave 2: Scheduler redesign, topology & SMT isolation ----------
+
+/// 1. Attenuated child `SchedCtx` minting via `SchedConfigure` from a parent
+///    fair `SchedCtx[GRANT]`: allows lower/equal fair weight within the parent's
+///    CPU mask, and refuses weight escalation, deadline escalation, CPU escape,
+///    or minting without `Rights::GRANT`.
+#[test]
+fn wave2_attenuated_sched_configure_refuses_escalation() {
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::SchedContext, 0, FREE, 1); // parent fair on CPU 0, weight 100
+    m.ok(S::SchedConfigure, [FREE, silica_abi::SCHED_FAIR, 100, 0, 0, SLOT_SCHED]);
+    m.retype(ut, T::SchedContext, 0, FREE + 1, 1); // child
+
+    // Derive parent without GRANT -> must be refused.
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 2, FREE, Rights::READ.0 as u64 | Rights::WRITE.0 as u64, 0, 0]);
+    assert_eq!(m.err(S::SchedConfigure, [FREE + 1, silica_abi::SCHED_FAIR, 50, 0, 0, FREE + 2]), Error::NoRights);
+
+    // Valid attenuated child from parent[GRANT]: weight 50 <= 100, CPU 0.
+    m.ok(S::SchedConfigure, [FREE + 1, silica_abi::SCHED_FAIR, 50, 0, 0, FREE]);
+
+    // Refused escalations: weight > parent, SCHED_DEADLINE, CPU 1 outside parent mask.
+    assert_eq!(m.err(S::SchedConfigure, [FREE + 1, silica_abi::SCHED_FAIR, 150, 0, 0, FREE]), Error::NoRights);
+    assert_eq!(m.err(S::SchedConfigure, [FREE + 1, silica_abi::SCHED_DEADLINE, 100_000, 1_000_000, 0, FREE]), Error::NoRights);
+    assert_eq!(m.err(S::SchedConfigure, [FREE + 1, silica_abi::SCHED_FAIR, 50, 0, 1, FREE]), Error::NoRights);
+}
+
+/// 2. Multi-CPU fair `SchedCtx` configured with `SCHED_CPU_MASK` allows an idle
+///    CPU inside its mask to steal a waiting thread from a busy CPU via pair
+///    lock (zero `go_global()`).
+#[test]
+fn wave2_multi_cpu_work_stealing_balances_idle_cpu() {
+    const SCHED_CPU_MASK: u64 = 1u64 << 63;
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::SchedContext, 0, FREE, 1);
+    m.ok(S::SchedConfigure, [FREE, silica_abi::SCHED_FAIR, 100, 0, SCHED_CPU_MASK | 0b11, SLOT_SCHED]);
+    let t1 = m.spawn(ut, FREE + 1);
+    let t2 = m.spawn(ut, FREE + 2);
+    m.ok(S::ThreadControl, [FREE + 1, 2, FREE, 0, 0, 0]); // bind to multi-CPU sc
+    m.ok(S::ThreadControl, [FREE + 2, 2, FREE, 0, 0, 0]);
+    m.ok(S::ThreadControl, [FREE + 1, 1, 0, 0, 0, 0]); // resume t1 on CPU 0
+    m.ok(S::ThreadControl, [FREE + 2, 1, 0, 0, 0, 0]); // resume t2 on CPU 0
+
+    // CPU 1 is idle; scheduling on CPU 1 steals one of {t1, t2} without go_global().
+    let before = m.k.global_entries();
+    m.on(1);
+    m.k.enter();
+    m.k.schedule();
+    m.k.leave();
+    let stolen = m.k.current();
+    assert!(stolen == t1 || stolen == t2, "idle CPU 1 did not steal a runnable multi-CPU thread (got {stolen:#x})");
+    assert_eq!(m.k.global_entries(), before, "idle-pull work stealing must not call go_global()");
+}
+
+/// 3. Priority / `SchedCtx` inheritance across contended `Call`: a `SCHED_DEADLINE`
+///    client calling a fair server queued behind a low-weight fair spinner boosts
+///    the server so it preempts the spinner instead of suffering priority inversion.
+#[test]
+fn wave2_deadline_priority_inheritance_across_call() {
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Endpoint, 0, FREE, 1);
+    m.retype(ut, T::SchedContext, 0, FREE + 1, 1); // low-weight fair for server (CPU 1)
+    m.retype(ut, T::SchedContext, 0, FREE + 2, 1); // high-weight fair spinner (CPU 1)
+    m.retype(ut, T::SchedContext, 0, FREE + 3, 1); // deadline client (CPU 0)
+    m.ok(S::SchedConfigure, [FREE + 1, silica_abi::SCHED_FAIR, 10, 0, 1, SLOT_SCHED]);
+    m.ok(S::SchedConfigure, [FREE + 2, silica_abi::SCHED_FAIR, 1000, 0, 1, SLOT_SCHED]);
+    m.ok(S::SchedConfigure, [FREE + 3, silica_abi::SCHED_DEADLINE, 500_000, 2_000_000, 0, SLOT_SCHED]);
+
+    let srv = m.spawn(ut, FREE + 4);
+    let spin = m.spawn(ut, FREE + 5);
+    let cli = m.spawn(ut, FREE + 6);
+    m.ok(S::ThreadControl, [FREE + 4, 2, FREE + 1, 0, 0, 0]);
+    m.ok(S::ThreadControl, [FREE + 5, 2, FREE + 2, 0, 0, 0]);
+
+    // Server starts waiting on endpoint on CPU 1.
+    m.on(1);
+    m.settle(1);
+    assert!(m.sys_as(srv, S::Recv, [FREE, 0, 0, 0, 0, 0]).blocked);
+
+    // Spinner is now running on CPU 1 with weight 1000 (100x server's fair weight).
+    m.settle(1);
+    assert_eq!(m.k.current(), spin);
+
+    // Bind client to deadline context on CPU 0 and call the server -> server must
+    // inherit deadline urgency and preempt spinner on CPU 1!
+    m.on(0);
+    m.ok(S::ThreadControl, [FREE + 6, 2, FREE + 3, 0, 0, 0]);
+    assert!(m.sys_as(cli, S::Call, [FREE, 0, 0, 0, 0, 0]).blocked);
+    m.on(1);
+    m.settle(1);
+    assert_eq!(m.k.current(), srv, "deadline caller did not boost fair server ahead of fair spinner");
+}
+
+/// 4. Multiple threads bound to one `SCHED_DEADLINE` context share its budget
+///    round-robin instead of starving behind the first thread.
+#[test]
+fn wave2_multi_thread_deadline_context_round_robins() {
+    let m = Machine::with_cpus(HOSTILE_MIB, 1);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::SchedContext, 0, FREE, 1);
+    m.ok(S::SchedConfigure, [FREE, silica_abi::SCHED_DEADLINE, 1_000_000, 5_000_000, 0, SLOT_SCHED]);
+    let t1 = m.spawn(ut, FREE + 1);
+    let t2 = m.spawn(ut, FREE + 2);
+    // Suspend t1 while root binds both threads to the deadline context, then resume both.
+    m.ok(S::ThreadControl, [FREE + 1, 0, 0, 0, 0, 0]);
+    m.ok(S::ThreadControl, [FREE + 2, 0, 0, 0, 0, 0]);
+    m.ok(S::ThreadControl, [FREE + 1, 2, FREE, 0, 0, 0]);
+    m.ok(S::ThreadControl, [FREE + 2, 2, FREE, 0, 0, 0]);
+    m.ok(S::ThreadControl, [FREE + 1, 1, 0, 0, 0, 0]);
+    m.sys_as(t1, S::ThreadControl, [FREE + 2, 1, 0, 0, 0, 0]);
+
+    m.settle(0);
+    let first = m.k.current();
+    assert!(first == t1 || first == t2, "expected deadline thread, got {first:#x}");
+    // Advance past MIN_RUN (100 us) within the 1 ms budget and fire timer: the sibling thread must get a turn!
+    m.k.hal.now.set(m.k.hal.now.get() + 200_000);
+    m.tick();
+    m.settle(0);
+    let second = m.k.current();
+    assert_ne!(second, first, "second thread in the same deadline context starved instead of rotating");
+}
+
+/// 5. SMT co-scheduling exclusion for `ASPACE_ISOLATED`: when CPU 0 runs an
+///    isolated address space and CPU 1 is its SMT sibling, CPU 1 refuses to
+///    co-schedule a thread from a different address space.
+#[test]
+fn wave2_smt_isolated_aspace_excludes_sibling_cpu() {
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
+    m.k.set_cpu_topology(0, 0, 1, 0, silica_abi::root::CPU_KIND_STANDARD);
+    m.k.set_cpu_topology(1, 0, 0, 0, silica_abi::root::CPU_KIND_STANDARD);
+    let (ut, _) = m.big_untyped();
+
+    // Isolated address space on CPU 0.
+    m.retype(ut, T::AddressSpace, 15 | silica_abi::ASPACE_ISOLATED, FREE, 1);
+    m.retype(ut, T::SchedContext, 0, FREE + 1, 1);
+    m.ok(S::SchedConfigure, [FREE + 1, silica_abi::SCHED_DEADLINE, 500_000, 2_000_000, 0, SLOT_SCHED]);
+    let iso = m.spawn(ut, FREE + 2);
+    m.ok(S::ThreadControl, [FREE + 2, 0, 0, 0, 0, 0]); // suspend while root finishes setup
+    m.ok(S::ThreadConfigure, [FREE + 2, silica_abi::SAME, FREE, 0, 0, 0]);
+    m.ok(S::ThreadControl, [FREE + 2, 2, FREE + 1, 0, 0, 0]);
+
+    // Untrusted thread in root address space on SMT sibling CPU 1.
+    let sib = m.spawn(ut, FREE + 3);
+    m.move_to(FREE + 3, 1);
+
+    // Resume `iso` on CPU 0 -> CPU 0 immediately schedules `iso` (`isolated_root != 0`).
+    m.ok(S::ThreadControl, [FREE + 2, 1, 0, 0, 0, 0]);
+    m.settle(0);
+    assert_eq!(m.k.current(), iso);
+
+    // Sibling CPU 1 must not co-schedule `sib` (different address space) while CPU 0 is isolated.
+    m.on(1);
+    assert!(
+        m.k.smt_blocked_for(m.k.cpu_state_of(1), sib),
+        "sibling thread in different address space must be SMT-blocked while CPU 0 runs ASPACE_ISOLATED"
+    );
+    // A thread sharing the SAME isolated address space is permitted.
+    assert!(!m.k.smt_blocked_for(m.k.cpu_state_of(1), iso), "same isolated address space may co-schedule on SMT sibling");
+}
