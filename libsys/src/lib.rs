@@ -49,8 +49,8 @@ pub use silica_abi::{
     ARCH_AARCH64, ARCH_RISCV64, ARCH_X86_64, ASPACE_IO, ASPACE_ISOLATED, Error, FAULT_CONTINUE, FAULT_FETCH, FAULT_LABEL, FAULT_MAP,
     FAULT_PRESENT, FAULT_RESUME, FAULT_WRITE, FRAME_CACHED, Fault, GIGA_BITS, IPC_BUFFER_BITS, IRQ_ACTIVE_LOW, IRQ_LEVEL, IRQ_LINES,
     IRQ_MSI, KEEP, LARGE_BITS, LISTEN_SHIFT, MsgInfo, ObjectType, PAGE_BITS, REGS_HAS_FPU, REGS_INCLUDE_FPU, REGS_READ, REGS_VERSION,
-    REGS_WRITE, Rights, SAME, SCHED_DEADLINE, SCHED_DEFAULT_WEIGHT, SCHED_FAIR, SCHED_MAX_WEIGHT, THREAD_FPU_BYTES, THREAD_INACTIVE,
-    THREAD_RECEIVING, THREAD_REGS_WORDS, THREAD_REPLY, THREAD_RUNNABLE, THREAD_SENDING, ThreadRegsBuf,
+    REGS_WRITE, Rights, SAME, SCHED_CPU_MASK, SCHED_DEADLINE, SCHED_DEFAULT_WEIGHT, SCHED_FAIR, SCHED_MAX_WEIGHT, THREAD_FPU_BYTES,
+    THREAD_INACTIVE, THREAD_RECEIVING, THREAD_REGS_WORDS, THREAD_REPLY, THREAD_RUNNABLE, THREAD_SENDING, ThreadRegsBuf,
 };
 
 /// Platform API level (`spec/CI_RELEASE.md` section 7).
@@ -715,6 +715,15 @@ pub fn inspect_thread(thread: Cap) -> Result<ThreadInfo> {
 /// alone is no time at all.
 pub fn sched_fair(sc: Cap, weight: u64, cpu: usize, time: Cap) -> Result<()> {
     sys(Syscall::SchedConfigure, [sc.0, SCHED_FAIR, weight, 0, cpu as u64, time.0]).map(|_| ())
+}
+
+/// Make `sc` a fair scheduling context spanning the CPUs in `cpu_mask`
+/// (`cpu_mask == 0` inherits the full authorized CPU set of `auth`).
+/// `auth` may be either an `Hw(FLAG_SCHED)` capability or an existing
+/// configured fair `SchedContext` with `Rights::GRANT` (attenuated child
+/// minting: weight <= parent weight, CPUs subset of parent's mask).
+pub fn sched_fair_mask(sc: Cap, weight: u64, cpu_mask: u64, auth: Cap) -> Result<()> {
+    sys(Syscall::SchedConfigure, [sc.0, SCHED_FAIR, weight, 0, SCHED_CPU_MASK | (cpu_mask & !SCHED_CPU_MASK), auth.0]).map(|_| ())
 }
 
 /// Make `sc` a reservation of `budget` nanoseconds in every `period` on

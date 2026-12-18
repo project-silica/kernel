@@ -86,9 +86,18 @@ pub struct UntypedDesc {
     pub bits: u8,
     /// One of the `KIND_` constants.
     pub kind: u8,
+    /// NUMA proximity domain ID (`0` on UMA / unknown).
+    pub numa_node: u8,
     /// Zero.
-    pub reserved: [u8; 6],
+    pub reserved: [u8; 5],
 }
+
+/// Sentinel in [`RootInfo::cpu_smt_sibling`] when a logical processor has no SMT sibling.
+pub const SMT_NONE: u16 = u16::MAX;
+/// [`RootInfo::cpu_kind`] value for standard / performance (P) cores.
+pub const CPU_KIND_STANDARD: u8 = 0;
+/// [`RootInfo::cpu_kind`] value for efficiency (E / LITTLE) cores.
+pub const CPU_KIND_EFFICIENCY: u8 = 1;
 
 /// Ordinary memory.
 pub const KIND_RAM: u8 = 0;
@@ -170,6 +179,12 @@ pub struct RootInfo {
     /// Last-level cache / cluster domain ID per logical processor (`0..cpus`).
     /// Processors sharing a value share an LLC domain (0 when topology is flat).
     pub cpu_llc: [u16; MAX_CPUS],
+    /// SMT sibling logical processor index per processor (`SMT_NONE` if none).
+    pub cpu_smt_sibling: [u16; MAX_CPUS],
+    /// NUMA proximity domain ID per logical processor (`0` on UMA).
+    pub cpu_numa: [u8; MAX_CPUS],
+    /// Core performance class per logical processor (`CPU_KIND_STANDARD` or `CPU_KIND_EFFICIENCY`).
+    pub cpu_kind: [u8; MAX_CPUS],
 }
 
 /// How much of the last boot's crash record [`RootInfo`] carries.

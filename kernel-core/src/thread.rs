@@ -56,13 +56,9 @@ pub struct Thread {
     pub(crate) ipcbuf: Slot,
     pub(crate) state: Cell<u64>,
     /// Links in the queue the thread is on: an endpoint's or a
-    /// notification's list, the deadline run queue (a list), or the fair
-    /// run queue (a tree, `order.rs`: `qprev` and `qnext` its left and
-    /// right child, `rq_up` its parent, `rq_meta` its height).
-    pub(crate) qnext: Cell<Paddr>,
-    pub(crate) qprev: Cell<Paddr>,
-    pub(crate) rq_up: Cell<Paddr>,
-    pub(crate) rq_meta: Cell<u64>,
+    /// notification's list (`rq.left`/`rq.right`), or the run queue
+    /// (a tree, `order.rs`: `left`, `right`, `up`, `meta`).
+    pub(crate) rq: crate::order::Links,
     /// The endpoint or notification queued on, or the thread owing a reply.
     pub(crate) blocked_on: Cell<Paddr>,
     /// The thread whose call this thread has received and not yet answered.
@@ -115,11 +111,17 @@ pub struct Thread {
     /// empty was not done: the call, made again for that, does not look
     /// at the slot again (where something else may be by then). 0: none.
     pub(crate) deleted: Cell<u64>,
+    /// Inherited `SchedCtx` while serving an urgent waiting caller (priority
+    /// inheritance across contended / cross-CPU `Call`; 0: use own `sc`).
+    pub(crate) eff_sc: Cell<Paddr>,
+    /// True while a runnable deadline thread is parked on `timer_tree` waiting
+    /// for its context's next period replenishment instead of sitting on `dl_tree`.
+    pub(crate) dl_throttled: Cell<bool>,
 }
 impl KObj for Thread {}
 
-/// Words of a thread's console line (`Thread::line`): 192 bytes.
-pub const LINE_WORDS: usize = 24;
+/// Words of a thread's console line (`Thread::line`): 176 bytes.
+pub const LINE_WORDS: usize = 22;
 const _: () = assert!(core::mem::size_of::<Thread>() <= FPU_OFFSET);
 
 impl Thread {
@@ -180,10 +182,10 @@ impl<H: Hal> Kernel<H> {
 
     pub(crate) fn q_push(&self, head: &Cell<Paddr>, tail: &Cell<Paddr>, t: Paddr) {
         let th = self.thread(t);
-        th.qnext.set(0);
-        th.qprev.set(tail.get());
+        th.rq.right.set(0);
+        th.rq.left.set(tail.get());
         if tail.get() != 0 {
-            self.thread(tail.get()).qnext.set(t);
+            self.thread(tail.get()).rq.right.set(t);
         } else {
             head.set(t);
         }
@@ -192,19 +194,19 @@ impl<H: Hal> Kernel<H> {
 
     pub(crate) fn q_remove(&self, head: &Cell<Paddr>, tail: &Cell<Paddr>, t: Paddr) {
         let th = self.thread(t);
-        let (p, n) = (th.qprev.get(), th.qnext.get());
+        let (p, n) = (th.rq.left.get(), th.rq.right.get());
         if p != 0 {
-            self.thread(p).qnext.set(n);
+            self.thread(p).rq.right.set(n);
         } else {
             head.set(n);
         }
         if n != 0 {
-            self.thread(n).qprev.set(p);
+            self.thread(n).rq.left.set(p);
         } else {
             tail.set(p);
         }
-        th.qnext.set(0);
-        th.qprev.set(0);
+        th.rq.right.set(0);
+        th.rq.left.set(0);
     }
 
     pub(crate) fn q_pop(&self, head: &Cell<Paddr>, tail: &Cell<Paddr>) -> Paddr {
@@ -215,7 +217,7 @@ impl<H: Hal> Kernel<H> {
         t
     }
 
-    fn timer_remove(&self, t: Paddr) {
+    pub(crate) fn timer_remove(&self, t: Paddr) {
         let th = self.thread(t);
         if th.deadline.get() == 0 {
             return;
@@ -224,7 +226,7 @@ impl<H: Hal> Kernel<H> {
         th.deadline.set(0);
     }
 
-    fn timer_insert(&self, t: Paddr, deadline: u64) {
+    pub(crate) fn timer_insert(&self, t: Paddr, deadline: u64) {
         self.thread(t).deadline.set(deadline);
         crate::order::insert(&Timers(self, self.home(t)), t, false);
     }
@@ -296,10 +298,15 @@ impl<H: Hal> Kernel<H> {
         let th = self.thread(t);
         let cpu = self.home(t);
         let home = th.cpu.get() as usize;
+        let was_dl_throttled = th.dl_throttled.replace(false);
         self.timer_remove(t);
         let on = th.blocked_on.get();
         match th.state.get() {
-            RUNNABLE if t != cpu.cur.get() => self.dequeue(cpu, t),
+            RUNNABLE if t != cpu.cur.get() => {
+                if !was_dl_throttled {
+                    self.dequeue(cpu, t);
+                }
+            }
             RUNNABLE if home != self.hal.cpu() => {
                 self.hal.kick(home, true);
                 // Its processor is in the kernel now. If a system call took
@@ -346,6 +353,7 @@ impl<H: Hal> Kernel<H> {
         }
         th.ipc_flags.set(0);
         th.blocked_on.set(0);
+        th.eff_sc.set(0);
         th.state.set(INACTIVE);
         cpu.dirty.set(true);
     }
@@ -367,12 +375,16 @@ impl<H: Hal> Kernel<H> {
             // call set up to run again.
             self.cancel(t, true);
         }
-        let old = self.home(t);
+        let old_idx = self.thread(t).cpu.get() as usize;
+        let old = self.cpus.get(old_idx);
         if old.account.get() == t {
             self.charge(old, self.hal.now());
             old.account.set(0);
         }
-        for c in [&old.loaded, &old.cur, &old.direct] {
+        if old.loaded.get() == t {
+            self.flush_loaded(old_idx, t);
+        }
+        for c in [&old.cur, &old.direct] {
             if c.get() == t {
                 c.set(0);
             }
@@ -413,6 +425,7 @@ impl<H: Hal> Kernel<H> {
             q.kind.set(0);
         } else {
             self.thread(on).caller.set(0);
+            self.clear_boost(on);
         }
     }
 
@@ -448,7 +461,7 @@ impl<H: Hal> Kernel<H> {
             let mut t = qu.head.get();
             while t != 0 {
                 let th = self.thread(t);
-                let next = th.qnext.get();
+                let next = th.rq.right.get();
                 if th.via_slot.get() == slot {
                     self.q_remove(&qu.head, &qu.tail, t);
                     th.ipc_flags.set(0);
@@ -463,7 +476,7 @@ impl<H: Hal> Kernel<H> {
         let mut c = qu.pend_head.get();
         while c != 0 {
             let ct = self.thread(c);
-            let next = ct.qnext.get();
+            let next = ct.rq.right.get();
             if ct.via_slot.get() == slot {
                 self.abort_call(c);
             }
@@ -626,6 +639,14 @@ impl<H: Hal> Kernel<H> {
                 self.spent_global(me, t);
                 continue;
             }
+            if th.state.get() == RUNNABLE && th.dl_throttled.replace(false) {
+                self.timer_remove(t);
+                self.enqueue_at(me, t, false);
+                if self.preempts(me, t) {
+                    me.resched.set(true);
+                }
+                continue;
+            }
             if th.state.get() == THROTTLED {
                 // Its processor's share has come back: it makes its call
                 // again, its registers as the call left them.
@@ -673,6 +694,12 @@ impl<H: Hal> Kernel<H> {
             debug_assert!(self.settled(), "scheduling state changed without `dirty` being set");
             return;
         }
+        self.schedule_dirty();
+    }
+
+    #[inline(never)]
+    fn schedule_dirty(&self) {
+        let me = self.me();
         loop {
             // The clock is read at most once per pass.
             let mut clock = 0;
@@ -701,26 +728,31 @@ impl<H: Hal> Kernel<H> {
             // now come before the running one?
             if me.woken.get() && cur_ok {
                 me.woken.set(false);
-                let first = if me.dl_head.get() != 0 { me.dl_head.get() } else { self.fair_first(me) };
+                let first = if me.dl_first.get() != 0 { me.dl_first.get() } else { self.fair_first(me) };
                 if first != 0 && self.preempts(me, first) {
                     me.resched.set(true);
                 }
             }
-            let others = me.fq_first.get() != 0 || me.dl_head.get() != 0;
+            let others = me.fq_first.get() != 0 || me.dl_first.get() != 0;
             if cur_ok && !me.resched.get() {
-                // Keep running; a queue that has just stopped being empty
-                // needs a time at which to look again.
-                if others && me.preempt_at.get() == u64::MAX {
-                    me.preempt_at.set(self.preempt_at(me, self.hal.now()));
+                if self.isolating.load(core::sync::atomic::Ordering::Relaxed) && self.smt_blocked_for(me, cur) {
+                    me.resched.set(true);
+                } else {
+                    // Keep running; a queue that has just stopped being empty
+                    // needs a time at which to look again.
+                    if others && me.preempt_at.get() == u64::MAX {
+                        me.preempt_at.set(self.preempt_at(me, self.hal.now()));
+                    }
+                    break;
                 }
-                break;
             }
             // Asked to look again (a yield, the timer, a waking thread):
             // charge what ran. A thread alone keeps the processor unless its
-            // deadline budget is spent.
+            // deadline budget is spent or SMT isolation blocks it.
             let now = if clock != 0 { clock } else { self.hal.now() };
             self.charge(me, now);
-            if cur_ok && !others && !self.spent(me, now) {
+            let smt_block_cur = cur_ok && self.isolating.load(core::sync::atomic::Ordering::Relaxed) && self.smt_blocked_for(me, cur);
+            if cur_ok && !others && !self.spent(me, now) && !smt_block_cur {
                 me.yielded.set(false);
                 me.preempt_at.set(self.preempt_at(me, now));
                 break;
@@ -729,7 +761,7 @@ impl<H: Hal> Kernel<H> {
             // it yielded) and pick.
             let mut next = 0;
             if cur_ok {
-                if me.yielded.replace(false) && me.fq_first.get() != 0 && self.dl_of(cur).is_none() {
+                if me.yielded.replace(false) && me.fq_first.get() != 0 && self.dl_of(cur).is_none() && !smt_block_cur {
                     next = self.yield_within(me, cur);
                     if next == 0 {
                         self.requeue_yielded(me, cur);
@@ -741,6 +773,26 @@ impl<H: Hal> Kernel<H> {
             if next == 0 {
                 next = self.pick(me, now);
             }
+            if next == 0 && self.ncpu() > 1 && !self.global.get() && me.pair.get() == 0 {
+                next = self.try_steal(now);
+                // `try_steal` may temporarily drop `me.lock` inside `go_pair`;
+                // if local work arrived meanwhile, re-run the loop instead of idling.
+                if next == 0 {
+                    let c = me.cur.get();
+                    if (c != 0 && self.thread(c).state.get() == RUNNABLE)
+                        || me.dl_first.get() != 0
+                        || me.fq_first.get() != 0
+                        || me.direct.get() != 0
+                        || me.tick.get()
+                    {
+                        continue;
+                    }
+                }
+            }
+            if next != 0 && self.isolating.load(core::sync::atomic::Ordering::Relaxed) && self.smt_blocked_for(me, next) {
+                self.enqueue(me, next);
+                next = 0;
+            }
             if next != 0 {
                 me.cur.set(next);
                 me.account.set(next);
@@ -748,6 +800,10 @@ impl<H: Hal> Kernel<H> {
                 break;
             }
             me.account.set(0);
+            // Leaving an isolated space for idle releases our SMT sibling.
+            if self.isolating.load(core::sync::atomic::Ordering::Relaxed) {
+                self.clear_smt_isolated(me);
+            }
             // Nothing to run. The timer is set exactly (or switched off) so
             // an idle processor wakes only when there is something to do,
             // and the lock is released while it waits so other processors
@@ -784,14 +840,58 @@ impl<H: Hal> Kernel<H> {
             self.hal.switch_thread(&self.phys, me.loaded.get(), cur, root);
             me.loaded.set(cur);
             me.loaded_root.set(root);
+        } else if self.isolating.load(core::sync::atomic::Ordering::Relaxed) {
+            self.sync_smt_isolated(me, cur, root);
         }
         me.dirty.set(false);
+    }
+
+    /// True if `me`'s SMT sibling is currently executing an `ASPACE_ISOLATED`
+    /// thread in a different address space from `t`.
+    #[cold]
+    #[inline(never)]
+    pub fn smt_blocked_for(&self, me: &Cpu, t: Paddr) -> bool {
+        let sib = me.smt_sibling.get() as usize;
+        if sib >= self.ncpu() {
+            return false;
+        }
+        let iso_root = self.cpus.get(sib).isolated_root.load(core::sync::atomic::Ordering::Acquire);
+        if iso_root == 0 {
+            return false;
+        }
+        let t_root = self.thread(t).aspace.cap_local().map_or(0, |c| c.obj + 4096);
+        t_root != iso_root
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_smt_isolated(&self, me: &Cpu) {
+        if me.isolated_root.swap(0, core::sync::atomic::Ordering::AcqRel) != 0 {
+            let sib = me.smt_sibling.get() as usize;
+            if sib < self.ncpu() {
+                self.hal.kick(sib, false);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_smt_isolated(&self, me: &Cpu, cur: Paddr, root: Paddr) {
+        let flags = self.thread(cur).aspace.cap_local().map_or(0, |c| c.flags) & crate::cap::FLAG_ISOLATED;
+        let want = if flags != 0 { root } else { 0 };
+        let prev = me.isolated_root.swap(want, core::sync::atomic::Ordering::AcqRel);
+        if prev != want {
+            let sib = me.smt_sibling.get() as usize;
+            if sib < self.ncpu() {
+                self.hal.kick(sib, false);
+            }
+        }
     }
 
     /// This processor is about to run `cur` in address space `root`: if
     /// that is a change of root into or out of an address space isolated
     /// against speculation, nothing either side trained may steer the other
-    /// (`Hal::isolate`).
+    /// (`Hal::isolate`), and its SMT sibling is excluded while isolated.
     #[cold]
     #[inline(never)]
     fn isolate(&self, me: &Cpu, cur: Paddr, root: Paddr) {
@@ -800,6 +900,7 @@ impl<H: Hal> Kernel<H> {
             self.hal.isolate(flags != 0);
             me.isolated.set(flags);
         }
+        self.sync_smt_isolated(me, cur, root);
     }
 
     /// Nothing to run: wait for work, or until `until`, with this
@@ -808,6 +909,11 @@ impl<H: Hal> Kernel<H> {
     #[inline(never)]
     fn wait_idle(&self, until: u64) {
         let me = self.me();
+        let cpu_idx = self.hal.cpu();
+        let bit = if cpu_idx < 64 { 1u64 << cpu_idx } else { 0 };
+        if bit != 0 {
+            self.idle_mask.fetch_or(bit, core::sync::atomic::Ordering::Release);
+        }
         let mut words = [crate::hal::Watched::NONE; crate::watch::WATCHED_PER_CPU];
         let watched = if self.hal.watch_active() { self.begin_watches(&mut words) } else { 0 };
         self.hal.idle_begin();
@@ -815,12 +921,18 @@ impl<H: Hal> Kernel<H> {
         let halted = self.hal.idle(until, Some(&words[..watched]));
         self.enter_from_idle();
         if watched == 0 {
+            if bit != 0 {
+                self.idle_mask.fetch_and(!bit, core::sync::atomic::Ordering::Relaxed);
+            }
             return;
         }
         // The devices interrupt again, and what they wrote meanwhile is
         // delivered (`watch.rs`).
         self.end_watches();
-        if halted || me.fq_first.get() != 0 || me.dl_head.get() != 0 || me.direct.get() != 0 || self.hal.now() >= until {
+        if halted || me.fq_first.get() != 0 || me.dl_first.get() != 0 || me.direct.get() != 0 || self.hal.now() >= until {
+            if bit != 0 {
+                self.idle_mask.fetch_and(!bit, core::sync::atomic::Ordering::Relaxed);
+            }
             return;
         }
         // The watch ran its length with nothing: halt, without watching again.
@@ -828,6 +940,9 @@ impl<H: Hal> Kernel<H> {
         me.lock.unlock();
         self.hal.idle(until, None);
         self.enter_from_idle();
+        if bit != 0 {
+            self.idle_mask.fetch_and(!bit, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Whether the scheduler would decide what it decided last time: the

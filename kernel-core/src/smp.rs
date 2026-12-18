@@ -216,9 +216,11 @@ pub struct Cpu {
     /// When the running thread must next be looked at again (its share or
     /// budget used up; `u64::MAX`: never), see `sched.rs`.
     pub(crate) preempt_at: Cell<u64>,
-    /// Runnable threads bound to deadline contexts.
-    pub(crate) dl_head: Cell<Paddr>,
-    pub(crate) dl_tail: Cell<Paddr>,
+    /// Runnable threads bound to (or inheriting) deadline contexts with budget
+    /// left, in earliest-deadline-first order (`order.rs`, `sched::Deadlines`).
+    pub(crate) dl_first: Cell<Paddr>,
+    pub(crate) dl_last: Cell<Paddr>,
+    pub(crate) dl_tree: crate::order::Root,
     /// The least virtual runtime among this processor's fair contexts (only grows).
     pub(crate) min_vr: Cell<u64>,
     /// When time was last charged, and to which thread (0: none).
@@ -283,6 +285,18 @@ pub struct Cpu {
     /// other processor looks again at what it should have loaded, told
     /// once when the entry lets go of every lock.
     pub(crate) reload: Cell<bool>,
+    /// Number of queued multi-CPU fair threads on this processor eligible for
+    /// idle-pull work stealing (`SchedCtx::cpu_mask != 0`).
+    pub(crate) stealable: core::sync::atomic::AtomicU32,
+    /// Topology metadata populated at boot (`Kernel::set_cpu_topology`).
+    pub(crate) llc_id: Cell<u16>,
+    pub(crate) smt_sibling: Cell<u16>,
+    pub(crate) numa_node: Cell<u8>,
+    pub(crate) cpu_kind: Cell<u8>,
+    /// Non-zero physical root while this processor runs an `ASPACE_ISOLATED`
+    /// thread; checked by its SMT sibling to forbid co-scheduling another
+    /// address space on the same physical core.
+    pub(crate) isolated_root: core::sync::atomic::AtomicU64,
 }
 
 const _: () = assert!(core::mem::size_of::<Cpu>() == 512);
@@ -319,8 +333,9 @@ impl Cpu {
             timer_tree: crate::order::Root::new(),
             timer_at: Cell::new(u64::MAX),
             preempt_at: Cell::new(u64::MAX),
-            dl_head: Cell::new(0),
-            dl_tail: Cell::new(0),
+            dl_first: Cell::new(0),
+            dl_last: Cell::new(0),
+            dl_tree: crate::order::Root::new(),
             min_vr: Cell::new(0),
             since: Cell::new(0),
             account: Cell::new(0),
@@ -346,6 +361,12 @@ impl Cpu {
             flush_lo: Cell::new(0),
             flush_hi: Cell::new(0),
             reload: Cell::new(false),
+            stealable: core::sync::atomic::AtomicU32::new(0),
+            llc_id: Cell::new(0),
+            smt_sibling: Cell::new(silica_abi::root::SMT_NONE),
+            numa_node: Cell::new(0),
+            cpu_kind: Cell::new(silica_abi::root::CPU_KIND_STANDARD),
+            isolated_root: core::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -386,6 +407,18 @@ impl<H: Hal> Kernel<H> {
     /// processor's index when it starts ([`Hal::cpu_state`]).
     pub fn cpu_state_of(&self, i: usize) -> &Cpu {
         self.cpus.get(i)
+    }
+
+    /// Record topology metadata for processor `cpu` (LLC domain, SMT sibling
+    /// index or `SMT_NONE`, NUMA node, and core class).
+    pub fn set_cpu_topology(&self, cpu: usize, llc: u16, smt_sibling: u16, numa: u8, kind: u8) {
+        if cpu < self.ncpu() {
+            let c = self.cpus.get(cpu);
+            c.llc_id.set(llc);
+            c.smt_sibling.set(smt_sibling);
+            c.numa_node.set(numa);
+            c.cpu_kind.set(kind);
+        }
     }
 
     /// Number of processors the machine has (set once at boot).
@@ -433,19 +466,49 @@ impl<H: Hal> Kernel<H> {
         self.enter();
     }
 
-    /// Answer a global entry's request to stop running on a root
-    /// ([`Kernel::evict`]): called on every turn of a wait for a lock while
-    /// this processor does not hold its own. Only where a root maps the
-    /// kernel ([`Hal::KERNEL_IN_ROOT`]) is one ever made.
+    /// Answer a global/pair entry's synchronous request on this processor:
+    /// - bit 0 clear (`root`): stop running on an address space being destroyed
+    ///   ([`Kernel::evict`], when [`Hal::KERNEL_IN_ROOT`]);
+    /// - bit 0 set (`thread | 1`): flush live FPU/TLS hardware state of a
+    ///   still-loaded thread before migration or inspection ([`Kernel::flush_loaded`]).
+    #[inline(always)]
     fn answer_leave(&self, me: &Cpu) {
-        if H::KERNEL_IN_ROOT {
-            let leave = &me.leave;
-            let root = leave.asked();
-            if root != 0 {
-                self.hal.leave_aspace(root);
-                leave.answer();
-            }
+        let req = me.leave.asked();
+        if req != 0 {
+            self.answer_leave_slow(me, req);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn answer_leave_slow(&self, me: &Cpu, req: u64) {
+        if req & 1 != 0 {
+            self.hal.flush_thread_state(&self.phys, req & !1);
+            me.leave.answer();
+        } else if H::KERNEL_IN_ROOT {
+            self.hal.leave_aspace(req);
+            me.leave.answer();
+        }
+    }
+
+    /// Flush live hardware state (FPU/SIMD, `FS_BASE`/`GS_BASE`, `FPCTL`) of
+    /// thread `t` if it is still `loaded` on processor `cpu_idx`, then clear
+    /// `loaded`. Caller holds `cpu_idx`'s lock.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn flush_loaded(&self, cpu_idx: usize, t: Paddr) {
+        let cpu = self.cpus.get(cpu_idx);
+        if cpu.loaded.get() != t {
+            return;
+        }
+        if cpu_idx == self.hal.cpu() {
+            self.hal.flush_thread_state(&self.phys, t);
+        } else {
+            cpu.leave.ask(t | 1);
+            self.hal.kick(cpu_idx, false);
+            self.hal.wait_left(cpu_idx, &cpu.leave);
+        }
+        cpu.loaded.set(0);
     }
 
     /// One turn of this processor's wait for lock `l` (its own, entering

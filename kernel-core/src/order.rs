@@ -48,6 +48,17 @@ impl Default for Root {
     }
 }
 
+/// Embedded intrusive AVL links shared by `Share` and `Thread` so mixed trees
+/// (`Shares`) compute one base pointer instead of four separate field offsets.
+#[repr(C)]
+pub(crate) struct Links {
+    pub left: Cell<Paddr>,
+    pub right: Cell<Paddr>,
+    pub up: Cell<Paddr>,
+    /// The height of the subtree under the node (a leaf's is 1).
+    pub meta: Cell<u64>,
+}
+
 /// A node's links, as the tree's user finds them in a thread.
 pub(crate) struct Node<'a> {
     pub left: &'a Cell<Paddr>,
@@ -55,6 +66,13 @@ pub(crate) struct Node<'a> {
     pub up: &'a Cell<Paddr>,
     /// The height of the subtree under the node (a leaf's is 1).
     pub meta: &'a Cell<u64>,
+}
+
+impl Links {
+    #[inline(always)]
+    pub(crate) fn as_node(&self) -> Node<'_> {
+        Node { left: &self.left, right: &self.right, up: &self.up, meta: &self.meta }
+    }
 }
 
 /// Where a tree's nodes and keys are, and where it keeps its first and

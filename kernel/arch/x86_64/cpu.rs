@@ -64,6 +64,8 @@ pub struct PerCpu {
     pub wake_ns: Cell<u64>,
     /// How long this processor watches for work before it halts.
     pub watch: kernel_core::sched::Watch,
+    /// Core performance class (`CPU_KIND_STANDARD` or `CPU_KIND_EFFICIENCY`).
+    pub cpu_kind: core::sync::atomic::AtomicU8,
 }
 const _: () = assert!(core::mem::offset_of!(PerCpu, index) == 40 && core::mem::offset_of!(PerCpu, lock) < 64);
 
@@ -124,6 +126,7 @@ impl Tables {
                 slot: 0,
                 lock: 0,
                 state: 0,
+                cpu_kind: core::sync::atomic::AtomicU8::new(0),
             },
         }
     }

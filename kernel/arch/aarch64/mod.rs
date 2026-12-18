@@ -1094,7 +1094,21 @@ impl Hal for Arm {
                     }
                     break;
                 }
-                core::hint::spin_loop();
+                if words.is_empty() {
+                    // Low-power wait for a cross-CPU `Presence::poke()` + `SEV`
+                    // or timer/device IRQ without burning power in a spin loop.
+                    let until_watch = until.min(end);
+                    if until_watch != u64::MAX && self.count_at(until_watch) < me.deadline.get() {
+                        self.set_timer(until_watch);
+                    }
+                    if me.mode.watching() {
+                        // SAFETY: WFE wakes on SEV (paired with `poke()`) or any
+                        // pending IRQ even while DAIF.I is set.
+                        unsafe { asm!("dsb sy", "wfe", options(nomem, nostack)) }
+                    }
+                } else {
+                    core::hint::spin_loop();
+                }
             }
             if !me.mode.stop_watching() {
                 me.mode.enter_kernel();
@@ -1131,7 +1145,13 @@ impl Hal for Arm {
 
     fn kick(&self, cpu: usize, wait: bool) {
         let Some(them) = cpu::percpu_of(cpu) else { return };
-        if !them.online.load(Ordering::Acquire) || them.mode.in_kernel() || them.mode.poke() {
+        if !them.online.load(Ordering::Acquire) || them.mode.in_kernel() {
+            return;
+        }
+        if them.mode.poke() {
+            // Wake a remote PE sleeping in `WFE` during its watch window.
+            // SAFETY: barrier + send-event has no memory side effects.
+            unsafe { asm!("dsb ishst", "sev", options(nomem, nostack)) }
             return;
         }
         gic::kick(them.mpidr.load(Ordering::Relaxed));
@@ -1582,12 +1602,12 @@ extern "C" fn kmain(info: u64) -> ! {
     let cpus = if cpus > 1 { smp::launch(cpus) } else { 1 };
     k.set_cpu_count(cpus);
     let mut cpu_llc = [0u16; silica_abi::root::MAX_CPUS];
-    for (i, dst) in cpu_llc.iter_mut().take(cpus).enumerate() {
-        let mpidr = gic::MPIDR[i].load(Ordering::Relaxed);
-        if mpidr != u64::MAX {
-            *dst = ((mpidr >> 8) & 0xFFFF) as u16;
-        }
-    }
+    let mut cpu_smt_sibling = [silica_abi::root::SMT_NONE; silica_abi::root::MAX_CPUS];
+    let mut cpu_numa = [0u8; silica_abi::root::MAX_CPUS];
+    let mut cpu_kind = [silica_abi::root::CPU_KIND_STANDARD; silica_abi::root::MAX_CPUS];
+    let mut numa_ranges = [(0u64, 0u64, 0u8); 64];
+    let numa_range_n =
+        collect_arm_topology(bi.rsdp, cpus, &mut cpu_llc, &mut cpu_smt_sibling, &mut cpu_numa, &mut cpu_kind, &mut numa_ranges);
     let spec = RootSpec {
         regions,
         elf: image,
@@ -1606,6 +1626,10 @@ extern "C" fn kmain(info: u64) -> ! {
         cmdline: cmdline.0,
         cpus: cpus as u64,
         cpu_llc: &cpu_llc[..cpus],
+        cpu_smt_sibling: &cpu_smt_sibling[..cpus],
+        cpu_numa: &cpu_numa[..cpus],
+        cpu_kind: &cpu_kind[..cpus],
+        numa_ranges: &numa_ranges[..numa_range_n],
         last_panic,
     };
     if let Err(e) = k.boot_root(&spec) {
@@ -1701,4 +1725,110 @@ fn decide_isolation() {
             "WARNING: kernel: this core lacks FEAT_CSV2 and the firmware has no workaround: isolated address spaces are not protected from branch-target injection\r\n"
         );
     }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn collect_arm_topology(
+    rsdp: u64,
+    cpus: usize,
+    cpu_llc: &mut [u16; silica_abi::root::MAX_CPUS],
+    cpu_smt_sibling: &mut [u16; silica_abi::root::MAX_CPUS],
+    cpu_numa: &mut [u8; silica_abi::root::MAX_CPUS],
+    cpu_kind: &mut [u8; silica_abi::root::MAX_CPUS],
+    numa_ranges: &mut [(u64, u64, u8); 64],
+) -> usize {
+    let mut mpidr = [u64::MAX; silica_abi::root::MAX_CPUS];
+    let mut raw_mpidr = [0u64; silica_abi::root::MAX_CPUS];
+    let mut part = [0u16; silica_abi::root::MAX_CPUS];
+    let mut min_part = u16::MAX;
+    let mut max_part = 0u16;
+    for i in 0..cpus {
+        let m = gic::MPIDR[i].load(Ordering::Relaxed);
+        mpidr[i] = m;
+        raw_mpidr[i] = gic::RAW_MPIDR[i].load(Ordering::Relaxed);
+        if m != u64::MAX {
+            cpu_llc[i] = ((m >> 8) & 0xFFFF) as u16;
+        }
+        let p = ((gic::MIDR[i].load(Ordering::Relaxed) >> 4) & 0xFFF) as u16;
+        part[i] = p;
+        if p != 0 {
+            min_part = min_part.min(p);
+            max_part = max_part.max(p);
+        }
+    }
+    // SMT siblings when MPIDR_EL1.MT (bit 24) is set: matching Aff3:Aff2:Aff1.
+    for i in 0..cpus {
+        if raw_mpidr[i] & (1 << 24) == 0 || mpidr[i] == u64::MAX {
+            continue;
+        }
+        let core_i = mpidr[i] & !0xFF;
+        for j in 0..cpus {
+            if i != j && (raw_mpidr[j] & (1 << 24) != 0) && mpidr[j] != u64::MAX && (mpidr[j] & !0xFF) == core_i {
+                cpu_smt_sibling[i] = j as u16;
+                break;
+            }
+        }
+    }
+    // Heterogeneous big.LITTLE detection via MIDR_EL1 PartNum.
+    if min_part != u16::MAX && max_part != min_part {
+        for i in 0..cpus {
+            let is_little = matches!(part[i], 0xD03 | 0xD04 | 0xD05 | 0xD46 | 0xD80) || part[i] == min_part;
+            if is_little {
+                cpu_kind[i] = silica_abi::root::CPU_KIND_EFFICIENCY;
+            }
+        }
+    }
+    // ACPI SRAT (GICC Affinity type 3 via MADT GICC ACPI Processor UID + Memory Affinity type 1).
+    let mut cpu_uid = [u32::MAX; silica_abi::root::MAX_CPUS];
+    if let Some(madt_tbl) = acpi_table(rsdp, b"APIC") {
+        for (kind, e) in madt_entries(madt_tbl) {
+            if kind == 0x0B && e.len() >= 76 {
+                let uid = t32(e, 8).unwrap_or(u32::MAX);
+                let aff = gic::affinity(t64(e, 68).unwrap_or(0));
+                for i in 0..cpus {
+                    if mpidr[i] == aff {
+                        cpu_uid[i] = uid;
+                    }
+                }
+            }
+        }
+    }
+    let Some(srat) = acpi_table(rsdp, b"SRAT") else {
+        return 0;
+    };
+    let mut domains = [u32::MAX; 32];
+    let mut n_domains = 0usize;
+    let mut map_domain = |d: u32| -> u8 {
+        if let Some(pos) = domains[..n_domains].iter().position(|&x| x == d) {
+            return pos as u8;
+        }
+        if n_domains < domains.len() {
+            let id = n_domains;
+            domains[id] = d;
+            n_domains += 1;
+            id as u8
+        } else {
+            0
+        }
+    };
+    for c in silica_formats::acpi::srat_cpus(srat) {
+        if c.is_gicc {
+            let node = map_domain(c.domain);
+            for i in 0..cpus {
+                if cpu_uid[i] == c.id {
+                    cpu_numa[i] = node;
+                }
+            }
+        }
+    }
+    let mut n_ranges = 0usize;
+    for m in silica_formats::acpi::srat_mem(srat) {
+        if n_ranges < numa_ranges.len() {
+            numa_ranges[n_ranges] = (m.base, m.len, map_domain(m.domain));
+            n_ranges += 1;
+        }
+    }
+    n_ranges
 }

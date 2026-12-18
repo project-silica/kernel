@@ -277,12 +277,15 @@ impl Hal for TestHal {
     fn wait_left(&self, cpu: usize, request: &kernel_core::lock::Leave) {
         // The simulated processor is not running: it answers as it would
         // while waiting for its lock (`Kernel::enter`).
-        let loaded = &self.roots[cpu];
-        if loaded.get() == request.asked() {
-            loaded.set(0);
+        let asked = request.asked();
+        if asked & 1 == 0 {
+            let loaded = &self.roots[cpu];
+            if loaded.get() == asked {
+                loaded.set(0);
+            }
+            self.answers.set(self.answers.get() + 1);
         }
         request.answer();
-        self.answers.set(self.answers.get() + 1);
     }
     fn tlb_reset(&self) {
         self.resets.set(self.resets.get() + 1);
@@ -602,6 +605,10 @@ impl Machine {
             cmdline: b"test=host",
             cpus: cpus as u64,
             cpu_llc: &[],
+            cpu_smt_sibling: &[],
+            cpu_numa: &[],
+            cpu_kind: &[],
+            numa_ranges: &[],
             last_panic: &[],
         };
         k.set_cpu_count(cpus);

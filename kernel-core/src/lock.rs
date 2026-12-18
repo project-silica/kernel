@@ -278,6 +278,12 @@ impl Presence {
     pub fn in_kernel(&self) -> bool {
         self.0.load(Ordering::Acquire) == KERNEL
     }
+    /// Raw pointer to the underlying presence byte, for hardware address
+    /// monitoring (`MONITOR`/`MWAIT` on x86_64).
+    #[cfg(not(loom))]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr()
+    }
 }
 
 impl Default for Lock {
