@@ -247,7 +247,7 @@ pub(crate) fn insert<T: Tree>(tr: &T, t: Paddr, first: bool) {
 
 /// Insert `t` (in no tree), whose key is no less than every key in the
 /// tree, last: what a yield does, without comparing.
-#[inline]
+#[inline(always)]
 pub(crate) fn push_last<T: Tree>(tr: &T, t: Paddr) {
     let n = tr.node(t);
     n.left.set(0);
@@ -341,7 +341,7 @@ pub(crate) fn remove<T: Tree>(tr: &T, t: Paddr) {
 }
 
 /// Take the first node out and return it (0: the tree is empty).
-#[inline]
+#[inline(always)]
 pub(crate) fn pop<T: Tree>(tr: &T) -> Paddr {
     let t = tr.first().get();
     if t == 0 {

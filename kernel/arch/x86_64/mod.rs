@@ -64,6 +64,10 @@ const PTE_PCD: u64 = 0x10;
 const PTE_A: u64 = 0x20;
 const PTE_D: u64 = 0x40;
 const PTE_PS: u64 = 0x80;
+/// Software-available PTE bits recording the underlying Frame capability's
+/// maximum rights for `Syscall::Protect` (ignored by x86_64 hardware).
+const PTE_SW_MAX_W: u64 = 1 << 9;
+const PTE_SW_MAX_X: u64 = 1 << 10;
 const PTE_NX: u64 = 1 << 63;
 pub(super) const PTE_ADDR: u64 = 0x000F_FFFF_FFFF_F000;
 
@@ -101,12 +105,15 @@ pub struct X86 {
     slide: Cell<u64>,
     /// How extended state is saved: 0 XSAVE, 1 XSAVEOPT, 2 XSAVES (compacted).
     xsave_kind: Cell<u8>,
+    xsave_size: Cell<usize>,
     xcr0: Cell<u64>,
     /// XGETBV with ECX = 1 reports which state components are in use.
     xgetbv1: Cell<bool>,
     fsgsbase: Cell<bool>,
     /// The processors have process-context identifiers.
     pcid: Cell<bool>,
+    /// CPUID 0x8000_0001 EDX bit 26: 1 GiB leaf mappings supported.
+    pdpe1gb: Cell<bool>,
     /// Bits: 1 enhanced IBRS on, 2 BHI_DIS_S on, 4 VERW on exit, 8 no
     /// enhanced IBRS (indirect branches unprotected), 16 Meltdown-affected.
     mitigations: Cell<u8>,
@@ -136,10 +143,12 @@ static KERNEL: Global = Global(Kernel::new(
         apic_per_ns: Cell::new(0),
         slide: Cell::new(0),
         xsave_kind: Cell::new(0),
+        xsave_size: Cell::new(512),
         xcr0: Cell::new(0),
         xgetbv1: Cell::new(false),
         fsgsbase: Cell::new(false),
         pcid: Cell::new(false),
+        pdpe1gb: Cell::new(false),
         mitigations: Cell::new(0),
         spec_ctrl: Cell::new(false),
         ibpb: Cell::new(false),
@@ -172,12 +181,78 @@ impl Hal for X86 {
     const USER_TOP: u64 = 0x0000_7FFF_FFFF_F000;
     /// CR3 is the only root: every program's carries the kernel's upper half.
     const KERNEL_IN_ROOT: bool = true;
+    const ARCH_ID: u32 = silica_abi::ARCH_X86_64;
+    const TLS_REG: usize = REG_FS_BASE;
+
+    fn sanitize_flags(flags: u64) -> u64 {
+        // Allow user arithmetic/status/DF/AC/ID flags only; force IF=1, bit 1=1, IOPL=0.
+        (flags & 0x0025_0DD5) | Self::FLAGS_INIT
+    }
+
+    fn fpu_size(&self) -> usize {
+        self.xsave_size.get().min(silica_abi::THREAD_FPU_BYTES)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sanitize_fpu(&self, fpu: &mut [u8; silica_abi::THREAD_FPU_BYTES]) -> Result<usize, silica_abi::Error> {
+        // Mask MXCSR to architected bits (clear reserved bits that would #GP in XRSTOR).
+        let mxcsr = u32::from_le_bytes(fpu[24..28].try_into().unwrap()) & 0xFFBF;
+        fpu[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+        // Sanitize XSAVE header (bytes 512..576): XSTATE_BV must be a subset of XCR0;
+        // XCOMP_BV must match the restore instruction (compacted for XSAVES, 0 for XRSTOR);
+        // reserved bytes 528..576 must be zero so XRSTOR/XRSTORS never #GP in ring 0.
+        let allowed = self.xcr0.get();
+        let xstate_bv = u64::from_le_bytes(fpu[512..520].try_into().unwrap()) & allowed;
+        fpu[512..520].copy_from_slice(&xstate_bv.to_le_bytes());
+        let xcomp_bv = if self.xsave_kind.get() == 2 { (1u64 << 63) | allowed } else { 0u64 };
+        fpu[520..528].copy_from_slice(&xcomp_bv.to_le_bytes());
+        fpu[528..576].fill(0);
+        Ok(self.fpu_size())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_thread_state(&self, phys: &Phys, thread: Paddr) {
+        let regs = kernel().regs(thread);
+        let area = phys.ptr(thread + FPU_OFFSET as u64);
+        let kind = self.xsave_kind.get();
+        // SAFETY: `thread` is the currently loaded live 4 KiB Thread object on
+        // this CPU; interrupts are off and its FPU save area is 64-byte aligned.
+        unsafe {
+            match kind {
+                2 => asm!("xsaves64 [{}]", in(reg) area, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)),
+                1 => asm!("xsaveopt64 [{}]", in(reg) area, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)),
+                _ => asm!("xsave64 [{}]", in(reg) area, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)),
+            }
+            let (fs, gs): (u64, u64);
+            if self.fsgsbase.get() {
+                asm!("rdfsbase {f}", "swapgs", "rdgsbase {g}", "swapgs", f = out(reg) fs, g = out(reg) gs, options(nostack, nomem));
+            } else {
+                fs = rdmsr(MSR_FS_BASE);
+                gs = rdmsr(MSR_KERNEL_GS_BASE);
+            }
+            regs[REG_FS_BASE].set(fs);
+            regs[REG_GS_BASE].set(gs);
+        }
+    }
+
+    fn has_1g(&self) -> bool {
+        self.pdpe1gb.get()
+    }
 
     fn pte_table(table: Paddr) -> u64 {
         table | PTE_P | PTE_W | PTE_U | PTE_A
     }
     fn pte_leaf(frame: Paddr, rights: Rights, level: u8, cache: kernel_core::hal::Cache) -> u64 {
-        let mut e = frame | PTE_P | PTE_U | PTE_A;
+        Self::pte_leaf_max(frame, rights, rights, level, cache)
+    }
+    #[inline(always)]
+    fn pte_leaf_max(frame: Paddr, rights: Rights, cap_rights: Rights, level: u8, cache: kernel_core::hal::Cache) -> u64 {
+        let mut e = frame | PTE_P | PTE_A;
+        if rights.has(Rights::READ) {
+            e |= PTE_U;
+        }
         if rights.has(Rights::WRITE) {
             // Dirty only with write: a read-only entry marked dirty means a
             // shadow stack to the processor.
@@ -186,8 +261,14 @@ impl Hal for X86 {
         if !rights.has(Rights::EXEC) {
             e |= PTE_NX;
         }
-        if level == 1 {
+        if level >= 1 {
             e |= PTE_PS;
+        }
+        if cap_rights.has(Rights::WRITE) {
+            e |= PTE_SW_MAX_W;
+        }
+        if cap_rights.has(Rights::EXEC) {
+            e |= PTE_SW_MAX_X;
         }
         match cache {
             kernel_core::hal::Cache::Normal => {}
@@ -196,6 +277,33 @@ impl Hal for X86 {
             kernel_core::hal::Cache::WriteCombine => e |= PTE_PWT,
         }
         e
+    }
+    fn pte_meta(pte: u64) -> (Rights, Rights, kernel_core::hal::Cache) {
+        let mut cur = 0u8;
+        if pte & PTE_U != 0 {
+            cur |= Rights::READ.0;
+        }
+        if pte & PTE_W != 0 {
+            cur |= Rights::WRITE.0;
+        }
+        if pte & PTE_NX == 0 {
+            cur |= Rights::EXEC.0;
+        }
+        let mut max = Rights::READ.0;
+        if pte & PTE_SW_MAX_W != 0 {
+            max |= Rights::WRITE.0;
+        }
+        if pte & PTE_SW_MAX_X != 0 {
+            max |= Rights::EXEC.0;
+        }
+        let cache = if pte & PTE_PCD != 0 {
+            kernel_core::hal::Cache::Device
+        } else if pte & PTE_PWT != 0 {
+            kernel_core::hal::Cache::WriteCombine
+        } else {
+            kernel_core::hal::Cache::Normal
+        };
+        (Rights(cur), Rights(max), cache)
     }
     fn pte_present(pte: u64) -> bool {
         pte & PTE_P != 0
@@ -713,6 +821,25 @@ impl Hal for X86 {
         }
     }
 
+    fn wait_in_kernel(&self, cpu: usize) {
+        let Some(them) = cpu::percpu_of(cpu) else { return };
+        if !them.online.load(Ordering::Acquire) {
+            return;
+        }
+        let mut stall = kernel_core::smp::Stall::new();
+        let mut resent = false;
+        while them.mode.is_user() {
+            let now = self.now();
+            stall.turn(now, cpu, "entered the kernel when asked");
+            if !resent && stall.longer_than(now, 1_000_000_000) {
+                resent = true;
+                // SAFETY: x2APIC ICR fixed interrupt to `them.apic_id`.
+                unsafe { wrmsr(0x830, (them.apic_id as u64) << 32 | KICK_VECTOR) };
+            }
+            core::hint::spin_loop();
+        }
+    }
+
     fn wait_left(&self, cpu: usize, request: &kernel_core::lock::Leave) {
         // It answers while it waits for its lock, which the caller holds.
         let mut stall = kernel_core::smp::Stall::new();
@@ -964,6 +1091,7 @@ impl X86 {
     /// 2048); when a processor's 4095 identifiers run out it starts a new
     /// generation and every address space gets a fresh one there, flushed
     /// on first use. Identifier 0 is the kernel-only root.
+    #[inline(always)]
     fn cr3_for(&self, phys: &Phys, root: Paddr) -> u64 {
         if !self.pcid.get() {
             return root;
@@ -1522,8 +1650,12 @@ pub(super) fn init_processor(first: bool) {
                 CLFLUSH_LINE.store(cl_size, Ordering::Relaxed);
             }
             HAS_CLFLUSHOPT.store(f7[1] & (1 << 23) != 0, Ordering::Release);
+            let e1 = cpuid(0x8000_0001, 0);
+            k.hal.pdpe1gb.set(e1[3] & (1 << 26) != 0);
             k.hal.xcr0.set(xcr0);
             k.hal.xsave_kind.set(kind);
+            let xsz = (cpuid(0xD, 0)[1] as usize).clamp(512, silica_abi::THREAD_FPU_BYTES);
+            k.hal.xsave_size.set(xsz);
             k.hal.xgetbv1.set(xs & 1 << 2 != 0);
             // The initial image: default control words, nothing in use.
             let init = INIT_STATE.0.get().cast::<u8>();

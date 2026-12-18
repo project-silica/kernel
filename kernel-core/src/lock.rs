@@ -151,6 +151,10 @@ impl Word {
     pub fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
+    /// The current value, seeing everything written before a [`Word::publish`].
+    pub fn load_acquire(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
     /// Store a value.
     pub fn set(&self, v: u64) {
         self.0.store(v, Ordering::Relaxed);

@@ -482,7 +482,13 @@ impl<H: Hal> Kernel<H> {
         if core::ptr::eq(l, &self.structure) {
             stalled(self.hal.cpu(), "waited for the mapping structure lock");
         }
+        if core::ptr::eq(l, &self.cdt_lock) {
+            stalled(self.hal.cpu(), "waited for the capability tree lock");
+        }
         let cpu = (0..self.ncpu()).find(|&i| core::ptr::eq(&self.cpus.get(i).lock, l)).unwrap_or(usize::MAX);
+        if cpu == usize::MAX {
+            stalled(self.hal.cpu(), "waited for an address-space lock");
+        }
         if cpu == self.hal.cpu() {
             // Its own lock, held by a processor taking every lock (which
             // one is not recorded): that processor is the one stalled.

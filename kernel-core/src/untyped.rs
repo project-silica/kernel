@@ -125,37 +125,46 @@ impl<H: Hal> Kernel<H> {
     /// memory of the same Untyped. What is wrong with the arguments is left
     /// for `retype` to tell.
     pub(crate) fn clear_ahead(&self, us: Paddr, ty: ObjectType, bits: u64, dst: &Cap, index: u64, count: u64) -> bool {
-        // Not while something destroyed is still being emptied, whose memory
-        // this may be: every lock is needed to finish that.
         if self.reap_pending() {
             return false;
         }
-        let Ok(c) = self.carve(us, ty, bits, dst, index, count) else { return false };
-        let uslot = self.slot(us);
-        let used = uslot.badge.get();
-        // (What was made from it being gone, `retype` sets it back first.)
-        if !c.zeroed || (used != 0 && !self.has_children(us)) {
-            return false;
+        let lock_cdt = self.ncpu() > 1 && !self.global.get();
+        if lock_cdt {
+            let me = self.me();
+            self.cdt_lock.lock_while(|began| self.lock_wait_turn(me, &self.cdt_lock, began));
         }
-        let aux = uslot.aux.get();
-        let mut at = cleared_to(aux).max(c.start);
-        if at >= c.end || c.end - at <= ZERO_HELD {
-            return false;
+        let claimed = (|| -> Option<(Paddr, u64, u64)> {
+            let c = self.carve(us, ty, bits, dst, index, count).ok()?;
+            let uslot = self.slot(us);
+            let used = uslot.badge.get();
+            if !c.zeroed || (used != 0 && !self.has_children(us)) {
+                return None;
+            }
+            let aux = uslot.aux.get();
+            let at = cleared_to(aux).max(c.start);
+            if at >= c.end || c.end - at <= ZERO_HELD {
+                return None;
+            }
+            if aux & ZEROING != 0 || !uslot.aux.swap_if(aux, aux | ZEROING) {
+                return Some((0, 0, 0)); // Contended: retry
+            }
+            uslot.badge.set(c.start.max(used));
+            Some((c.ut.obj, at, c.end))
+        })();
+        if lock_cdt {
+            self.cdt_lock.unlock();
         }
-        // One processor at a time. `aux` only grows while the watermark
-        // stays, so finding it unchanged means that what was read is, too.
-        if aux & ZEROING != 0 || !uslot.aux.swap_if(aux, aux | ZEROING) {
+        let Some((base, mut at, end)) = claimed else { return false };
+        if base == 0 {
             return true;
         }
-        // Memory skipped to align the objects is not zeroed, so it is used:
-        // from the watermark on, all is zero up to `aux`.
-        uslot.badge.set(c.start.max(used));
+        let uslot = self.slot(us);
         let turns = self.turns_waited();
         let again = loop {
-            let n = ZERO_CHUNK.min(c.end - at);
-            self.phys.zero(c.ut.obj + at, n);
+            let n = ZERO_CHUNK.min(end - at);
+            self.phys.zero(base + at, n);
             at += n;
-            if at == c.end {
+            if at == end {
                 break false;
             }
             if self.hal.irq_pending() || self.turns_waited() != turns {
@@ -170,12 +179,26 @@ impl<H: Hal> Kernel<H> {
     /// placing their capabilities in `dst` slots `index..index + count`.
     /// Made again after [`Kernel::clear_ahead`] when it answers `Preempted`.
     pub(crate) fn retype(&self, us: Paddr, ty: ObjectType, bits: u64, dst: &Cap, index: u64, count: u64) -> Result<Exit, Error> {
-        // Memory about to be reused: what this entry unmapped is told to
-        // the other processors first (`shoot_later`), as it names the
-        // address space it was in.
-        self.shoot_pending();
-        let Carve { ut, obits, cbits, start, end, zeroed, cached, io, isolated } = self.carve(us, ty, bits, dst, index, count)?;
+        let lock_cdt = self.ncpu() > 1 && !self.global.get();
+        if lock_cdt {
+            let me = self.me();
+            self.cdt_lock.lock_while(|began| self.lock_wait_turn(me, &self.cdt_lock, began));
+        } else {
+            self.shoot_pending();
+        }
+        let r = self.retype_locked(us, ty, bits, dst, index, count);
+        if lock_cdt {
+            self.cdt_lock.unlock();
+        }
+        r
+    }
+
+    fn retype_locked(&self, us: Paddr, ty: ObjectType, bits: u64, dst: &Cap, index: u64, count: u64) -> Result<Exit, Error> {
         let uslot = self.slot(us);
+        if uslot.aux.load_acquire() & ZEROING != 0 {
+            return Ok(Exit::Preempted);
+        }
+        let Carve { ut, obits, cbits, start, end, zeroed, cached, io, isolated } = self.carve(us, ty, bits, dst, index, count)?;
         let size = 1u64 << obits;
         // Nothing made from it is left, and something was: it is all to be
         // zeroed again. (Nothing was: what is zeroed stays so.)

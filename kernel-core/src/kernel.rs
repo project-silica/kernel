@@ -34,8 +34,12 @@ pub struct Kernel<H: Hal> {
     pub(crate) isolating: core::sync::atomic::AtomicBool,
     /// This processor holds every lock (see `smp.rs`).
     pub(crate) global: Cell<bool>,
-    /// Held, with the holder's own processor lock, while mapping.
+    /// Held, with the holder's own processor lock, while detaching dead mappings.
     pub(crate) structure: crate::lock::Lock,
+    /// Held, with the holder's processor lock(s), for non-destructive
+    /// capability-tree insertions (`CapCopy`, `Retype`, cap-passing IPC) so
+    /// they never stop unrelated processors via `go_global()`.
+    pub(crate) cdt_lock: crate::lock::Lock,
     pub(crate) globals: Cell<u64>,
     /// The key of the identities `Inspect` shows (`ident.rs`), set at boot.
     pub(crate) ident_key: [Cell<u64>; 2],
@@ -75,6 +79,7 @@ impl<H: Hal> Kernel<H> {
             isolating: core::sync::atomic::AtomicBool::new(false),
             global: Cell::new(false),
             structure: crate::lock::Lock::new(),
+            cdt_lock: crate::lock::Lock::new(),
             globals: Cell::new(0),
             ident_key: [Cell::new(0), Cell::new(0)],
             sweep_tickets: Cell::new(0),
@@ -104,15 +109,48 @@ impl<H: Hal> Kernel<H> {
     /// read straight from its slot, with the results of `slot_in`.
     pub(crate) fn cslot(&self, t: Paddr, index: u64) -> Result<Paddr, Error> {
         let cs = &self.thread(t).cspace;
+        // `Thread::cspace` is only mutated by `ThreadConfigure` under `go_global()`.
         let m = cs.meta.get();
         if m & 0xFF != ObjectType::CapSpace as u64 {
             return Err(if ObjectType::from_u64(m & 0xFF).is_some() { Error::WrongType } else { Error::BadCap });
         }
-        let bits = (m >> 16) as u8 as u32;
-        if index == 0 || 1u64.checked_shl(bits).is_some_and(|n| index >= n) {
+        if index == 0 {
             return Err(Error::BadCap);
         }
-        Ok(cs.obj.get() + (index << silica_abi::SLOT_BITS))
+        let bits = (m >> 16) as u8;
+        debug_assert!(bits < 64);
+        if (index >> (bits & 63)) != 0 {
+            return self.slot_in_extended(cs.obj.get(), index);
+        }
+        Ok(cs.obj.get().wrapping_add(index << silica_abi::SLOT_BITS))
+    }
+
+    /// Whether a message from `from` carrying `ncaps` capabilities can run
+    /// without `go_global()` (under `cdt_lock`): always true when `ncaps == 0`;
+    /// otherwise true when no reap is pending and no passed entry uses
+    /// `IPC_CAP_MOVE` (which empties a live slot).
+    #[inline(always)]
+    fn caps_are_local(&self, from: Paddr, ncaps: usize) -> bool {
+        if ncaps == 0 {
+            return true;
+        }
+        self.caps_are_local_slow(from, ncaps)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn caps_are_local_slow(&self, from: Paddr, ncaps: usize) -> bool {
+        if self.reap_pending() {
+            return false;
+        }
+        let Some(src) = self.ipc_buffer(from) else { return true };
+        for i in 0..ncaps {
+            let named = self.phys.word(src + silica_abi::IPC_CAPS as u64 + (i * 8) as u64).get();
+            if named >> 60 == silica_abi::IPC_CAP_MOVE {
+                return false;
+            }
+        }
+        true
     }
 
     /// The capability at `index`, which must be of type `ty` and carry `rights`.
@@ -167,7 +205,8 @@ impl<H: Hal> Kernel<H> {
         if q.kind.get() == crate::ipc::RECEIVERS && !self.park_is_local(h, head, self.thread(head).park.get()) {
             return false;
         }
-        (head == 0 || (self.here(h, head) && MsgInfo(self.thread(head).regs[H::ARG[1]].get()).caps() == 0)) && self.here(h, t)
+        (head == 0 || (self.here(h, head) && self.caps_are_local(head, MsgInfo(self.thread(head).regs[H::ARG[1]].get()).caps())))
+            && self.here(h, t)
     }
 
     /// Whether what a signal to notification `n` (whose owner's lock is
@@ -237,11 +276,23 @@ impl<H: Hal> Kernel<H> {
             None => true, // BadCap, reported without touching anything
         };
         match s {
-            // `Map` takes the structure lock itself. `IrqAck` reads the
-            // line's binding (changed only holding every lock) and unmasks
-            // it under the interrupt controller's own lock.
-            Syscall::Yield | Syscall::PortIo | Syscall::Map | Syscall::Console | Syscall::PowerOff | Syscall::IrqAck => true,
-            // Single-frame Unmap runs locally under `structure.lock()` first
+            // `Map` and `Protect` take only `AsHeader::lock` (with `Protect`
+            // promoting to `go_global()` only on multi-CPU non-broadcast
+            // permission tightening). `IrqAck` reads the line's binding and
+            // unmasks under the interrupt controller's lock.
+            Syscall::Yield | Syscall::PortIo | Syscall::Map | Syscall::Protect | Syscall::Console | Syscall::PowerOff | Syscall::IrqAck => {
+                true
+            }
+            // Non-destructive capability creation runs under `Kernel::cdt_lock`
+            // without stopping unrelated processors when no reap is pending.
+            Syscall::CapCopy | Syscall::Retype => !self.reap_pending(),
+            // `ThreadRegs` touches only the target thread (and caller's RAM
+            // frame), running locally/under pair lock when its home CPU is held.
+            Syscall::ThreadRegs => match self.cslot(t, a[0]).ok().and_then(|s| self.slot(s).cap()) {
+                Some(cap) if cap.ty == ObjectType::Thread => h.has(self.thread(cap.obj).cpu.get()),
+                _ => true,
+            },
+            // Single-frame Unmap runs locally under `AsHeader::lock` first
             // and promotes to `go_global()` only if the frame is mapped in an
             // address space used on another processor.
             Syscall::Unmap => {
@@ -263,9 +314,10 @@ impl<H: Hal> Kernel<H> {
                     _ => false,
                 },
             },
-            // Passing capabilities changes capability slots.
-            Syscall::Call => MsgInfo(a[1]).caps() == 0 && queue(a[0] & CALL_SLOT),
-            Syscall::Send => MsgInfo(a[1]).caps() == 0 && queue(a[0] & !NONBLOCK),
+            // Capability-bearing IPC (DERIVE/DUPLICATE/MINT) uses `cdt_lock`
+            // without `go_global()`; only `IPC_CAP_MOVE` falls back to global.
+            Syscall::Call => self.caps_are_local(t, MsgInfo(a[1]).caps()) && queue(a[0] & CALL_SLOT),
+            Syscall::Send => self.caps_are_local(t, MsgInfo(a[1]).caps()) && queue(a[0] & !NONBLOCK),
             Syscall::Recv => queue(crate::ipc::recv_slot(a[0])) && self.park_is_local(h, t, a[2]) && self.listen_is_local(h, t, a[0]),
             Syscall::SignalRecv => self.signal_recv_is_local(h, t, a),
             Syscall::ReplyRecv => {
@@ -273,7 +325,10 @@ impl<H: Hal> Kernel<H> {
                 let c = self.thread(t).caller.get();
                 let via = c == 0 || self.owned(h, self.thread(c).via.get());
                 let from = crate::ipc::recv_slot(a[0]);
-                MsgInfo(a[1]).caps() == 0 && via && self.here(h, t) && (from == 0 || (queue(from) && self.listen_is_local(h, t, a[0])))
+                self.caps_are_local(t, MsgInfo(a[1]).caps())
+                    && via
+                    && self.here(h, t)
+                    && (from == 0 || (queue(from) && self.listen_is_local(h, t, a[0])))
             }
             _ => false,
         }
@@ -358,11 +413,11 @@ impl<H: Hal> Kernel<H> {
         let other = |cpu: u64| (cpu != me).then_some(cpu as usize);
         let of_queue = |index: u64| self.queue_partner(t, index, me);
         match s {
-            Syscall::Call if MsgInfo(a[1]).caps() == 0 => of_queue(a[0] & CALL_SLOT),
-            Syscall::Send if MsgInfo(a[1]).caps() == 0 => of_queue(a[0] & !NONBLOCK),
+            Syscall::Call if self.caps_are_local(t, MsgInfo(a[1]).caps()) => of_queue(a[0] & CALL_SLOT),
+            Syscall::Send if self.caps_are_local(t, MsgInfo(a[1]).caps()) => of_queue(a[0] & !NONBLOCK),
             Syscall::Recv => of_queue(crate::ipc::recv_slot(a[0])),
             Syscall::SignalRecv => self.signal_recv_partner(t, a),
-            Syscall::ReplyRecv if MsgInfo(a[1]).caps() == 0 => {
+            Syscall::ReplyRecv if self.caps_are_local(t, MsgInfo(a[1]).caps()) => {
                 let c = self.thread(t).caller.get();
                 let of_caller = if c == 0 {
                     None
@@ -372,6 +427,12 @@ impl<H: Hal> Kernel<H> {
                 };
                 of_caller.or_else(|| of_queue(crate::ipc::recv_slot(a[0])))
             }
+            Syscall::ThreadRegs => self
+                .cslot(t, a[0])
+                .ok()
+                .and_then(|s| self.slot(s).cap())
+                .filter(|c| c.ty == ObjectType::Thread)
+                .and_then(|c| other(self.thread(c.obj).cpu.get())),
             _ => None,
         }
     }
@@ -414,30 +475,29 @@ impl<H: Hal> Kernel<H> {
             return;
         }
         let r = &self.thread(t).regs;
-        let Some(s) = Syscall::from_u64(r[H::SYS].get()) else {
+        let num = r[H::SYS].get();
+        if num == Syscall::Call as u64 || num == Syscall::ReplyRecv as u64 {
+            let g = |i: usize| r[H::ARG[i]].get();
+            let a = [g(0), g(1), g(2), g(3), g(4), g(5)];
+            let s = if num == Syscall::Call as u64 { Syscall::Call } else { Syscall::ReplyRecv };
+            let fast = if num == Syscall::Call as u64 { self.fast_call(t, &a) } else { self.fast_reply_recv(t, &a) };
+            if !fast {
+                self.syscall_general(s, t);
+            }
+            return;
+        }
+        if num == Syscall::Yield as u64 {
+            me.resched.set(true);
+            me.yielded.set(true);
+            me.dirty.set(true);
+            r[H::SYS].set(0);
+            return;
+        }
+        let Some(s) = Syscall::from_u64(num) else {
             r[H::SYS].set(Error::BadSyscall as u64);
             return;
         };
-        match s {
-            // Only this processor's scheduling state.
-            Syscall::Yield => {
-                me.resched.set(true);
-                me.yielded.set(true);
-                me.dirty.set(true);
-                r[H::SYS].set(0);
-            }
-            Syscall::Call | Syscall::ReplyRecv => {
-                let g = |i: usize| r[H::ARG[i]].get();
-                let a = [g(0), g(1), g(2), g(3), g(4), g(5)];
-                let fast = if s == Syscall::Call { self.fast_call(t, &a) } else { self.fast_reply_recv(t, &a) };
-                // A fast path leaves the thread blocked: whoever wakes it
-                // sets its status.
-                if !fast {
-                    self.syscall_general(s, t);
-                }
-            }
-            _ => self.syscall_general(s, t),
-        }
+        self.syscall_general(s, t);
     }
 
     /// Any syscall, under whatever locks it needs. Out of line: the paths
@@ -544,6 +604,156 @@ impl<H: Hal> Kernel<H> {
         [h.io.get(), h.attached.get(), h.faults.get(), 0, 0, 0]
     }
 
+    #[cold]
+    #[inline(never)]
+    fn dispatch_protect(&self, t: Paddr, a: [u64; 6]) -> Result<Exit, Error> {
+        let (_, asp) = self.ccap(t, a[0], ObjectType::AddressSpace, Rights::WRITE)?;
+        if a[3] & !(Rights::ALL.0 as u64) != 0 {
+            return Err(Error::BadArg);
+        }
+        let rights = Rights(a[3] as u8);
+        if !self.protect_with_lock(asp.obj, a[1], a[2], rights)? {
+            let me = self.me();
+            if self.throttled(me, t) {
+                return Ok(Exit::Blocked);
+            }
+            self.go_global();
+            if me.cur.get() != t || self.thread(t).state.get() != RUNNABLE {
+                me.dirty.set(true);
+                self.go_local();
+                return Ok(Exit::Blocked);
+            }
+            let (_, asp) = self.ccap(t, a[0], ObjectType::AddressSpace, Rights::WRITE)?;
+            let done = self.protect_with_lock(asp.obj, a[1], a[2], rights)?;
+            debug_assert!(done);
+        }
+        Ok(Exit::Done)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dispatch_grow(&self, t: Paddr, a: [u64; 6]) -> Result<Exit, Error> {
+        if a[2] != 0 {
+            return Err(Error::BadArg);
+        }
+        let target_slot = self.cslot(t, a[0])?;
+        let target = self.slot(target_slot).cap().ok_or(Error::BadCap)?;
+        if !target.rights.has(Rights::WRITE) {
+            return Err(Error::NoRights);
+        }
+        let fs = self.cslot(t, a[1])?;
+        match target.ty {
+            ObjectType::AddressSpace => self.grow_aspace(target.obj, fs)?,
+            ObjectType::CapSpace => self.grow_cspace(&target, fs)?,
+            _ => return Err(Error::WrongType),
+        }
+        Ok(Exit::Done)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dispatch_thread_regs(&self, t: Paddr, a: [u64; 6]) -> Result<Exit, Error> {
+        let op = a[1] & !silica_abi::REGS_INCLUDE_FPU;
+        let include_fpu = a[1] & silica_abi::REGS_INCLUDE_FPU != 0;
+        let write = match op {
+            silica_abi::REGS_READ => false,
+            silica_abi::REGS_WRITE => true,
+            _ => return Err(Error::BadArg),
+        };
+        let need_th = if write { Rights(Rights::READ.0 | Rights::WRITE.0) } else { Rights::READ };
+        let (_, th_cap) = self.ccap(t, a[0], ObjectType::Thread, need_th)?;
+        let need_fr = if write { Rights::READ } else { Rights::WRITE };
+        let (_, fr_cap) = self.ccap(t, a[2], ObjectType::Frame, need_fr)?;
+        if fr_cap.flags & FLAG_DEVICE != 0 {
+            return Err(Error::BadArg);
+        }
+        let buf_len = core::mem::size_of::<silica_abi::ThreadRegsBuf>() as u64;
+        let offset = a[3];
+        if !offset.is_multiple_of(8) || offset.checked_add(buf_len).is_none_or(|end| end > (1u64 << fr_cap.bits)) {
+            return Err(Error::BadArg);
+        }
+        let target = th_cap.obj;
+        let th = self.thread(target);
+        let state = th.state.get();
+        let fault_blocked = state == crate::thread::REPLY && (th.ipc_flags.get() & crate::thread::IPC_FAULT != 0);
+        if state != INACTIVE && !fault_blocked {
+            return Err(Error::InUse);
+        }
+        let buf_pa = fr_cap.obj + offset;
+        let fpu_pa = target + crate::thread::FPU_OFFSET as u64;
+        let fpu_buf_off = core::mem::offset_of!(silica_abi::ThreadRegsBuf, fpu) as u64;
+        let regs_off = core::mem::offset_of!(silica_abi::ThreadRegsBuf, regs) as u64;
+        if !write {
+            if self.me().loaded.get() == target {
+                self.hal.flush_thread_state(&self.phys, target);
+            }
+            let fpu_len = if include_fpu { self.hal.fpu_size().min(silica_abi::THREAD_FPU_BYTES) } else { 0 };
+            let header = [
+                (silica_abi::REGS_VERSION as u64) | ((H::ARCH_ID as u64) << 32),
+                (if include_fpu { silica_abi::REGS_HAS_FPU as u64 } else { 0 }) | ((fpu_len as u64) << 32),
+                th.fault[0].get(),
+                th.fault[1].get(),
+                th.fault[2].get(),
+                th.regs[H::TLS_REG].get(),
+            ];
+            for (i, w) in header.iter().enumerate() {
+                self.phys.word(buf_pa + (i as u64) * 8).set(*w);
+            }
+            for (i, reg) in th.regs.iter().enumerate() {
+                self.phys.word(buf_pa + regs_off + (i as u64) * 8).set(reg.get());
+            }
+            if include_fpu {
+                self.phys.copy_words(fpu_pa, buf_pa + fpu_buf_off, fpu_len / 8);
+                if fpu_len < silica_abi::THREAD_FPU_BYTES {
+                    self.phys.zero(buf_pa + fpu_buf_off + fpu_len as u64, (silica_abi::THREAD_FPU_BYTES - fpu_len) as u64);
+                }
+            }
+        } else {
+            let ver_arch = self.phys.word(buf_pa).get();
+            let version = ver_arch as u32;
+            let arch = (ver_arch >> 32) as u32;
+            if version != silica_abi::REGS_VERSION || arch != H::ARCH_ID {
+                return Err(Error::BadArg);
+            }
+            let tls_base = self.phys.word(buf_pa + 40).get();
+            if tls_base >= H::USER_TOP {
+                return Err(Error::BadArg);
+            }
+            let mut new_regs = [0u64; crate::hal::NREGS];
+            for (i, slot) in new_regs.iter_mut().enumerate() {
+                *slot = self.phys.word(buf_pa + regs_off + (i as u64) * 8).get();
+            }
+            if !H::user_ip_ok(new_regs[H::IP]) || new_regs[H::SP] >= H::USER_TOP {
+                return Err(Error::BadArg);
+            }
+            new_regs[H::FLAGS] = H::sanitize_flags(new_regs[H::FLAGS]);
+            new_regs[H::TLS_REG] = tls_base;
+            // Force full register restore (IRETQ/ERET) rather than SYSRET.
+            new_regs[H::BY_SYSCALL] = 0;
+            if include_fpu {
+                let mut fpu_tmp = [0u8; silica_abi::THREAD_FPU_BYTES];
+                for i in 0..(silica_abi::THREAD_FPU_BYTES / 8) {
+                    let w = self.phys.word(buf_pa + fpu_buf_off + (i as u64) * 8).get().to_le_bytes();
+                    fpu_tmp[i * 8..(i + 1) * 8].copy_from_slice(&w);
+                }
+                let active = self.hal.sanitize_fpu(&mut fpu_tmp)?;
+                for i in 0..(active / 8) {
+                    let w = u64::from_le_bytes(fpu_tmp[i * 8..(i + 1) * 8].try_into().unwrap());
+                    self.phys.word(fpu_pa + (i as u64) * 8).set(w);
+                }
+            }
+            for (dst, &val) in th.regs.iter().zip(new_regs.iter()) {
+                dst.set(val);
+            }
+            let home = self.home(target);
+            if home.loaded.get() == target {
+                home.loaded.set(0);
+                home.dirty.set(true);
+            }
+        }
+        Ok(Exit::Done)
+    }
+
     fn dispatch(&self, s: Syscall, t: Paddr, a: [u64; 6]) -> Result<Exit, Error> {
         let grant = |cap: &Cap| if cap.rights.has(Rights::GRANT) { IPC_GRANT } else { 0 };
         // Emptying left over from an earlier entry (a large CapSpace,
@@ -626,7 +836,16 @@ impl<H: Hal> Kernel<H> {
                 let (_, dst) = self.ccap(t, a[0], ObjectType::CapSpace, Rights::WRITE)?;
                 let d = self.slot_in(&dst, a[1])?;
                 let s = self.cslot(t, a[2])?;
-                self.copy(s, d, Rights(a[3] as u8), a[4], a[5] == 1)?;
+                let lock_cdt = self.ncpu() > 1 && !self.global.get();
+                if lock_cdt {
+                    let me = self.me();
+                    self.cdt_lock.lock_while(|began| self.lock_wait_turn(me, &self.cdt_lock, began));
+                }
+                let r = self.copy(s, d, Rights(a[3] as u8), a[4], a[5] == 1);
+                if lock_cdt {
+                    self.cdt_lock.unlock();
+                }
+                r?;
                 Ok(Exit::Done)
             }
             Syscall::CapMove => {
@@ -966,6 +1185,9 @@ impl<H: Hal> Kernel<H> {
                 self.notice(watched, n, notice, a[3])?;
                 Ok(Exit::Done)
             }
+            Syscall::Protect => self.dispatch_protect(t, a),
+            Syscall::ThreadRegs => self.dispatch_thread_regs(t, a),
+            Syscall::Grow => self.dispatch_grow(t, a),
             Syscall::IrqWatch => {
                 let (_, hw) = self.ccap(t, a[0], ObjectType::Hw, Rights::WRITE)?;
                 if hw.flags & crate::cap::FLAG_IRQS == 0 {
@@ -1047,7 +1269,8 @@ impl<H: Hal> Kernel<H> {
                                 // (`ident.rs`); a hardware capability's
                                 // range is its holder's to know.
                                 if v.cap.ty == ObjectType::Hw { v.cap.obj } else { self.identity(v.cap.obj) },
-                                v.cap.badge,
+                                // Never expose packed `CapNotice` bits on Frame slots.
+                                if v.cap.ty == ObjectType::Frame { v.cap.badge & 0x0000_FFFF_FFFF_FFFF } else { v.cap.badge },
                                 v.depth as u64 | isolated(&v.cap) | derived(s),
                             ],
                             None => [0; 6],
@@ -1348,10 +1571,10 @@ impl<H: Hal> Kernel<H> {
     pub fn view(&self, s: Paddr) -> Option<SlotView> {
         let slot = self.slot(s);
         let cap = slot.cap()?;
-        let mapped = (cap.ty == ObjectType::Frame && slot.badge.get() & 1 != 0).then(|| (slot.aux.get(), slot.badge.get() & !0xFFF));
+        let mapped = (cap.ty == ObjectType::Frame && slot.badge.get() & 1 != 0).then(|| (slot.frame_aspace(), slot.frame_vaddr()));
         let watermark = if cap.ty == ObjectType::Untyped { (slot.badge.get(), crate::untyped::cleared_to(slot.aux.get())) } else { (0, 0) };
         let m = slot.meta.get();
-        let watched_by = if m & crate::cap::META_WATCHED != 0 { slot.mnext.get() } else { 0 };
+        let watched_by = if m & crate::cap::META_WATCHED != 0 { slot.watch_notice() } else { 0 };
         let notice_of = if m & crate::cap::META_NOTICE != 0 { slot.mprev.get() } else { 0 };
         Some(SlotView { cap, depth: slot.depth(), prev: slot.prev.get(), next: slot.next.get(), mapped, watermark, watched_by, notice_of })
     }

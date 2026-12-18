@@ -124,8 +124,8 @@ impl<H: Hal> Kernel<H> {
         q.listener().set(0);
     }
 
-    fn ipc_buffer(&self, t: Paddr) -> Option<Paddr> {
-        self.thread(t).ipcbuf.cap().map(|c| c.obj)
+    pub(crate) fn ipc_buffer(&self, t: Paddr) -> Option<Paddr> {
+        self.thread(t).ipcbuf.cap_local().map(|c| c.obj)
     }
 
     /// Copy the pending message of `from` into `to`'s registers and buffer,
@@ -167,6 +167,11 @@ impl<H: Hal> Kernel<H> {
             && info.caps() > 0
             && let Some((src, dst)) = buffers
         {
+            let lock_cdt = self.ncpu() > 1 && !self.global.get();
+            if lock_cdt {
+                let me = self.me();
+                self.cdt_lock.lock_while(|began| self.lock_wait_turn(me, &self.cdt_lock, began));
+            }
             let mut types = 0u64;
             for i in 0..info.caps() {
                 let o = (i * 8) as u64;
@@ -176,7 +181,7 @@ impl<H: Hal> Kernel<H> {
                 let ok = match named >> 60 {
                     silica_abi::IPC_CAP_DERIVE => self.copy(s, d, Rights::ALL, 0, false).is_ok(),
                     silica_abi::IPC_CAP_DUPLICATE => self.copy(s, d, Rights::ALL, 0, true).is_ok(),
-                    silica_abi::IPC_CAP_MOVE if !self.slot(s).is_empty() && self.slot(d).is_empty() => {
+                    silica_abi::IPC_CAP_MOVE if !lock_cdt && !self.slot(s).is_empty() && self.slot(d).is_empty() => {
                         self.move_slot(s, d);
                         self.phys.word(src + silica_abi::IPC_CAPS as u64 + o).set(0);
                         true
@@ -193,6 +198,9 @@ impl<H: Hal> Kernel<H> {
                 }
                 types |= (self.slot(d).meta.get() & 0xFF) << (passed * 8);
                 passed += 1;
+            }
+            if lock_cdt {
+                self.cdt_lock.unlock();
             }
             self.phys.word(dst + silica_abi::IPC_RECV_TYPES as u64).set(types);
         }
@@ -617,7 +625,19 @@ impl<H: Hal> Kernel<H> {
             if !H::user_ip_ok(word(1)) {
                 return Err(Error::BadArg);
             }
+            let rwords = MsgInfo(th.regs[H::ARG[1]].get()).words();
+            if rwords >= 3 && word(2) != 0 && word(2) >= H::USER_TOP {
+                return Err(Error::BadArg);
+            }
             ct.regs[H::IP].set(word(1));
+            if rwords >= 3 && word(2) != 0 {
+                ct.regs[H::SP].set(word(2));
+                ct.regs[H::BY_SYSCALL].set(0);
+            }
+            if rwords >= 4 {
+                ct.regs[H::ARG[0]].set(word(3));
+                ct.regs[H::BY_SYSCALL].set(0);
+            }
         }
         // Off the endpoint's list of calls in progress and off the thread
         // or notification the answer was owed by.
@@ -691,6 +711,9 @@ impl<H: Hal> Kernel<H> {
         th.fault[0].set(kind as u64);
         th.fault[1].set(addr);
         th.fault[2].set(code);
+        if me.loaded.get() == t {
+            self.hal.flush_thread_state(&self.phys, t);
+        }
         match th.fault_ep.cap() {
             Some(c) if c.ty == ObjectType::Endpoint => {
                 self.thread(t).via_slot.set(0);
@@ -829,7 +852,7 @@ impl<H: Hal> Kernel<H> {
     /// fault endpoint as a call, as `fault` does through `send`.
     pub(crate) fn fast_fault(&self, t: Paddr, kind: Fault, addr: u64, code: u64) -> bool {
         let th = self.thread(t);
-        let Some(ep) = th.fault_ep.cap() else { return false };
+        let Some(ep) = th.fault_ep.cap_local() else { return false };
         if ep.ty != ObjectType::Endpoint {
             return false;
         }
@@ -942,8 +965,8 @@ impl<H: Hal> Kernel<H> {
         // The mapping is the last thing that can fail: if it does, nothing
         // has changed, and the general path tries it again and reports why.
         if fault && a[2] == FAULT_MAP {
-            let Ok((_, asp)) = self.ccap(t, a[3], ObjectType::AddressSpace, Rights::WRITE) else { return false };
-            let Ok((fs, _)) = self.ccap(t, a[4], ObjectType::Frame, Rights::NONE) else { return false };
+            let Some((_, asp)) = self.fast_cap(t, a[3], ObjectType::AddressSpace, Rights::WRITE) else { return false };
+            let Some((fs, _)) = self.fast_cap(t, a[4], ObjectType::Frame, Rights::NONE) else { return false };
             if self.map(asp.obj, fs, a[5] & !0xFFF, Rights(a[5] as u8 & 0xF)).is_err() {
                 return false;
             }
@@ -1029,7 +1052,15 @@ impl<H: Hal> Kernel<H> {
                 }
                 self.signal(wake.obj, wake.badge.max(1));
                 th.via_slot.set(slot);
-                self.wait(t, from.obj, a[1])
+                let word = fq.word.replace(0);
+                self.release_lines(from.obj);
+                if word != 0 {
+                    th.regs[H::ARG[0]].set(word);
+                    th.regs[H::ARG[1]].set(0);
+                    Ok(Exit::Done)
+                } else {
+                    self.wait_on(t, from.obj, a[1])
+                }
             }
             ObjectType::Endpoint if listen != 0 => {
                 // The server loop's steady state: already this notification's

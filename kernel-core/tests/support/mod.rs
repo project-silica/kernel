@@ -68,6 +68,8 @@ pub struct TestHal {
     pub cpu: Cell<usize>,
     /// (processor, waited) for every kick, in order.
     pub kicks: RefCell<Vec<(usize, bool)>>,
+    /// Processors waited on via parallel 2-pass `wait_in_kernel`.
+    pub waited: RefCell<Vec<usize>>,
     pub resets: Cell<u64>,
     pub forgets: Cell<u64>,
     /// What the kernel asked of the interrupt controller, in order.
@@ -111,20 +113,38 @@ impl Hal for TestHal {
     const SYSCALL_LEN: u64 = 2;
     const USER_TOP: u64 = 0x7FFF_FFFF_F000;
     const KERNEL_IN_ROOT: bool = true;
+    const ARCH_ID: u32 = silica_abi::ARCH_X86_64;
+    const TLS_REG: usize = 12;
+
+    fn sanitize_flags(flags: u64) -> u64 {
+        (flags & 0x0025_0DD5) | Self::FLAGS_INIT
+    }
 
     fn pte_table(table: Paddr) -> u64 {
         table | 7
     }
     fn pte_leaf(frame: Paddr, rights: Rights, level: u8, cache: kernel_core::hal::Cache) -> u64 {
-        let mut e = frame | 5;
+        Self::pte_leaf_max(frame, rights, rights, level, cache)
+    }
+    fn pte_leaf_max(frame: Paddr, rights: Rights, cap_rights: Rights, level: u8, cache: kernel_core::hal::Cache) -> u64 {
+        let mut e = frame | 1;
+        if rights.has(Rights::READ) {
+            e |= 4;
+        }
         if rights.has(Rights::WRITE) {
             e |= 2;
         }
         if !rights.has(Rights::EXEC) {
             e |= 1 << 63;
         }
-        if level == 1 {
+        if level >= 1 {
             e |= 0x80;
+        }
+        if cap_rights.has(Rights::WRITE) {
+            e |= 1 << 9;
+        }
+        if cap_rights.has(Rights::EXEC) {
+            e |= 1 << 10;
         }
         match cache {
             kernel_core::hal::Cache::Normal => {}
@@ -132,6 +152,33 @@ impl Hal for TestHal {
             kernel_core::hal::Cache::WriteCombine => e |= 0x08,
         }
         e
+    }
+    fn pte_meta(pte: u64) -> (Rights, Rights, kernel_core::hal::Cache) {
+        let mut cur = 0u8;
+        if pte & 4 != 0 {
+            cur |= Rights::READ.0;
+        }
+        if pte & 2 != 0 {
+            cur |= Rights::WRITE.0;
+        }
+        if pte & (1 << 63) == 0 {
+            cur |= Rights::EXEC.0;
+        }
+        let mut max = Rights::READ.0;
+        if pte & (1 << 9) != 0 {
+            max |= Rights::WRITE.0;
+        }
+        if pte & (1 << 10) != 0 {
+            max |= Rights::EXEC.0;
+        }
+        let cache = if pte & 0x10 != 0 {
+            kernel_core::hal::Cache::Device
+        } else if pte & 0x08 != 0 {
+            kernel_core::hal::Cache::WriteCombine
+        } else {
+            kernel_core::hal::Cache::Normal
+        };
+        (Rights(cur), Rights(max), cache)
     }
     fn pte_present(pte: u64) -> bool {
         pte & 1 != 0
@@ -223,6 +270,9 @@ impl Hal for TestHal {
         // Simulated processors take turns: none is in user mode while
         // another is in the kernel, so there is nothing to wait for.
         self.kicks.borrow_mut().push((cpu, wait));
+    }
+    fn wait_in_kernel(&self, cpu: usize) {
+        self.waited.borrow_mut().push(cpu);
     }
     fn wait_left(&self, cpu: usize, request: &kernel_core::lock::Leave) {
         // The simulated processor is not running: it answers as it would
@@ -509,6 +559,7 @@ impl Machine {
             answers: Cell::new(0),
             cpu: Cell::new(0),
             kicks: RefCell::new(Vec::new()),
+            waited: RefCell::new(Vec::new()),
             resets: Cell::new(0),
             forgets: Cell::new(0),
             irq_log: RefCell::new(Vec::new()),

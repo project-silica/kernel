@@ -293,7 +293,7 @@ pub enum Syscall {
     /// interrupts nobody), and ends with the watch, its bits left clear. `BadArg` for a line not watched, a word outside the
     /// frame, or no bits.
     IrqQuiet = 25,
-    /// `a0` a slot holding a capability to watch (not a Frame), `a1` a
+    /// `a0` a slot holding a capability to watch, `a1` a
     /// Notification (write, and no badge of its own), `a2` an empty slot,
     /// `a3` bits (not 0). Puts in `a2` a notice: a capability derived from
     /// `a1` whose badge is `a3`. When the capability in `a0` is deleted, by
@@ -304,15 +304,36 @@ pub enum Syscall {
     /// a capability to has gone, with nothing to poll. Deleting the notice
     /// (or the capability it derives from) ends the watch without a signal.
     /// `CapMove` of either slot keeps the watch. One watch per capability:
-    /// `InUse` for one already watched or a notice; `WrongType` for a Frame
-    /// or a notification that is not one; `BadArg` for bits of 0 or a
+    /// `InUse` for one already watched or a notice; `WrongType` for a
+    /// notification that is not one; `BadArg` for bits of 0 or a
     /// badged notification; `SlotFull` when `a2` is not empty.
     CapNotice = 26,
+    /// `a0` address space (write, user), `a1` page-aligned virtual address,
+    /// `a2` non-zero page-aligned length, `a3` new [`Rights`] (`NONE` for
+    /// guard pages, `READ`, `READ|WRITE`, or `READ|EXEC`; W^X enforced).
+    /// Atomically updates leaf PTE permissions in place without unmapping,
+    /// splitting large leaves when `[a1, a1+a2)` partially covers them and
+    /// enforcing that every covering `Frame` capability permits `a3`.
+    Protect = 27,
+    /// `a0` thread (`READ` for read, `READ|WRITE` for write), `a1` operation
+    /// (`REGS_READ` or `REGS_WRITE`, optionally OR [`REGS_INCLUDE_FPU`]),
+    /// `a2` normal RAM `Frame` (`WRITE` for read, `READ` for write), `a3`
+    /// 8-byte-aligned byte offset into `a2`. Copies a [`ThreadRegsBuf`]
+    /// snapshot while the thread is `INACTIVE` or fault-blocked (`IPC_FAULT`);
+    /// `InUse` otherwise. On write, canonical `IP`/`FS_BASE`, safe user
+    /// flags, and safe `XSAVE`/`MXCSR` state are strictly validated.
+    ThreadRegs = 28,
+    /// `a0` target (`AddressSpace` or `CapSpace`, write), `a1` unmapped
+    /// normal RAM `Frame` (`READ|WRITE`, `bits >= 13`, sole capability),
+    /// `a2` reserved (0). Donates `a1` to expand `a0`'s page-table pool or
+    /// slot capacity dynamically, moving `a1` into `a0`'s ownership so
+    /// revoking either `a0` or `a1`'s ancestor Untyped reclaims it cleanly.
+    Grow = 29,
 }
 
 impl Syscall {
     /// One past the highest syscall number.
-    pub const COUNT: u64 = 27;
+    pub const COUNT: u64 = 30;
 
     /// Decode a syscall number.
     pub const fn from_u64(n: u64) -> Option<Syscall> {
@@ -344,6 +365,9 @@ impl Syscall {
             24 => Syscall::IrqWatch,
             25 => Syscall::IrqQuiet,
             26 => Syscall::CapNotice,
+            27 => Syscall::Protect,
+            28 => Syscall::ThreadRegs,
+            29 => Syscall::Grow,
             _ => return None,
         })
     }
@@ -501,6 +525,9 @@ pub const PAGE_BITS: u8 = 12;
 /// A large page: 2 MiB. A Frame this size or larger is mapped with large
 /// pages and its virtual address must be aligned to this.
 pub const LARGE_BITS: u8 = 21;
+/// A huge page: 1 GiB. When hardware supports 1 GiB leaves, a 1 GiB+ Frame
+/// aligned to 1 GiB is mapped at level 2.
+pub const GIGA_BITS: u8 = 30;
 /// Size of one capability slot in bits (64 bytes).
 pub const SLOT_BITS: u8 = 6;
 /// Size of a Thread object in bits.
@@ -761,9 +788,58 @@ pub const FAULT_RESUME: u64 = 1;
 /// that error and the fault stays unanswered.
 pub const FAULT_MAP: u64 = 2;
 /// Reply word 0 that resumes the faulted thread at the instruction pointer in
-/// word 1, its other registers as they were; `BadArg`, with the fault still
-/// unanswered, for one no program may run at. How a program that answers for
-/// its own threads takes one out of code that was expected to fault (a
-/// compiled WebAssembly access out of bounds): `Inspect` of the thread says
-/// where its stack and frames are.
+/// word 1, optionally updating stack pointer (`word 2` when `words >= 3` and
+/// non-zero) and first argument register (`word 3` when `words >= 4`).
+/// `BadArg`, with the fault still unanswered, for an invalid `IP` or `SP`.
 pub const FAULT_CONTINUE: u64 = 3;
+
+/// `ThreadRegs` operation: read the thread's register snapshot into `Frame`.
+pub const REGS_READ: u64 = 0;
+/// `ThreadRegs` operation: write validated registers from `Frame` into thread.
+pub const REGS_WRITE: u64 = 1;
+/// `ThreadRegs` flag (OR into `op`): also transfer the extended FPU/SIMD area.
+pub const REGS_INCLUDE_FPU: u64 = 1 << 8;
+
+/// [`ThreadRegsBuf::version`] value for the current layout.
+pub const REGS_VERSION: u32 = 1;
+/// [`ThreadRegsBuf::flags`] bit: `fpu[..fpu_size]` contains valid FPU/SIMD state.
+pub const REGS_HAS_FPU: u32 = 1;
+/// [`ThreadRegsBuf::arch`] values.
+pub const ARCH_X86_64: u32 = 1;
+pub const ARCH_AARCH64: u32 = 2;
+pub const ARCH_RISCV64: u32 = 3;
+
+/// Number of architectural register words stored in [`ThreadRegsBuf`].
+pub const THREAD_REGS_WORDS: usize = 40;
+/// Byte length of the extended FPU/SIMD save area in [`ThreadRegsBuf`].
+pub const THREAD_FPU_BYTES: usize = 3072;
+
+/// Fixed-layout register snapshot transferred by [`Syscall::ThreadRegs`] in a
+/// caller-lent RAM `Frame` (3,440 bytes; fits inside one 4 KiB page).
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct ThreadRegsBuf {
+    /// Layout version ([`REGS_VERSION`]).
+    pub version: u32,
+    /// Architecture identifier (`ARCH_*`).
+    pub arch: u32,
+    /// Status flags ([`REGS_HAS_FPU`]).
+    pub flags: u32,
+    /// Active byte length of `fpu` (0 when `REGS_HAS_FPU` is clear).
+    pub fpu_size: u32,
+    /// Last fault kind (`Fault as u64`, or 0).
+    pub fault_kind: u64,
+    /// Last fault address / vector.
+    pub fault_addr: u64,
+    /// Last fault access bits / syndrome.
+    pub fault_code: u64,
+    /// Thread pointer (`FS_BASE` on x86_64, `TPIDR_EL0` on aarch64, `tp` on riscv64).
+    pub tls_base: u64,
+    /// Saved architectural general-purpose + IP/SP/FLAGS registers in the
+    /// architecture's `Thread::regs` layout.
+    pub regs: [u64; THREAD_REGS_WORDS],
+    /// Extended FPU/SIMD state (`XSAVE` on x86_64, `q0..q31` on aarch64).
+    pub fpu: [u8; THREAD_FPU_BYTES],
+}
+
+const _: () = assert!(core::mem::size_of::<ThreadRegsBuf>() <= (1 << PAGE_BITS));

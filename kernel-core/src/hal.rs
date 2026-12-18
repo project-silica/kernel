@@ -70,16 +70,62 @@ pub trait Hal {
     /// the program's addresses, and bringing processors out of user mode is
     /// enough.
     const KERNEL_IN_ROOT: bool;
+    /// Whether hardware TLB invalidation broadcasts across all processors
+    /// (`tlbi *is` on aarch64), avoiding inter-processor interrupts on
+    /// permission changes.
+    const BROADCAST_TLB: bool = false;
+    /// Architecture identifier written to [`silica_abi::ThreadRegsBuf::arch`].
+    const ARCH_ID: u32 = silica_abi::ARCH_X86_64;
+    /// Frame index holding the thread's TLS base (`FS_BASE` / `TPIDR_EL0`).
+    const TLS_REG: usize = 0;
 
     /// Make a user-supplied instruction pointer safe to return to.
     fn user_ip_ok(ip: u64) -> bool {
         ip < Self::USER_TOP
     }
 
+    /// Mask user-supplied flags so privileged/interrupt bits cannot be altered.
+    fn sanitize_flags(flags: u64) -> u64 {
+        let _ = flags;
+        Self::FLAGS_INIT
+    }
+
+    /// Byte size of the live extended FPU/SIMD state area for `ThreadRegs`.
+    fn fpu_size(&self) -> usize {
+        512
+    }
+
+    /// Validate and sanitize a user-supplied extended FPU/SIMD state buffer
+    /// before copying it into a Thread object, returning the active byte count
+    /// (or `Error::BadArg` if malformed).
+    fn sanitize_fpu(&self, _fpu: &mut [u8; silica_abi::THREAD_FPU_BYTES]) -> Result<usize, Error> {
+        Ok(self.fpu_size())
+    }
+
+    /// If `thread` currently owns live hardware FPU/TLS state on this CPU,
+    /// flush it back into the Thread object before `ThreadRegs(READ)`.
+    fn flush_thread_state(&self, _phys: &Phys, _thread: Paddr) {}
+
     /// A page-table entry pointing to the next-level table at `table`.
     fn pte_table(table: Paddr) -> u64;
-    /// A leaf entry mapping `frame` at `level` (0: 4 KiB, 1: 2 MiB).
+    /// A leaf entry mapping `frame` at `level` (0: 4 KiB, 1: 2 MiB, 2: 1 GiB).
     fn pte_leaf(frame: Paddr, rights: Rights, level: u8, cache: Cache) -> u64;
+    /// A leaf entry that also records the underlying `Frame` capability's
+    /// maximum permitted rights (`cap_rights`) in hardware-ignored PTE bits so
+    /// [`silica_abi::Syscall::Protect`] can enforce capability rights in O(1).
+    fn pte_leaf_max(frame: Paddr, rights: Rights, cap_rights: Rights, level: u8, cache: Cache) -> u64 {
+        let _ = cap_rights;
+        Self::pte_leaf(frame, rights, level, cache)
+    }
+    /// Decode `(current_rights, max_cap_rights, cache)` from a present leaf PTE.
+    fn pte_meta(pte: u64) -> (Rights, Rights, Cache) {
+        let _ = pte;
+        (Rights::READ, Rights::ALL, Cache::Normal)
+    }
+    /// Whether the hardware supports 1 GiB leaf mappings (level 2).
+    fn has_1g(&self) -> bool {
+        false
+    }
     /// Whether the entry maps or points to anything.
     fn pte_present(pte: u64) -> bool;
     /// Whether a present entry at `level` is a leaf.
@@ -176,6 +222,11 @@ pub trait Hal {
     fn leave_aspace(&self, root: Paddr);
     /// Drop cached translations for `[vaddr, vaddr + len)` in `root`.
     fn tlb_flush(&self, root: Paddr, vaddr: u64, len: u64);
+    /// Broadcast TLB invalidation across all processors for `[vaddr, vaddr + len)`
+    /// in `root` when [`Hal::BROADCAST_TLB`] is true.
+    fn tlb_flush_all(&self, root: Paddr, vaddr: u64, len: u64) {
+        self.tlb_flush(root, vaddr, len);
+    }
 
     /// Index of the processor running this code.
     fn cpu(&self) -> usize;
@@ -198,6 +249,11 @@ pub trait Hal {
     /// kernel, has saved its thread's registers, and will take its lock
     /// (which the caller holds) before doing anything else.
     fn kick(&self, cpu: usize, wait: bool);
+    /// Wait for processor `cpu`, previously kicked with `wait = false`, to
+    /// leave user mode (used by parallel 2-pass TLB shootdowns).
+    fn wait_in_kernel(&self, cpu: usize) {
+        self.kick(cpu, true);
+    }
     /// Return once processor `cpu`, kicked after being asked to leave a root
     /// (`request`, [`crate::lock::Leave`]), has answered: it runs on the
     /// kernel's root and will not load that one again. The caller holds
