@@ -118,6 +118,9 @@ pub struct X86 {
     fsgsbase: Cell<bool>,
     /// The processors have process-context identifiers.
     pcid: Cell<bool>,
+    /// CPUID 7.0 EBX bit 10: INVPCID for selective PCID TLB invalidation
+    /// without CR3 reload or dropping unrelated cached translations.
+    invpcid: Cell<bool>,
     /// CPUID 0x8000_0001 EDX bit 26: 1 GiB leaf mappings supported.
     pdpe1gb: Cell<bool>,
     /// Hardware supports CR4.PKE + XCR0[9] (PKRU) fitting inside Thread FPU state.
@@ -157,6 +160,7 @@ static KERNEL: Global = Global(Kernel::new(
         fpu_mode: core::sync::atomic::AtomicU8::new(0),
         fsgsbase: Cell::new(false),
         pcid: Cell::new(false),
+        invpcid: Cell::new(false),
         pdpe1gb: Cell::new(false),
         pke: Cell::new(false),
         mitigations: Cell::new(0),
@@ -590,16 +594,39 @@ impl Hal for X86 {
     }
 
     fn tlb_flush(&self, root: Paddr, vaddr: u64, len: u64) {
-        if cpu::read_cr3() & PTE_ADDR != root {
-            // Not loaded. Without PCIDs nothing of it is cached; with them,
-            // forget its identifier so its next load starts clean.
+        let cr3 = cpu::read_cr3();
+        if cr3 & PTE_ADDR != root {
+            if self.invpcid.get() {
+                let me = percpu();
+                // SAFETY: `root` is a live AddressSpace root whose header page
+                // holds this processor's PCID slot at offset 2048 + index * 8.
+                let slot = unsafe { *kernel().phys.ptr(root - 4096 + 2048 + me.index as u64 * 8).cast::<u64>() };
+                if slot >> 12 == me.pcid_gen.get() {
+                    let pcid = slot & 0xFFF;
+                    if pcid != 0 {
+                        if len > 32 * 4096 {
+                            invpcid_exec(1, pcid, 0);
+                        } else {
+                            for page in (vaddr..vaddr + len).step_by(4096) {
+                                invpcid_exec(0, pcid, page);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            // Not loaded (or no INVPCID / stale PCID): forget identifier so next load starts clean.
             self.tlb_forget(root, percpu().index);
             return;
         }
         if len > 32 * 4096 {
+            if self.invpcid.get() && (cr3 & 0xFFF) != 0 {
+                invpcid_exec(1, cr3 & 0xFFF, 0);
+                return;
+            }
             // SAFETY: reloading the current root without the keep bit drops
             // its cached translations.
-            unsafe { cpu::write_cr3(cpu::read_cr3() & !(1 << 63)) }
+            unsafe { cpu::write_cr3(cr3 & !(1 << 63)) }
             return;
         }
         for page in (vaddr..vaddr + len).step_by(4096) {
@@ -739,8 +766,8 @@ impl Hal for X86 {
                         return true;
                     }
                     if now >= end {
+                        me.watch.expired();
                         if !words.is_empty() {
-                            me.watch.expired();
                             // The kernel tells the devices to interrupt before
                             // this processor halts (`IrqQuiet`).
                             me.mode.enter_kernel();
@@ -748,7 +775,23 @@ impl Hal for X86 {
                         }
                         break;
                     }
-                    core::hint::spin_loop();
+                    if HAS_WAITPKG.load(Ordering::Relaxed) {
+                        let deadline_tsc = rdtsc().wrapping_add(256);
+                        // SAFETY: CPUID.07H.0:ECX[5] (WAITPKG) verified on bare
+                        // metal; TPAUSE waits in low-power C0.2 until deadline_tsc
+                        // or interrupt, with zero side effects.
+                        unsafe {
+                            asm!(
+                                "tpause {ctrl:e}",
+                                ctrl = in(reg) 0u32,
+                                in("eax") deadline_tsc as u32,
+                                in("edx") (deadline_tsc >> 32) as u32,
+                                options(nomem, nostack)
+                            );
+                        }
+                    } else {
+                        core::hint::spin_loop();
+                    }
                 }
                 if !me.mode.stop_watching() {
                     me.mode.enter_kernel();
@@ -1429,11 +1472,25 @@ fn record(bytes: &[u8]) {
     RECORD.say(crash_region, bytes);
 }
 
-/// Cache-line flush stride in bytes (`CPUID.01H:EBX[15:8] * 8`) and whether
-/// `CLFLUSHOPT` (`CPUID.07H:EBX[23]`) is available. Set by the boot processor
-/// in `init_processor(true)` before any other processor starts.
+/// Cache-line flush stride in bytes (`CPUID.01H:EBX[15:8] * 8`), `CLFLUSHOPT`
+/// (`CPUID.07H:EBX[23]`), `CLWB` (`CPUID.07H:EBX[24]`), and `WAITPKG`
+/// (`CPUID.07H:ECX[5]`, bare-metal only). Set in `init_processor(true)`.
 static CLFLUSH_LINE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(64);
 static HAS_CLFLUSHOPT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static HAS_CLWB: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static HAS_WAITPKG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Execute `INVPCID` (`kind`: 0 = individual-address, 1 = single-context) for
+/// `pcid` and `addr`. Only called when `X86::invpcid` is true.
+#[inline(always)]
+fn invpcid_exec(kind: u64, pcid: u64, addr: u64) {
+    let desc: [u64; 2] = [pcid & 0xFFF, addr];
+    // SAFETY: CPUID.07H.0:EBX[10] (INVPCID) and CR4.PCIDE verified at boot;
+    // `desc` is a valid 16-byte INVPCID descriptor on the stack.
+    unsafe {
+        asm!("invpcid {}, [{}]", in(reg) kind, in(reg) desc.as_ptr(), options(readonly, nostack, preserves_flags));
+    }
+}
 
 /// Flush CPU data-cache lines covering `[addr, addr + len)` to memory and
 /// fence (`SFENCE`) so non-coherent observers (VT-d with `ECAP.C == 0`, or
@@ -1443,16 +1500,19 @@ pub(super) fn flush_cache_range(addr: *const u8, len: usize) {
         return;
     }
     let line = CLFLUSH_LINE.load(Ordering::Relaxed).max(8);
+    let use_clwb = HAS_CLWB.load(Ordering::Relaxed);
     let use_opt = HAS_CLFLUSHOPT.load(Ordering::Relaxed);
     let start = (addr as usize) & !(line - 1);
     let end = (addr as usize).saturating_add(len);
     let mut p = start;
     while p < end {
         // SAFETY: `p` lies in the mapped range `[addr, addr + len)` (aligned
-        // down to the enclosing cache line); `CLFLUSH`/`CLFLUSHOPT` only write
-        // back and invalidate the cache line without altering memory contents.
+        // down to the enclosing cache line); `CLWB`/`CLFLUSHOPT`/`CLFLUSH` only
+        // write back cache lines without altering memory contents.
         unsafe {
-            if use_opt {
+            if use_clwb {
+                asm!("clwb [{}]", in(reg) p, options(nostack, preserves_flags));
+            } else if use_opt {
                 asm!("clflushopt [{}]", in(reg) p, options(nostack, preserves_flags));
             } else {
                 asm!("clflush [{}]", in(reg) p, options(nostack, preserves_flags));
@@ -1785,8 +1845,10 @@ pub(super) fn init_processor(first: bool) {
             percpu().pcid_gen.set(1);
         }
         if first {
+            let has_pcid = f1[2] & 1 << 17 != 0;
             k.hal.fsgsbase.set(f7[1] & 1 != 0);
-            k.hal.pcid.set(f1[2] & 1 << 17 != 0);
+            k.hal.pcid.set(has_pcid);
+            k.hal.invpcid.set(has_pcid && f7[1] & (1 << 10) != 0);
         }
         if f7[1] & 1 << 7 != 0 {
             cr4 |= 1 << 20; // SMEP
@@ -1860,6 +1922,9 @@ pub(super) fn init_processor(first: bool) {
                 CLFLUSH_LINE.store(cl_size, Ordering::Relaxed);
             }
             HAS_CLFLUSHOPT.store(f7[1] & (1 << 23) != 0, Ordering::Release);
+            HAS_CLWB.store(f7[1] & (1 << 24) != 0, Ordering::Release);
+            let bare_metal = f1[2] & (1 << 31) == 0;
+            HAS_WAITPKG.store(bare_metal && f7[2] & (1 << 5) != 0, Ordering::Release);
             let e1 = cpuid(0x8000_0001, 0);
             k.hal.pdpe1gb.set(e1[3] & (1 << 26) != 0);
             k.hal.xcr0.set(xcr0);

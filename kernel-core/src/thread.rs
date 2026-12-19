@@ -112,16 +112,20 @@ pub struct Thread {
     /// at the slot again (where something else may be by then). 0: none.
     pub(crate) deleted: Cell<u64>,
     /// Inherited `SchedCtx` while serving an urgent waiting caller (priority
-    /// inheritance across contended / cross-CPU `Call`; 0: use own `sc`).
+    /// inheritance across contended / cross-CPU `Call` or PI futex; 0: use own `sc`).
     pub(crate) eff_sc: Cell<Paddr>,
+    /// Links on `SchedCtx::boost_head` while `eff_sc != 0` so destroying the
+    /// donor `SchedCtx` clears every boosted thread's `eff_sc` cleanly.
+    pub(crate) boost_prev: Cell<Paddr>,
+    pub(crate) boost_next: Cell<Paddr>,
     /// True while a runnable deadline thread is parked on `timer_tree` waiting
     /// for its context's next period replenishment instead of sitting on `dl_tree`.
     pub(crate) dl_throttled: Cell<bool>,
 }
 impl KObj for Thread {}
 
-/// Words of a thread's console line (`Thread::line`): 176 bytes.
-pub const LINE_WORDS: usize = 22;
+/// Words of a thread's console line (`Thread::line`): 160 bytes.
+pub const LINE_WORDS: usize = 20;
 const _: () = assert!(core::mem::size_of::<Thread>() <= FPU_OFFSET);
 
 impl Thread {
@@ -353,7 +357,9 @@ impl<H: Hal> Kernel<H> {
         }
         th.ipc_flags.set(0);
         th.blocked_on.set(0);
-        th.eff_sc.set(0);
+        if th.eff_sc.get() != 0 {
+            self.unlink_eff_sc(t);
+        }
         th.state.set(INACTIVE);
         cpu.dirty.set(true);
     }
@@ -773,7 +779,8 @@ impl<H: Hal> Kernel<H> {
             if next == 0 {
                 next = self.pick(me, now);
             }
-            if next == 0 && self.ncpu() > 1 && !self.global.get() && me.pair.get() == 0 {
+            if next == 0 && self.stealable_cpus.load(core::sync::atomic::Ordering::Relaxed) != 0 && !self.global.get() && me.pair.get() == 0
+            {
                 next = self.try_steal(now);
                 // `try_steal` may temporarily drop `me.lock` inside `go_pair`;
                 // if local work arrived meanwhile, re-run the loop instead of idling.
@@ -909,11 +916,7 @@ impl<H: Hal> Kernel<H> {
     #[inline(never)]
     fn wait_idle(&self, until: u64) {
         let me = self.me();
-        let cpu_idx = self.hal.cpu();
-        let bit = if cpu_idx < 64 { 1u64 << cpu_idx } else { 0 };
-        if bit != 0 {
-            self.idle_mask.fetch_or(bit, core::sync::atomic::Ordering::Release);
-        }
+        me.idle.store(true, core::sync::atomic::Ordering::Release);
         let mut words = [crate::hal::Watched::NONE; crate::watch::WATCHED_PER_CPU];
         let watched = if self.hal.watch_active() { self.begin_watches(&mut words) } else { 0 };
         self.hal.idle_begin();
@@ -921,18 +924,14 @@ impl<H: Hal> Kernel<H> {
         let halted = self.hal.idle(until, Some(&words[..watched]));
         self.enter_from_idle();
         if watched == 0 {
-            if bit != 0 {
-                self.idle_mask.fetch_and(!bit, core::sync::atomic::Ordering::Relaxed);
-            }
+            me.idle.store(false, core::sync::atomic::Ordering::Relaxed);
             return;
         }
         // The devices interrupt again, and what they wrote meanwhile is
         // delivered (`watch.rs`).
         self.end_watches();
         if halted || me.fq_first.get() != 0 || me.dl_first.get() != 0 || me.direct.get() != 0 || self.hal.now() >= until {
-            if bit != 0 {
-                self.idle_mask.fetch_and(!bit, core::sync::atomic::Ordering::Relaxed);
-            }
+            me.idle.store(false, core::sync::atomic::Ordering::Relaxed);
             return;
         }
         // The watch ran its length with nothing: halt, without watching again.
@@ -940,9 +939,7 @@ impl<H: Hal> Kernel<H> {
         me.lock.unlock();
         self.hal.idle(until, None);
         self.enter_from_idle();
-        if bit != 0 {
-            self.idle_mask.fetch_and(!bit, core::sync::atomic::Ordering::Relaxed);
-        }
+        me.idle.store(false, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether the scheduler would decide what it decided last time: the

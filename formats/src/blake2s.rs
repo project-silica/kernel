@@ -6,7 +6,7 @@
 
 const IV: [u32; 8] = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19];
 
-const SIGMA: [[usize; 16]; 10] = [
+const SIGMA: [[u8; 16]; 10] = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
     [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
@@ -143,14 +143,14 @@ fn compress(h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool) {
         v[b] = (v[b] ^ v[c]).rotate_right(7);
     };
     for s in &SIGMA {
-        g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
-        g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
-        g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
-        g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
-        g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
-        g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
-        g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
-        g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+        g(&mut v, 0, 4, 8, 12, m[s[0] as usize], m[s[1] as usize]);
+        g(&mut v, 1, 5, 9, 13, m[s[2] as usize], m[s[3] as usize]);
+        g(&mut v, 2, 6, 10, 14, m[s[4] as usize], m[s[5] as usize]);
+        g(&mut v, 3, 7, 11, 15, m[s[6] as usize], m[s[7] as usize]);
+        g(&mut v, 0, 5, 10, 15, m[s[8] as usize], m[s[9] as usize]);
+        g(&mut v, 1, 6, 11, 12, m[s[10] as usize], m[s[11] as usize]);
+        g(&mut v, 2, 7, 8, 13, m[s[12] as usize], m[s[13] as usize]);
+        g(&mut v, 3, 4, 9, 14, m[s[14] as usize], m[s[15] as usize]);
     }
     for i in 0..8 {
         h[i] ^= v[i] ^ v[i + 8];
