@@ -191,7 +191,7 @@ impl<H: Hal> Kernel<H> {
         let h = self.aspace(a);
         h.io.set(1);
         h.used.set(1);
-        self.phys.word(a + PAGE).set(H::io_pte_table(a + 2 * PAGE));
+        self.phys.word(a + PAGE).set(self.hal.io_pte_table(a + 2 * PAGE, 2));
         self.hal.io_clean(&self.phys, a + PAGE, (2 * PAGE) as usize);
     }
 
@@ -287,19 +287,43 @@ impl<H: Hal> Kernel<H> {
     /// or there is one processor (no global `Kernel::structure` bottleneck).
     pub(crate) fn map(&self, a: Paddr, fs: Paddr, vaddr: u64, rights: Rights) -> Result<(), Error> {
         if self.aspace(a).io.get() != 0 {
-            return self.map_slow(a, fs, vaddr, rights, true, false);
+            return self.map_slow(a, fs, vaddr, rights, true, false, 0, false);
         }
         self.map_fast(a, fs, vaddr, rights)
     }
 
-    /// Map a non-executable device frame write-combining (`MAP_WRITE_COMBINE`).
+    /// Map a user frame with extended flags (`MAP_WRITE_COMBINE`, `MAP_PKEY_*`, `MAP_GUARDED`).
     #[cold]
     #[inline(never)]
-    pub(crate) fn map_wc(&self, a: Paddr, fs: Paddr, vaddr: u64, rights: Rights) -> Result<(), Error> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn map_with_flags(
+        &self,
+        a: Paddr,
+        fs: Paddr,
+        vaddr: u64,
+        rights: Rights,
+        wc: bool,
+        pkey: u8,
+        guarded: bool,
+    ) -> Result<(), Error> {
         if self.aspace(a).io.get() != 0 {
             return Err(Error::BadArg);
         }
-        self.map_slow(a, fs, vaddr, rights, false, true)
+        if pkey != 0 {
+            if !self.hal.has_pke() {
+                return Err(Error::Unsupported);
+            }
+            self.hal.enable_pke();
+        }
+        if guarded {
+            if !self.hal.has_bti() {
+                return Err(Error::Unsupported);
+            }
+            if !rights.has(Rights::EXEC) {
+                return Err(Error::BadArg);
+            }
+        }
+        self.map_slow(a, fs, vaddr, rights, false, wc, pkey, guarded)
     }
 
     /// Record that a thread on `cpu` uses address space `a` (under `go_global()` or boot).
@@ -316,7 +340,8 @@ impl<H: Hal> Kernel<H> {
 
     #[cold]
     #[inline(never)]
-    fn map_slow(&self, a: Paddr, fs: Paddr, vaddr: u64, rights: Rights, io: bool, wc: bool) -> Result<(), Error> {
+    #[allow(clippy::too_many_arguments)]
+    fn map_slow(&self, a: Paddr, fs: Paddr, vaddr: u64, rights: Rights, io: bool, wc: bool, pkey: u8, guarded: bool) -> Result<(), Error> {
         let h = self.aspace(a);
         let shared = self.ncpu() > 1 && !self.global.get();
         if shared {
@@ -325,16 +350,23 @@ impl<H: Hal> Kernel<H> {
         } else {
             self.shoot_pending();
         }
-        let r = self.map_locked(a, fs, vaddr, rights, io, wc, shared);
+        let r = self.map_locked(a, fs, vaddr, rights, io, wc, pkey, guarded, shared);
         if shared {
             h.lock.unlock();
         }
         r
     }
 
+    #[inline(always)]
+    fn lock_aspace(&self, h: &AsHeader) {
+        if !h.lock.try_lock() {
+            self.lock_aspace_slow(h);
+        }
+    }
+
     #[cold]
     #[inline(never)]
-    fn lock_aspace(&self, h: &AsHeader) {
+    fn lock_aspace_slow(&self, h: &AsHeader) {
         let me = self.me();
         h.lock.lock_while(|began| self.lock_wait_turn(me, &h.lock, began));
     }
@@ -395,7 +427,7 @@ impl<H: Hal> Kernel<H> {
         let slot = self.slot(fs);
         let cap = if SHARED { slot.cap() } else { slot.cap_local() }.ok_or(Error::BadCap)?;
         if cap.bits != PAGE_BITS {
-            return self.map_locked(a, fs, vaddr, rights, false, false, SHARED);
+            return self.map_locked(a, fs, vaddr, rights, false, false, 0, false, SHARED);
         }
         let raw_badge = if SHARED { slot.badge.load_acquire() } else { slot.badge.get() };
         if raw_badge & (MAPPED | MAPPING_BUSY | GROW_ASPACE | GROW_CSPACE) != 0 {
@@ -464,7 +496,18 @@ impl<H: Hal> Kernel<H> {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn map_locked(&self, a: Paddr, fs: Paddr, vaddr: u64, rights: Rights, io: bool, wc: bool, shared: bool) -> Result<(), Error> {
+    fn map_locked(
+        &self,
+        a: Paddr,
+        fs: Paddr,
+        vaddr: u64,
+        rights: Rights,
+        io: bool,
+        wc: bool,
+        pkey: u8,
+        guarded: bool,
+        shared: bool,
+    ) -> Result<(), Error> {
         let slot = self.slot(fs);
         let cap = slot.cap().ok_or(Error::BadCap)?;
         let raw_badge = if shared { slot.badge.load_acquire() } else { slot.badge.get() };
@@ -525,7 +568,7 @@ impl<H: Hal> Kernel<H> {
                 if io {
                     self.hal.io_clean(&self.phys, page, PAGE as usize);
                 }
-                entry.set(if io { H::io_pte_table(page) } else { H::pte_table(page) });
+                entry.set(if io { self.hal.io_pte_table(page, child) } else { H::pte_table(page) });
                 if io {
                     self.hal.io_clean(&self.phys, entry_pa, 8);
                 }
@@ -533,7 +576,12 @@ impl<H: Hal> Kernel<H> {
                 entry = self.phys.word(entry_pa);
             }
             let frame = cap.obj + i * step;
-            entry.set(if io { H::io_pte_leaf(frame, rights, level) } else { H::pte_leaf_max(frame, rights, max_rights, level, cache) });
+            let leaf_pte = if io {
+                self.hal.io_pte_leaf(frame, rights, level)
+            } else {
+                H::pte_with_attrs(H::pte_leaf_max(frame, rights, max_rights, level, cache), pkey, guarded)
+            };
+            entry.set(leaf_pte);
             if io {
                 if entry_pa == clean_hi {
                     clean_hi += 8;
@@ -550,7 +598,7 @@ impl<H: Hal> Kernel<H> {
             self.hal.io_clean(&self.phys, clean_lo, (clean_hi - clean_lo) as usize);
         }
         if io && h.attached.get() != 0 {
-            self.hal.io_mapped(&self.phys, a + PAGE);
+            self.hal.io_mapped_range(&self.phys, a + PAGE, vaddr, cap.bits);
         }
         if !io && rights.has(Rights::EXEC) {
             self.hal.sync_icache(&self.phys, cap.obj, size as usize);
@@ -608,7 +656,7 @@ impl<H: Hal> Kernel<H> {
         }
         // Nothing is cached of an address space no device uses.
         if h.attached.get() != 0 {
-            self.hal.io_flush(&self.phys, a + PAGE);
+            self.hal.io_flush_range(&self.phys, a + PAGE, vaddr, bits);
         }
         self.unlink_mapping(h, fs, vaddr, bits);
     }
@@ -776,7 +824,15 @@ impl<H: Hal> Kernel<H> {
     /// tightening (caller promotes to `go_global()` and retries).
     #[cold]
     #[inline(never)]
-    pub(crate) fn protect_with_lock(&self, a: Paddr, vaddr: u64, len: u64, new_rights: Rights) -> Result<bool, Error> {
+    pub(crate) fn protect_with_lock(
+        &self,
+        a: Paddr,
+        vaddr: u64,
+        len: u64,
+        new_rights: Rights,
+        pkey: u8,
+        guarded: bool,
+    ) -> Result<bool, Error> {
         // Validate rights: NONE (PROT_NONE), READ, READ|WRITE, or READ|EXEC (W^X).
         if new_rights.0 & !Rights::ALL.0 != 0
             || new_rights.has(Rights(Rights::WRITE.0 | Rights::EXEC.0))
@@ -784,6 +840,20 @@ impl<H: Hal> Kernel<H> {
             || new_rights.has(Rights::GRANT)
         {
             return Err(Error::BadArg);
+        }
+        if pkey != 0 {
+            if !self.hal.has_pke() {
+                return Err(Error::Unsupported);
+            }
+            self.hal.enable_pke();
+        }
+        if guarded {
+            if !self.hal.has_bti() {
+                return Err(Error::Unsupported);
+            }
+            if !new_rights.has(Rights::EXEC) {
+                return Err(Error::BadArg);
+            }
         }
         #[cfg(not(miri))]
         const MAX_PAGES: u64 = silica_abi::MAP_MAX_ENTRIES;
@@ -809,14 +879,24 @@ impl<H: Hal> Kernel<H> {
         } else {
             self.shoot_pending();
         }
-        let r = self.protect_locked(a, vaddr, vaddr + len, new_rights, shared);
+        let r = self.protect_locked(a, vaddr, vaddr + len, new_rights, pkey, guarded, shared);
         if shared {
             h.lock.unlock();
         }
         r
     }
 
-    fn protect_locked(&self, a: Paddr, start: u64, end: u64, new_rights: Rights, shared: bool) -> Result<bool, Error> {
+    #[allow(clippy::too_many_arguments)]
+    fn protect_locked(
+        &self,
+        a: Paddr,
+        start: u64,
+        end: u64,
+        new_rights: Rights,
+        pkey: u8,
+        guarded: bool,
+        shared: bool,
+    ) -> Result<bool, Error> {
         let h = self.aspace(a);
         // Pass 1: validate every page is mapped, frame capability rights subsume
         // `new_rights`, and enough table pages exist for any partial large-leaf splits.
@@ -831,11 +911,12 @@ impl<H: Hal> Kernel<H> {
             }
             debug_assert!(H::pte_is_leaf(pte, at));
             let (cur_rights, max_rights, _cache) = H::pte_meta(pte);
+            let (cur_pkey, cur_guarded) = H::pte_attrs(pte);
             if !max_rights.has(new_rights) {
                 return Err(Error::NoRights);
             }
-            // Removing any currently granted right (R, W, or X) requires TLB flush.
-            if (cur_rights.0 & !new_rights.0) != 0 {
+            // Removing any granted right or changing pkey / BTI guard requires TLB flush.
+            if (cur_rights.0 & !new_rights.0) != 0 || cur_pkey != pkey || cur_guarded != guarded {
                 tightened = true;
             }
             let span = 1u64 << (PAGE_BITS as u32 + 9 * at as u32);
@@ -880,20 +961,22 @@ impl<H: Hal> Kernel<H> {
             let (p, at) = self.walk_to(a, va, 0);
             let pte = self.phys.word(p).get();
             let (cur_rights, max_rights, cache) = H::pte_meta(pte);
+            let (cur_pkey, cur_guarded) = H::pte_attrs(pte);
             let pa = H::pte_addr(pte);
             let span = 1u64 << (PAGE_BITS as u32 + 9 * at as u32);
             let leaf_start = va & !(span - 1);
             let leaf_end = leaf_start + span;
             if at > 0 && (va > leaf_start || end < leaf_end) {
-                self.split_leaf(a, h, p, at, pa, cur_rights, max_rights, cache);
+                self.split_leaf(a, h, p, at, pa, cur_rights, max_rights, cache, cur_pkey, cur_guarded);
                 // Re-walk the newly split level on the next iteration.
                 continue;
             }
-            if cur_rights != new_rights {
+            if cur_rights != new_rights || cur_pkey != pkey || cur_guarded != guarded {
                 if new_rights.has(Rights::EXEC) && !cur_rights.has(Rights::EXEC) {
                     self.hal.sync_icache(&self.phys, pa, span as usize);
                 }
-                self.phys.word(p).set(H::pte_leaf_max(pa, new_rights, max_rights, at, cache));
+                let updated = H::pte_with_attrs(H::pte_leaf_max(pa, new_rights, max_rights, at, cache), pkey, guarded);
+                self.phys.word(p).set(updated);
             }
             va = leaf_end;
         }
@@ -912,14 +995,26 @@ impl<H: Hal> Kernel<H> {
     }
 
     /// Split a level-`at` (`1`: 2 MiB, `2`: 1 GiB) leaf PTE at `p` into 512
-    /// level-`at - 1` leaves preserving its existing rights, max_rights, and cache.
+    /// level-`at - 1` leaves preserving its existing rights, max_rights, cache, pkey, and BTI guard.
     #[allow(clippy::too_many_arguments)]
-    fn split_leaf(&self, a: Paddr, h: &AsHeader, p: Paddr, at: u8, pa: Paddr, rights: Rights, max_rights: Rights, cache: Cache) {
+    fn split_leaf(
+        &self,
+        a: Paddr,
+        h: &AsHeader,
+        p: Paddr,
+        at: u8,
+        pa: Paddr,
+        rights: Rights,
+        max_rights: Rights,
+        cache: Cache,
+        pkey: u8,
+        guarded: bool,
+    ) {
         let child_level = at - 1;
         let child_step = 1u64 << (PAGE_BITS as u32 + 9 * child_level as u32);
         let table = self.take_table(a, h);
         for i in 0..512u64 {
-            let entry = H::pte_leaf_max(pa + i * child_step, rights, max_rights, child_level, cache);
+            let entry = H::pte_with_attrs(H::pte_leaf_max(pa + i * child_step, rights, max_rights, child_level, cache), pkey, guarded);
             self.phys.word(table + i * 8).set(entry);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
@@ -1007,7 +1102,7 @@ impl<H: Hal> Kernel<H> {
             }
             self.phys.zero(a + PAGE, 2 * PAGE);
             h.used.set(1);
-            self.phys.word(a + PAGE).set(H::io_pte_table(a + 2 * PAGE));
+            self.phys.word(a + PAGE).set(self.hal.io_pte_table(a + 2 * PAGE, 2));
             self.hal.io_clean(&self.phys, a + PAGE, (2 * PAGE) as usize);
         } else {
             self.hal.leave_aspace(a + PAGE);
@@ -1055,7 +1150,7 @@ impl<H: Hal> Kernel<H> {
     /// processor's lock; `space_of` finds a device's space as
     /// [`Hal::io_attach`] named it, looked up again holding every lock (it
     /// may have been destroyed since the fault was recorded).
-    pub fn device_faults(&self, sids: &[u16], space_of: impl Fn(u16) -> Paddr) {
+    pub fn device_faults(&self, sids: &[u32], space_of: impl Fn(u32) -> Paddr) {
         if sids.is_empty() {
             return;
         }

@@ -162,8 +162,13 @@ fn scope_matches(s: &Scope, bus: u8, devfn: u8, bridge: &impl Fn(u8, u8) -> Opti
 }
 
 pub fn covered(id: u32, all: bool, scopes: &[Scope], bridge: impl Fn(u8, u8) -> Option<(u8, u8)>) -> bool {
-    // Segment 0's units translate segment 0's devices alone.
-    if id >> 16 != 0 {
+    covered_seg(id, 0, all, scopes, bridge)
+}
+
+/// Whether PCI device `id` (`seg << 16 | bus << 8 | devfn`) belonging to PCI
+/// segment `segment` is translated by a driven IOMMU unit of that segment.
+pub fn covered_seg(id: u32, segment: u16, all: bool, scopes: &[Scope], bridge: impl Fn(u8, u8) -> Option<(u8, u8)>) -> bool {
+    if (id >> 16) as u16 != segment {
         return false;
     }
     if all {
@@ -173,10 +178,26 @@ pub fn covered(id: u32, all: bool, scopes: &[Scope], bridge: impl Fn(u8, u8) -> 
     scopes.iter().any(|s| scope_matches(s, bus, devfn, &bridge))
 }
 
+/// VT-d IOTLB invalidation descriptor for domain `did`: uses Address-Selective
+/// (`G = 3`, `AM = bits - 12`) when `bits` is a power-of-two range up to 2 MiB
+/// supported by `mamv` (`CAP.MAMV`), otherwise falls back to Domain-Selective (`G = 2`).
+pub const fn vtd_iotlb_desc(did: u64, vaddr: u64, bits: u8, mamv: u64) -> [u64; 2] {
+    if bits >= 12 && bits <= 21 {
+        let am = (bits - 12) as u64;
+        if am <= mamv {
+            let aligned = vaddr & !((1u64 << bits) - 1);
+            return [2 | (3 << 4) | (1 << 6) | (1 << 7) | (did << 16), aligned | (am & 0x3F)];
+        }
+    }
+    [2 | (2 << 4) | (1 << 6) | (1 << 7) | (did << 16), 0]
+}
+
 /// Per-DRHD summary used to determine which segment-0 VT-d unit covers a PCI
 /// device and whether that covering unit has Interrupt Remapping enabled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UnitIr {
+    /// PCI segment group of this DRHD (0 by default).
+    pub segment: u16,
     /// DRHD `INCLUDE_PCI_ALL` flag.
     pub include_all: bool,
     /// Whether this unit has `ECAP.IR && ECAP.EIM` enabled.
@@ -187,14 +208,12 @@ pub struct UnitIr {
     pub scope_end: usize,
 }
 
-/// Whether the segment-0 VT-d unit covering PCI device `source`
+/// Whether the VT-d unit covering PCI device `source`
 /// (`seg << 16 | bus << 8 | dev << 3 | func`) has Interrupt Remapping active.
 ///
 /// Per Intel VT-d §8.3, a device explicitly matched by a DRHD's PCI device
-/// scope belongs to that unit; all remaining segment-0 devices fall through to
-/// the `INCLUDE_PCI_ALL` unit. Returns `false` when machine-wide IR is off
-/// (`!global_remap`), for non-segment-0 devices, or when the covering unit
-/// lacks IR+EIM (e.g., an Intel iGPU DRHD with `ECAP.IR == 0`).
+/// scope on its segment belongs to that unit; all remaining devices on that
+/// segment fall through to that segment's `INCLUDE_PCI_ALL` unit.
 pub fn unit_remaps(
     source: u64,
     global_remap: bool,
@@ -202,22 +221,26 @@ pub fn unit_remaps(
     scopes: &[Scope],
     bridge: impl Fn(u8, u8) -> Option<(u8, u8)>,
 ) -> bool {
-    if !global_remap || source >> 16 != 0 {
+    if !global_remap || source >> 32 != 0 {
         return false;
     }
+    let seg = (source >> 16) as u16;
     let (bus, devfn) = ((source >> 8) as u8, source as u8);
     for u in units {
+        if u.segment != seg {
+            continue;
+        }
         if let Some(unit_scopes) = scopes.get(u.scope_start..u.scope_end)
             && unit_scopes.iter().any(|sc| scope_matches(sc, bus, devfn, &bridge))
         {
             return u.remap;
         }
     }
-    units.iter().find(|u| u.include_all).is_some_and(|u| u.remap)
+    units.iter().find(|u| u.segment == seg && u.include_all).is_some_and(|u| u.remap)
 }
 
-/// The configuration windows of segment 0 the kernel keeps (MCFG entries).
-pub const MAX_WINDOWS: usize = 4;
+/// The configuration windows the kernel keeps (MCFG entries across active PCI segments).
+pub const MAX_WINDOWS: usize = 16;
 
 /// Where bus `bus`, function `devfn` has its configuration space, in one of
 /// `windows` (MCFG entries of segment 0: base, first bus, last bus). A
@@ -492,6 +515,57 @@ pub fn mwait_info(cpuid: impl Fn(u32, u32) -> Leaf) -> Option<u32> {
         }
     }
     Some(deep_hint)
+}
+
+/// Sanitized, OS-gated x86_64 CPUID feature block for `RootInfo::cpu_features`.
+///
+/// Gates AVX-512 bits on `xcr0` having opmask + ZMM_Hi256 + Hi16_ZMM (`0xE0`),
+/// PKU/OSPKE on `cr4_pke`, and CET_SS/CET_IBT on `cr4_cet`, so user code never
+/// attempts an instruction whose extended state or CR4 enable bit is off.
+pub fn cpu_features(cpuid: impl Fn(u32, u32) -> Leaf, xcr0: u64, cr4_pke: bool, cr4_cet: bool) -> [u64; 4] {
+    let max = cpuid(0, 0)[0];
+    let ext_max = cpuid(0x8000_0000, 0)[0];
+    let f1 = cpuid(1, 0);
+    let f7_0 = if max >= 7 { cpuid(7, 0) } else { [0; 4] };
+    let f7_1 = if max >= 7 && f7_0[0] >= 1 { cpuid(7, 1) } else { [0; 4] };
+    let e1 = if ext_max >= 0x8000_0001 { cpuid(0x8000_0001, 0) } else { [0; 4] };
+
+    let avx512_ok = (xcr0 & 0xE6) == 0xE6;
+    // Mask leaf 7.0 EBX/ECX/EDX and 7.1 EAX by OS-enabled state.
+    const L7_EBX_AVX512: u32 = (1 << 16) | (1 << 17) | (1 << 21) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 30) | (1 << 31);
+    const L7_ECX_AVX512: u32 = (1 << 1) | (1 << 6) | (1 << 11) | (1 << 12) | (1 << 14);
+    const L7_ECX_PKU: u32 = (1 << 3) | (1 << 4); // PKU | OSPKE
+    const L7_ECX_CET_SS: u32 = 1 << 7;
+    const L7_EDX_AVX512: u32 = (1 << 2) | (1 << 3) | (1 << 8);
+    const L7_EDX_CET_IBT: u32 = 1 << 20;
+    const L7_1_EAX_AVX512: u32 = 1 << 5; // AVX512_BF16
+
+    let mut l7_ebx = f7_0[1];
+    let mut l7_ecx = f7_0[2];
+    let mut l7_edx = f7_0[3];
+    let mut l7_1_eax = f7_1[0];
+    if !avx512_ok {
+        l7_ebx &= !L7_EBX_AVX512;
+        l7_ecx &= !L7_ECX_AVX512;
+        l7_edx &= !L7_EDX_AVX512;
+        l7_1_eax &= !L7_1_EAX_AVX512;
+    }
+    if !cr4_pke {
+        l7_ecx &= !L7_ECX_PKU;
+    } else if l7_ecx & (1 << 3) != 0 {
+        l7_ecx |= 1 << 4; // OSPKE active
+    }
+    if !cr4_cet {
+        l7_ecx &= !L7_ECX_CET_SS;
+        l7_edx &= !L7_EDX_CET_IBT;
+    }
+
+    [
+        (f1[2] as u64) | ((f1[3] as u64) << 32),
+        (l7_ebx as u64) | ((l7_ecx as u64) << 32),
+        (l7_edx as u64) | ((l7_1_eax as u64) << 32),
+        (e1[2] as u64) | ((e1[3] as u64) << 32),
+    ]
 }
 
 /// Whether machine-wide VT-d Interrupt Remapping should be enabled given

@@ -112,6 +112,7 @@ impl<H: Hal> Kernel<H> {
     /// The slot `index` of the current thread's CapSpace.
     /// On every system call: the CapSpace capability's type and size are
     /// read straight from its slot, with the results of `slot_in`.
+    #[inline(always)]
     pub(crate) fn cslot(&self, t: Paddr, index: u64) -> Result<Paddr, Error> {
         let cs = &self.thread(t).cspace;
         // `Thread::cspace` is only mutated by `ThreadConfigure` under `go_global()`.
@@ -576,6 +577,7 @@ impl<H: Hal> Kernel<H> {
     /// once: inside `dispatch` its code changed how the compiler laid out
     /// the calls made thousands of times a second (a page fault took 30
     /// instructions more with it there).
+    #[cold]
     #[inline(never)]
     fn device_attach(&self, t: Paddr, a: [u64; 6]) -> Result<Exit, Error> {
         let id = self.device(t, a[0], a[1])?;
@@ -606,6 +608,7 @@ impl<H: Hal> Kernel<H> {
     /// space's holder has looked (`Hal::io_taken`), so one refused without
     /// end costs one interrupt per look. Out of line as
     /// [`Kernel::device_attach`] is.
+    #[cold]
     #[inline(never)]
     fn inspect_io_space(&self, a: Paddr) -> [u64; 6] {
         let h = self.aspace(a);
@@ -617,13 +620,30 @@ impl<H: Hal> Kernel<H> {
 
     #[cold]
     #[inline(never)]
-    fn dispatch_protect(&self, t: Paddr, a: [u64; 6]) -> Result<Exit, Error> {
-        let (_, asp) = self.ccap(t, a[0], ObjectType::AddressSpace, Rights::WRITE)?;
-        if a[3] & !(Rights::ALL.0 as u64) != 0 {
+    fn map_extra(&self, aspace: Paddr, fs: Paddr, vaddr: u64, flags: u64) -> Result<(), Error> {
+        let allowed = Rights::ALL.0 as u64 | silica_abi::MAP_WRITE_COMBINE | silica_abi::MAP_GUARDED | silica_abi::MAP_PKEY_MASK;
+        if flags & !allowed != 0 {
             return Err(Error::BadArg);
         }
-        let rights = Rights(a[3] as u8);
-        if !self.protect_with_lock(asp.obj, a[1], a[2], rights)? {
+        let rights = Rights((flags & Rights::ALL.0 as u64) as u8);
+        let wc = flags & silica_abi::MAP_WRITE_COMBINE != 0;
+        let guarded = flags & silica_abi::MAP_GUARDED != 0;
+        let pkey = ((flags & silica_abi::MAP_PKEY_MASK) >> silica_abi::MAP_PKEY_SHIFT) as u8;
+        self.map_with_flags(aspace, fs, vaddr, rights, wc, pkey, guarded)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dispatch_protect(&self, t: Paddr, a: [u64; 6]) -> Result<Exit, Error> {
+        let (_, asp) = self.ccap(t, a[0], ObjectType::AddressSpace, Rights::WRITE)?;
+        let allowed = Rights::ALL.0 as u64 | silica_abi::MAP_GUARDED | silica_abi::MAP_PKEY_MASK;
+        if a[3] & !allowed != 0 {
+            return Err(Error::BadArg);
+        }
+        let rights = Rights((a[3] & Rights::ALL.0 as u64) as u8);
+        let pkey = ((a[3] & silica_abi::MAP_PKEY_MASK) >> silica_abi::MAP_PKEY_SHIFT) as u8;
+        let guarded = a[3] & silica_abi::MAP_GUARDED != 0;
+        if !self.protect_with_lock(asp.obj, a[1], a[2], rights, pkey, guarded)? {
             let me = self.me();
             if self.throttled(me, t) {
                 return Ok(Exit::Blocked);
@@ -635,7 +655,7 @@ impl<H: Hal> Kernel<H> {
                 return Ok(Exit::Blocked);
             }
             let (_, asp) = self.ccap(t, a[0], ObjectType::AddressSpace, Rights::WRITE)?;
-            let done = self.protect_with_lock(asp.obj, a[1], a[2], rights)?;
+            let done = self.protect_with_lock(asp.obj, a[1], a[2], rights, pkey, guarded)?;
             debug_assert!(done);
         }
         Ok(Exit::Done)
@@ -923,14 +943,10 @@ impl<H: Hal> Kernel<H> {
             Syscall::Map => {
                 let (_, asp) = self.ccap(t, a[0], ObjectType::AddressSpace, Rights::WRITE)?;
                 let (fs, _) = self.ccap(t, a[1], ObjectType::Frame, Rights::NONE)?;
-                if a[3] & !(Rights::ALL.0 as u64 | silica_abi::MAP_WRITE_COMBINE) != 0 {
-                    return Err(Error::BadArg);
-                }
-                let rights = Rights((a[3] & Rights::ALL.0 as u64) as u8);
-                if a[3] & silica_abi::MAP_WRITE_COMBINE != 0 {
-                    self.map_wc(asp.obj, fs, a[2], rights)?;
+                if a[3] & !(Rights::ALL.0 as u64) == 0 {
+                    self.map(asp.obj, fs, a[2], Rights(a[3] as u8))?;
                 } else {
-                    self.map(asp.obj, fs, a[2], rights)?;
+                    self.map_extra(asp.obj, fs, a[2], a[3])?;
                 }
                 Ok(Exit::Done)
             }

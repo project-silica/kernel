@@ -52,6 +52,8 @@ fn write(phys: &Phys, base: u64, reg: u32, v: u32) {
 }
 
 /// Find the I/O APICs in the ACPI MADT and mask every line. Boot processor, once.
+#[cold]
+#[inline(never)]
 pub fn init(bi: &BootInfo, phys: &Phys) {
     let Some(madt) = super::acpi_table(bi, phys, b"APIC") else { return };
     let (mut n, mut o) = (0, 44);

@@ -54,9 +54,11 @@ use silica_abi::Error;
 
 const PAGE: u64 = 4096;
 const MAX_UNITS: usize = 32;
+/// Maximum distinct PCI segment groups driven simultaneously by VT-d.
+const MAX_SEGMENTS: usize = 8;
 /// Buses that can have an attached device when the firmware gives no MCFG
 /// (legacy configuration access reaches 256). With one, the pool holds a
-/// context table for every bus of segment 0 it names (`contexts`).
+/// context table for every bus across active segments it names (`contexts`).
 const CONTEXT_TABLES: u64 = 256;
 /// Device address spaces that can have devices attached at one time.
 const DOMAINS: usize = 256;
@@ -130,6 +132,10 @@ struct Unit {
     remap: bool,
     /// Whether this unit's fault interrupt could be targeted at the BSP.
     fault_irq: bool,
+    /// PCI segment group covered by this DRHD.
+    segment: u16,
+    /// Index into `State::segments` for this DRHD's segment group.
+    seg_idx: u8,
     /// Slice of `State::scopes` (`scope_start..scope_end`) owned by this DRHD.
     scope_start: usize,
     scope_end: usize,
@@ -152,10 +158,22 @@ const UNIT_EMPTY: Unit = Unit {
     rwbf: false,
     remap: false,
     fault_irq: false,
+    segment: 0,
+    seg_idx: 0,
     scope_start: 0,
     scope_end: 0,
     scope_incomplete: false,
 };
+
+#[derive(Clone, Copy)]
+struct Segment {
+    id: u16,
+    root: u64,
+    all_covered: bool,
+    per_bus: [u16; 256],
+}
+
+const SEGMENT_EMPTY: Segment = Segment { id: 0, root: 0, all_covered: false, per_bus: [0; 256] };
 
 /// A PCI device whose firmware-declared DMAR RMRR ranges are identity-mapped
 /// in a kernel-owned second-level page table (installed before `GCMD_TE` and
@@ -172,17 +190,21 @@ const RMRR_DEV_EMPTY: RmrrDev = RmrrDev { sid: 0, slpt_root: 0, did: 0 };
 struct State {
     units: [Unit; MAX_UNITS],
     n: usize,
-    /// The root table of segment 0, and the pool of context tables after it.
-    root: u64,
+    /// Active driven PCI segment groups (each with its own VT-d root table).
+    segments: [Segment; MAX_SEGMENTS],
+    nsegments: usize,
+    /// Pool of context tables shared across active segments.
     pool: u64,
     pool_used: u64,
-    /// Context tables in the pool: one per bus of segment 0 (the MCFG).
+    /// Context tables in the pool.
     contexts: u64,
-    /// A word the units write when a queued wait completes.
+    /// A page of per-unit status words (`status + idx * 8`) for pipelined waits.
     status: u64,
     /// Whether the units walk four levels (48 bits) or three (39).
     four_levels: bool,
     large: bool,
+    /// Minimum `CAP.MAMV` (Maximum Address Mask Value) across driven units.
+    mamv: u64,
     /// A unit caches missing translations: tell it about new ones too.
     caching: bool,
     /// At least one driven unit has `ECAP.C == 0` (non-coherent walks).
@@ -193,9 +215,7 @@ struct State {
     /// Domain identifiers in use, one bit each (identifier 0 is never used).
     domains: [u64; DOMAINS / 64],
     domain_limit: usize,
-    /// Userspace devices attached per bus (RMRR-only contexts are not counted).
-    per_bus: [u16; 256],
-    /// Devices with boot-time RMRR identity-mapped SLPTs.
+    /// Devices with boot-time RMRR identity-mapped SLPTs (segment 0).
     rmrr_devs: [RmrrDev; MAX_RMRR_DEVS],
     nrmrr_devs: usize,
     /// The interrupt remapping table (0: interrupts are not remapped), and
@@ -205,14 +225,10 @@ struct State {
     /// Each I/O APIC's identifier and source identifier, from the DMAR.
     ioapics: [(u8, u16); MAX_IOAPICS],
     ioapic_count: usize,
-    /// Which devices of segment 0 the driven units translate
-    /// (`kernel_core::x86::covered`): all of them (a unit with
-    /// INCLUDE_PCI_ALL), else those their device scopes name.
-    all_covered: bool,
     scopes: [kernel_core::x86::Scope; kernel_core::x86::MAX_SCOPES],
     nscopes: usize,
-    /// Segment 0's mapped configuration windows: `(va_first_bus, first, last)`.
-    ecam: [(u64, u8, u8); kernel_core::x86::MAX_WINDOWS],
+    /// Mapped ECAM configuration windows: `(segment, va_first_bus, first, last)`.
+    ecam: [(u16, u64, u8, u8); kernel_core::x86::MAX_WINDOWS],
     windows: usize,
 }
 
@@ -223,31 +239,31 @@ unsafe impl Sync for Racy {}
 static STATE: Racy = Racy(UnsafeCell::new(State {
     units: [UNIT_EMPTY; MAX_UNITS],
     n: 0,
-    root: 0,
+    segments: [SEGMENT_EMPTY; MAX_SEGMENTS],
+    nsegments: 0,
     pool: 0,
     pool_used: 0,
     contexts: 0,
     status: 0,
     four_levels: true,
     large: true,
+    mamv: 0,
     caching: false,
     any_noncoherent: false,
     any_rwbf: false,
     top: 0,
     domains: [1, 0, 0, 0],
     domain_limit: DOMAINS,
-    per_bus: [0; 256],
     rmrr_devs: [RMRR_DEV_EMPTY; MAX_RMRR_DEVS],
     nrmrr_devs: 0,
     irt: 0,
     eime: false,
     ioapics: [(0, 0); MAX_IOAPICS],
     ioapic_count: 0,
-    all_covered: false,
     scopes: [kernel_core::x86::Scope { sub: false, start_bus: 0, path: [(0, 0); kernel_core::x86::MAX_PATH], len: 0 };
         kernel_core::x86::MAX_SCOPES],
     nscopes: 0,
-    ecam: [(0, 0, 0); kernel_core::x86::MAX_WINDOWS],
+    ecam: [(0, 0, 0, 0); kernel_core::x86::MAX_WINDOWS],
     windows: 0,
 }));
 static LOCK: Lock = Lock::new();
@@ -363,16 +379,16 @@ pub fn clean(phys: &Phys, pa: Paddr, len: usize) {
     }
 }
 
-/// Queue descriptors on a single unit `u` and wait for completion.
-fn invalidate_unit(phys: &Phys, u: &Unit, status: u64, descriptors: &[[u64; 2]]) {
-    // SAFETY: the status word is the kernel's, written by the units
-    // only when a wait descriptor completes.
-    unsafe { word(phys, status).write_volatile(0) };
+/// Submit `descriptors` + completion wait to `u` using `status_pa` (non-blocking).
+fn submit_unit(phys: &Phys, u: &Unit, status_pa: u64, descriptors: &[[u64; 2]]) {
+    // SAFETY: `status_pa` is a kernel-owned slot inside `s.status`, written by
+    // the unit only when its wait descriptor completes.
+    unsafe { word(phys, status_pa).write_volatile(0) };
     if !u.coherent {
-        super::flush_cache_phys(phys, status, 8);
+        super::flush_cache_phys(phys, status_pa, 8);
     }
     let mut tail = r64(u.mmio, IQT) >> 4 & 255;
-    let wait_desc = [5 | 1 << 5 | 1u64 << 32, status];
+    let wait_desc = [5 | 1 << 5 | 1u64 << 32, status_pa];
     for d in descriptors.iter().chain(core::iter::once(&wait_desc)) {
         let desc_pa = u.queue + tail * 16;
         // SAFETY: descriptor `tail` of the unit's queue page; the unit
@@ -387,24 +403,58 @@ fn invalidate_unit(phys: &Phys, u: &Unit, status: u64, descriptors: &[[u64; 2]])
         tail = (tail + 1) & 255;
     }
     w64(u.mmio, IQT, tail << 4);
-    // SAFETY: as above.
-    wait(u, "a queued invalidation", || unsafe { word(phys, status).read_volatile() as u32 } == 1);
 }
 
-/// Queue DMA invalidation descriptors on every driven unit.
+/// Wait for a previously submitted unit wait descriptor on `status_pa`.
+fn wait_unit(phys: &Phys, u: &Unit, status_pa: u64) {
+    // SAFETY: `status_pa` is written by hardware when the wait descriptor completes.
+    wait(u, "a queued invalidation", || unsafe { word(phys, status_pa).read_volatile() as u32 } == 1);
+}
+
+/// Queue descriptors on a single unit `u` and wait synchronously for completion.
+fn invalidate_unit(phys: &Phys, u: &Unit, status_pa: u64, descriptors: &[[u64; 2]]) {
+    submit_unit(phys, u, status_pa, descriptors);
+    wait_unit(phys, u, status_pa);
+}
+
+/// Pipeline DMA invalidation descriptors across every driven unit: submit to
+/// all units in Pass 1 so multi-DMAR hardware executes invalidations in
+/// parallel, then wait synchronously for all wait descriptors in Pass 2.
 fn invalidate(phys: &Phys, s: &State, descriptors: &[[u64; 2]]) {
-    for u in &s.units[..s.n] {
-        invalidate_unit(phys, u, s.status, descriptors);
+    for (idx, u) in s.units[..s.n].iter().enumerate() {
+        submit_unit(phys, u, s.status + (idx as u64) * 8, descriptors);
+    }
+    for (idx, u) in s.units[..s.n].iter().enumerate() {
+        wait_unit(phys, u, s.status + (idx as u64) * 8);
     }
 }
 
-/// Queue Interrupt Entry Cache (IEC) invalidation descriptors ONLY on units
+/// Pipeline DMA invalidation descriptors across driven units of `seg_idx` only.
+fn invalidate_segment(phys: &Phys, s: &State, seg_idx: usize, descriptors: &[[u64; 2]]) {
+    for (idx, u) in s.units[..s.n].iter().enumerate() {
+        if u.seg_idx as usize == seg_idx {
+            submit_unit(phys, u, s.status + (idx as u64) * 8, descriptors);
+        }
+    }
+    for (idx, u) in s.units[..s.n].iter().enumerate() {
+        if u.seg_idx as usize == seg_idx {
+            wait_unit(phys, u, s.status + (idx as u64) * 8);
+        }
+    }
+}
+
+/// Pipeline Interrupt Entry Cache (IEC) invalidation descriptors ONLY on units
 /// that support Interrupt Remapping (`u.remap`), so a graphics-only DRHD with
 /// `ECAP.IR == 0` never receives a Type 4 descriptor and raises `FSTS.IQE`.
 fn invalidate_ir(phys: &Phys, s: &State, descriptors: &[[u64; 2]]) {
-    for u in &s.units[..s.n] {
+    for (idx, u) in s.units[..s.n].iter().enumerate() {
         if u.remap {
-            invalidate_unit(phys, u, s.status, descriptors);
+            submit_unit(phys, u, s.status + (idx as u64) * 8, descriptors);
+        }
+    }
+    for (idx, u) in s.units[..s.n].iter().enumerate() {
+        if u.remap {
+            wait_unit(phys, u, s.status + (idx as u64) * 8);
         }
     }
 }
@@ -429,25 +479,28 @@ fn header(phys: &Phys, root: Paddr) -> *mut u64 {
 /// enabled (`TOP` and `REMAPPING` remain 0/false).
 fn abort_confinement(s: &mut State) {
     s.n = 0;
+    s.nsegments = 0;
     s.nrmrr_devs = 0;
     s.domains = [1, 0, 0, 0];
     s.pool_used = 0;
-    s.all_covered = false;
     s.nscopes = 0;
 }
 
-/// Withhold every firmware-declared ACPI DMAR Type 1 RMRR range from `table`
-/// before any early-boot `table.carve()` (framebuffer MMIO page tables, page-0
-/// split table, AP stacks) runs. Even if `iommu=off` or IOMMU confinement
-/// aborts later, firmware-managed devices may still DMA into RMRR RAM.
+/// Withhold every firmware-declared ACPI DMAR Type 1 RMRR (or AMD-Vi IVRS IVMD)
+/// range from `table` before any early-boot `table.carve()` runs.
+#[cold]
+#[inline(never)]
 pub fn reserve_rmrrs(bi: &BootInfo, phys: &Phys, table: &mut RegionTable) {
-    let Some(dmar) = super::acpi_table(bi, phys, b"DMAR") else { return };
-    for rmrr in silica_formats::acpi::dmar_rmrr_all(dmar) {
-        let lo = rmrr.base & !(PAGE - 1);
-        let hi = (rmrr.limit | (PAGE - 1)).saturating_add(1);
-        if !table.reserve(lo, hi) {
-            panic!("iommu: region table capacity exhausted while withholding DMAR RMRR [{lo:#x}..{hi:#x})");
+    if let Some(dmar) = super::acpi_table(bi, phys, b"DMAR") {
+        for rmrr in silica_formats::acpi::dmar_rmrr_all(dmar) {
+            let lo = rmrr.base & !(PAGE - 1);
+            let hi = (rmrr.limit | (PAGE - 1)).saturating_add(1);
+            if !table.reserve(lo, hi) {
+                panic!("iommu: region table capacity exhausted while withholding DMAR RMRR [{lo:#x}..{hi:#x})");
+            }
         }
+    } else {
+        super::amd_vi::reserve_ivmds(bi, phys, table);
     }
 }
 
@@ -455,12 +508,17 @@ pub fn reserve_rmrrs(bi: &BootInfo, phys: &Phys, table: &mut RegionTable) {
 /// firmware-declared RMRR identity mappings: from here on no device reaches
 /// memory outside its RMRR until its driver says what.
 /// Boot processor, once, before the root task gets the rest of memory.
+#[cold]
+#[inline(never)]
 pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut [(u64, u64)]) {
-    let Some(dmar) = super::acpi_table(bi, phys, b"DMAR") else { return };
+    let Some(dmar) = super::acpi_table(bi, phys, b"DMAR") else {
+        super::amd_vi::init(bi, phys, table, reserved);
+        return;
+    };
     // SAFETY: boot processor, alone.
     let s = unsafe { &mut *STATE.0.get() };
     let mut o = 48usize;
-    // Secondary-segment DRHDs: `(base, mmio, size, from_phys_map)`.
+    // Overflow-segment DRHDs (past `MAX_SEGMENTS`): blocked with empty root table.
     let mut other_segments = [(0u64, 0u64, PAGE, false); MAX_UNITS];
     let mut others = 0usize;
     // Raw Type 3 (I/O APIC) scopes collected during DRHD parsing; resolved
@@ -472,9 +530,10 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
         path: [(0, 0); silica_formats::acpi::DMAR_SCOPE_MAX_PATH],
         path_len: 0,
     }; MAX_IOAPICS];
+    let mut raw_ioapic_segs = [0u16; MAX_IOAPICS];
     let mut raw_ioapic_count = 0usize;
-    // A unit of segment 0 that cannot be driven: its devices would reach
-    // memory whatever their drivers attach them to.
+    // A unit that cannot be driven: its devices would reach memory whatever
+    // their drivers attach them to.
     let mut undriven = None;
     while o + 4 <= dmar.len() {
         let field = |at: usize, n: usize| dmar.get(o + at..o + at + n).map(|b| b.iter().rev().fold(0u64, |v, x| v << 8 | *x as u64));
@@ -483,6 +542,7 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
             break;
         }
         if let (0, Some(segment), Some(base)) = (ty, field(6, 2), field(8, 8)) {
+            let seg = segment as u16;
             let drhd_size = silica_formats::acpi::dmar_drhd_size(field(5, 1).unwrap_or(0) as u8);
             let mapped = if base != 0 && base.is_multiple_of(PAGE) && base.checked_add(drhd_size).is_some() {
                 if base + drhd_size <= bi.phys_map_len {
@@ -493,18 +553,38 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
             } else {
                 None
             };
-            if segment == 0 {
+            let seg_slot = s.segments[..s.nsegments].iter().position(|sg| sg.id == seg).or_else(|| {
+                if s.nsegments < MAX_SEGMENTS {
+                    let idx = s.nsegments;
+                    s.segments[idx] = Segment { id: seg, ..SEGMENT_EMPTY };
+                    s.nsegments += 1;
+                    Some(idx)
+                } else {
+                    None
+                }
+            });
+            if let Some(seg_idx) = seg_slot {
                 if let Some((mmio, from_phys_map)) = mapped
                     && s.n < MAX_UNITS
                 {
                     let include_all = field(4, 1).unwrap_or(0) as u8 & kernel_core::x86::INCLUDE_PCI_ALL != 0;
                     if include_all {
-                        s.all_covered = true;
+                        s.segments[seg_idx].all_covered = true;
                     }
                     let u_idx = s.n;
                     let scope_start = s.nscopes;
-                    s.units[u_idx] =
-                        Unit { base, mmio, size: drhd_size, from_phys_map, include_all, scope_start, scope_end: scope_start, ..UNIT_EMPTY };
+                    s.units[u_idx] = Unit {
+                        base,
+                        mmio,
+                        size: drhd_size,
+                        from_phys_map,
+                        include_all,
+                        segment: seg,
+                        seg_idx: seg_idx as u8,
+                        scope_start,
+                        scope_end: scope_start,
+                        ..UNIT_EMPTY
+                    };
                     s.n += 1;
                     let scope_bytes = dmar.get(o + 16..o + len as usize).unwrap_or(&[]);
                     for res in silica_formats::acpi::dmar_device_scopes(scope_bytes) {
@@ -546,6 +626,7 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
                                 s.units[u_idx].has_ioapic = true;
                                 if sc.path_len > 0 && raw_ioapic_count < MAX_IOAPICS {
                                     raw_ioapics[raw_ioapic_count] = sc;
+                                    raw_ioapic_segs[raw_ioapic_count] = seg;
                                     raw_ioapic_count += 1;
                                 }
                             }
@@ -570,26 +651,22 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
         }
         o += len as usize;
     }
-    // Confinement is promised for every device or for none: with a unit of
-    // segment 0 left undriven, or none at all, the machine says it cannot
-    // confine DMA (`dma_top` 0, every attach `Unsupported`) rather than
-    // attach devices that reach memory anyway.
     if let Some(base) = undriven {
         klog!(
             super::kernel(),
             "kernel: the IOMMU at {base:#x} cannot be driven (out of reach, or more than {MAX_UNITS} units): no device is confined"
         );
-        s.n = 0;
+        abort_confinement(s);
         return;
     }
     if s.n == 0 {
         if others != 0 {
-            klog!(super::kernel(), "kernel: no IOMMU covers segment 0: no device is confined");
+            klog!(super::kernel(), "kernel: no IOMMU covers active PCI segments: no device is confined");
         }
         return;
     }
-    // What every unit of segment 0 can do.
-    let (mut widths, mut mgaw) = (0b110u64, 64u64);
+    // What every driven unit can do.
+    let (mut widths, mut mgaw, mut mamv) = (0b110u64, 64u64, 63u64);
     let mut ir_info = [(false, false, false); MAX_UNITS];
     for (idx, u) in s.units[..s.n].iter_mut().enumerate() {
         if u.from_phys_map {
@@ -598,6 +675,7 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
         let (cap, ecap) = (r64(u.mmio, CAP), r64(u.mmio, ECAP));
         widths &= cap >> 8 & 0x1F;
         mgaw = mgaw.min((cap >> 16 & 0x3F) + 1);
+        mamv = mamv.min((cap >> 48) & 0x3F);
         s.large &= cap >> 34 & 1 != 0;
         s.caching |= cap >> 7 & 1 != 0;
         s.domain_limit = s.domain_limit.min(1 << (4 + 2 * (cap & 7)));
@@ -612,69 +690,75 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
         }
         ir_info[idx] = (u.include_all || u.scope_incomplete, u.has_ioapic, u.remap);
     }
+    s.mamv = mamv;
     if widths == 0 {
-        // Too old a unit (no queued invalidation, or neither 39 nor 48
-        // bits): the machine runs as one without an IOMMU, and says so.
         klog!(super::kernel(), "kernel: this machine's IOMMU is of a kind Silica does not drive; devices are not confined");
-        s.n = 0;
+        abort_confinement(s);
         return;
     }
     s.four_levels = widths & 0b100 != 0;
     let top = 1u64 << mgaw.min(if s.four_levels { 48 } else { 39 });
     let global_remap = kernel_core::x86::ir_policy_enabled(&ir_info[..s.n]);
-    // A context table for every bus segment 0 has (the MCFG), not a fixed
-    // number: a server with devices past bus 64 had them refused.
-    s.contexts =
-        super::acpi_table(bi, phys, b"MCFG").and_then(|t| silica_formats::acpi::mcfg_buses(t, 0)).unwrap_or(CONTEXT_TABLES).clamp(1, 256);
-    // Where segment 0's bridges are read (a scope's path crosses them, and a
-    // sub-hierarchy is the buses below one): the MCFG's windows, mapped via
-    // the direct physical map or `map_mmio` when placed above top-of-RAM.
-    match super::acpi_table(bi, phys, b"MCFG") {
+    // A context table pool covering every bus across all driven segments (from MCFG).
+    let mcfg = super::acpi_table(bi, phys, b"MCFG");
+    let total_buses: u64 = s.segments[..s.nsegments]
+        .iter()
+        .map(|sg| mcfg.and_then(|t| silica_formats::acpi::mcfg_buses(t, sg.id)).unwrap_or(CONTEXT_TABLES).clamp(1, 256))
+        .sum();
+    s.contexts = total_buses.clamp(1, 512);
+    match mcfg {
         None => klog!(super::kernel(), "kernel: no MCFG: no device below a bridge an IOMMU names is confined"),
         Some(t) => {
-            for w in silica_formats::acpi::mcfg_windows(t, 0) {
-                let va_first = if kernel_core::x86::ecam_window_fits(w, bi.phys_map_len) {
-                    Some(phys.ptr(w.0 + ((w.1 as u64) << 20)) as u64)
-                } else if w.1 <= w.2 && w.0.is_multiple_of(1 << 20) {
-                    let pa_first = w.0.checked_add((w.1 as u64) << 20);
-                    let wlen = ((w.2 as u64 - w.1 as u64) + 1) << 20;
-                    pa_first.and_then(|pa| super::map_mmio(phys, table, bi.phys_map_len, pa, wlen, false))
-                } else {
-                    None
-                };
-                if let Some(va) = va_first {
-                    if s.windows == kernel_core::x86::MAX_WINDOWS {
+            for seg_i in 0..s.nsegments {
+                let seg = s.segments[seg_i].id;
+                for w in silica_formats::acpi::mcfg_windows(t, seg) {
+                    let va_first = if kernel_core::x86::ecam_window_fits(w, bi.phys_map_len) {
+                        Some(phys.ptr(w.0 + ((w.1 as u64) << 20)) as u64)
+                    } else if w.1 <= w.2 && w.0.is_multiple_of(1 << 20) {
+                        let pa_first = w.0.checked_add((w.1 as u64) << 20);
+                        let wlen = ((w.2 as u64 - w.1 as u64) + 1) << 20;
+                        pa_first.and_then(|pa| super::map_mmio(phys, table, bi.phys_map_len, pa, wlen, false))
+                    } else {
+                        None
+                    };
+                    if let Some(va) = va_first {
+                        if s.windows == kernel_core::x86::MAX_WINDOWS {
+                            klog!(
+                                super::kernel(),
+                                "kernel: more than {} MCFG windows; devices below the bridges of the rest are not confined",
+                                s.windows
+                            );
+                        } else {
+                            s.ecam[s.windows] = (seg, va, w.1, w.2);
+                            s.windows += 1;
+                        }
+                    } else {
                         klog!(
                             super::kernel(),
-                            "kernel: segment 0 has more than {} MCFG windows; devices below the bridges of the rest are not confined",
-                            s.windows
+                            "kernel: the MCFG window at {:#x} (seg {seg} buses {:#x} to {:#x}) could not be mapped; devices below its bridges are not confined",
+                            w.0,
+                            w.1,
+                            w.2
                         );
-                    } else {
-                        s.ecam[s.windows] = (va, w.1, w.2);
-                        s.windows += 1;
                     }
-                } else {
-                    klog!(
-                        super::kernel(),
-                        "kernel: the MCFG window at {:#x} (buses {:#x} to {:#x}) could not be mapped; devices below its bridges are not confined",
-                        w.0,
-                        w.1,
-                        w.2
-                    );
                 }
             }
         }
     }
     // Resolve Type 3 (I/O APIC) scopes now that MCFG windows are mapped so
     // multi-hop bridge paths resolve accurately.
-    for sc in &raw_ioapics[..raw_ioapic_count] {
+    for i in 0..raw_ioapic_count {
+        let sc = raw_ioapics[i];
+        let seg = raw_ioapic_segs[i];
         let st: &State = s;
-        if let Some(sid) = kernel_core::x86::resolve_scope_sid(sc.start_bus, &sc.path[..sc.path_len as usize], |b, df| bridge(st, b, df)) {
+        if let Some(sid) =
+            kernel_core::x86::resolve_scope_sid(sc.start_bus, &sc.path[..sc.path_len as usize], |b, df| bridge(st, seg, b, df))
+        {
             s.ioapics[s.ioapic_count] = (sc.enum_id, sid);
             s.ioapic_count += 1;
         }
     }
-    if !s.all_covered && s.nscopes == 0 {
+    if !s.segments[..s.nsegments].iter().any(|sg| sg.all_covered) && s.nscopes == 0 {
         klog!(super::kernel(), "kernel: the IOMMUs name no device and cover none of the rest: no device is confined");
     }
     // Reserve DRHD register windows (using each unit's DMAR `Size` field).
@@ -719,7 +803,7 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
             if sc.kind == 1 && sc.path_len > 0 {
                 let st: &State = s;
                 if let Some(sid) =
-                    kernel_core::x86::resolve_scope_sid(sc.start_bus, &sc.path[..sc.path_len as usize], |b, df| bridge(st, b, df))
+                    kernel_core::x86::resolve_scope_sid(sc.start_bus, &sc.path[..sc.path_len as usize], |b, df| bridge(st, 0, b, df))
                 {
                     if nbindings < MAX_RMRR_ENTRIES {
                         rmrr_bindings[nbindings] = (sid, lo, hi);
@@ -814,21 +898,32 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
             rwbf: cap & CAP_RWBF != 0,
             remap: ecap & ECAP_IR != 0 && ecap & ECAP_EIM != 0,
             fault_irq: false,
+            segment: 0,
+            seg_idx: 0,
             scope_start: 0,
             scope_end: 0,
             scope_incomplete: false,
         };
     }
-    let pages = 5 + s.contexts + (s.n + others) as u64 + rmrr_pages;
+    let root_pages = s.nsegments as u64;
+    let pages = root_pages + 4 + s.contexts + (s.n + others) as u64 + rmrr_pages;
     let Some(mem) = table.carve(pages * PAGE, PAGE, 1 << 20, bi.phys_map_len) else {
         klog!(super::kernel(), "kernel: no memory for the IOMMU's tables; devices are not confined");
         abort_confinement(s);
         return;
     };
     phys.zero(mem, pages * PAGE);
-    (s.root, s.status, s.pool) = (mem, mem + 2 * PAGE, mem + 5 * PAGE);
+    for seg_i in 0..s.nsegments {
+        s.segments[seg_i].root = mem + (seg_i as u64) * PAGE;
+    }
+    let empty_root = mem + root_pages * PAGE;
+    s.status = empty_root + PAGE;
+    let irt_page = s.status + PAGE;
+    let empty_irt_page = irt_page + PAGE;
+    s.pool = empty_irt_page + PAGE;
     let queues = s.pool + s.contexts * PAGE;
     let rmrr_pool = queues + (s.n + others) as u64 * PAGE;
+    let seg0_root = s.segments[..s.nsegments].iter().find(|sg| sg.id == 0).map_or(0, |sg| sg.root);
     let mut rmrr_used = 0u64;
     // Install RMRR identity-mapped second-level page tables before enabling
     // `GCMD_TE`, so firmware-managed devices (USB xHCI, iGPU) never fault on
@@ -888,19 +983,23 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
         let devfn = (sid as u64) & 0xFF;
         // SAFETY: boot processor alone; `s.root` and `s.pool` are kernel-owned
         // zeroed tables just carved above.
-        let installed = unsafe {
-            let root_entry = word(phys, s.root + bus * 16);
-            if *root_entry & 1 == 0 {
-                if s.pool_used == s.contexts {
-                    false
+        let installed = if seg0_root == 0 {
+            false
+        } else {
+            unsafe {
+                let root_entry = word(phys, seg0_root + bus * 16);
+                if *root_entry & 1 == 0 {
+                    if s.pool_used == s.contexts {
+                        false
+                    } else {
+                        let page = s.pool + s.pool_used * PAGE;
+                        s.pool_used += 1;
+                        root_entry.write_volatile(page | 1);
+                        true
+                    }
                 } else {
-                    let page = s.pool + s.pool_used * PAGE;
-                    s.pool_used += 1;
-                    root_entry.write_volatile(page | 1);
                     true
                 }
-            } else {
-                true
             }
         };
         if !installed {
@@ -917,7 +1016,7 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
         s.domains[did / 64] |= 1 << (did % 64);
         // SAFETY: as above; installs RMRR context entry before `GCMD_TE`.
         unsafe {
-            let table_pa = *word(phys, s.root + bus * 16) & !0xFFF;
+            let table_pa = *word(phys, seg0_root + bus * 16) & !0xFFF;
             let entry = word(phys, table_pa + devfn * 16);
             entry.add(1).write_volatile((if s.four_levels { 2 } else { 1 }) | (did as u64) << 8);
             entry.write_volatile(slpt_root | 1);
@@ -934,18 +1033,19 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
     }
     // A unit of another segment remaps nothing: its devices' identifiers
     // could be those of segment 0's.
-    let irt = global_remap.then_some(mem + 3 * PAGE);
-    let empty_irt = Some(mem + 4 * PAGE);
+    let irt = global_remap.then_some(irt_page);
+    let empty_irt = Some(empty_irt_page);
     for (i, u) in other_units[..others].iter_mut().enumerate() {
         u.queue = queues + (s.n + i) as u64 * PAGE;
-        start(phys, u, mem + PAGE, s.status, if u.remap { empty_irt } else { None });
+        start(phys, u, empty_root, s.status, if u.remap { empty_irt } else { None });
     }
     let boot_apic = percpu().apic_id;
     for i in 0..s.n {
         let mut u = s.units[i];
         u.queue = queues + i as u64 * PAGE;
         let unit_irt = if global_remap && u.remap { irt } else { None };
-        start(phys, &mut u, s.root, s.status, unit_irt);
+        let unit_root = s.segments[u.seg_idx as usize].root;
+        start(phys, &mut u, unit_root, s.status + (i as u64) * 8, unit_irt);
         // Its fault interrupt, to the boot processor (using FEUADDR under EIME
         // when this unit has IR+EIM enabled and BSP's x2APIC ID >= 0xFF).
         let fmsi = kernel_core::x86::fault_msi(boot_apic, unit_irt.is_some(), FAULT_VECTOR as u8);
@@ -982,9 +1082,9 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
                     );
                     for sc in &s.scopes[u.scope_start..u.scope_end] {
                         let st: &State = s;
-                        if let Some(sid) =
-                            kernel_core::x86::resolve_scope_sid(sc.start_bus, &sc.path[..sc.len as usize], |b, df| bridge(st, b, df))
-                        {
+                        if let Some(sid) = kernel_core::x86::resolve_scope_sid(sc.start_bus, &sc.path[..sc.len as usize], |b, df| {
+                            bridge(st, u.segment, b, df)
+                        }) {
                             let kind = if sc.sub { "sub-hierarchy" } else { "endpoint" };
                             klog!(super::kernel(), "kernel:   non-IR scope ({kind}): {:02x}:{:02x}.{:x}", sid >> 8, sid >> 3 & 31, sid & 7);
                         }
@@ -1097,11 +1197,23 @@ fn start(phys: &Phys, u: &mut Unit, root: u64, status: u64, irt: Option<u64>) {
 
 /// One past the highest device address; 0 when DMA is not confined.
 pub fn top() -> u64 {
+    if super::amd_vi::active() {
+        return super::amd_vi::top();
+    }
     TOP.load(Ordering::Acquire)
+}
+
+/// Whether the active x86_64 IOMMU backend is AMD-Vi (rather than Intel VT-d).
+#[inline(always)]
+pub fn is_amd_vi() -> bool {
+    super::amd_vi::active()
 }
 
 /// Whether 2 MiB is mapped with one entry.
 pub fn large() -> bool {
+    if super::amd_vi::active() {
+        return false;
+    }
     LARGE.load(Ordering::Acquire)
 }
 
@@ -1113,20 +1225,25 @@ pub fn remapping() -> bool {
 
 /// Whether the VT-d unit covering PCI device `source`
 /// (`seg << 16 | bus << 8 | dev << 3 | func`) has Interrupt Remapping enabled.
-/// Returns `false` when machine-wide IR is off, for non-segment-0 devices, or
-/// when `source` sits behind a scoped DRHD without `ECAP.IR && ECAP.EIM`.
 pub fn unit_remaps(source: u64) -> bool {
-    if !remapping() || source >> 16 != 0 {
+    if !remapping() || source >> 32 != 0 {
         return false;
     }
+    let seg = (source >> 16) as u16;
     LOCK.lock();
     // SAFETY: under `LOCK`.
     let s = unsafe { &*STATE.0.get() };
     let mut caps = [kernel_core::x86::UnitIr::default(); MAX_UNITS];
     for (dst, u) in caps[..s.n].iter_mut().zip(&s.units[..s.n]) {
-        *dst = kernel_core::x86::UnitIr { include_all: u.include_all, remap: u.remap, scope_start: u.scope_start, scope_end: u.scope_end };
+        *dst = kernel_core::x86::UnitIr {
+            segment: u.segment,
+            include_all: u.include_all,
+            remap: u.remap,
+            scope_start: u.scope_start,
+            scope_end: u.scope_end,
+        };
     }
-    let remaps = kernel_core::x86::unit_remaps(source, true, &caps[..s.n], &s.scopes[..s.nscopes], |bus, devfn| bridge(s, bus, devfn));
+    let remaps = kernel_core::x86::unit_remaps(source, true, &caps[..s.n], &s.scopes[..s.nscopes], |bus, devfn| bridge(s, seg, bus, devfn));
     LOCK.unlock();
     remaps
 }
@@ -1207,34 +1324,46 @@ pub fn retarget(phys: &Phys, line: usize, apic_id: u32) -> bool {
 
 /// `Hal::io_attach`.
 pub fn attach(phys: &Phys, id: u64, root: Paddr) -> Result<Paddr, Error> {
-    if top() == 0 || id >> 16 != 0 {
+    if super::amd_vi::active() {
+        return super::amd_vi::attach(phys, id, root);
+    }
+    if top() == 0 || id >> 32 != 0 {
         return Err(Error::Unsupported);
     }
+    let seg = (id >> 16) as u16;
     LOCK.lock();
     // SAFETY: under `LOCK`.
     let s = unsafe { &mut *STATE.0.get() };
-    // A device no driven unit translates reaches memory whatever it is
-    // attached to: it is attached to nothing (`kernel_core::x86::covered`).
+    let Some(seg_idx) = s.segments[..s.nsegments].iter().position(|sg| sg.id == seg) else {
+        LOCK.unlock();
+        return Err(Error::Unsupported);
+    };
     let translated = {
         let st: &State = s;
-        kernel_core::x86::covered(id as u32, st.all_covered, &st.scopes[..st.nscopes], |bus, devfn| bridge(st, bus, devfn))
+        if st.segments[seg_idx].all_covered {
+            true
+        } else {
+            st.units[..st.n].iter().any(|u| {
+                u.seg_idx as usize == seg_idx
+                    && kernel_core::x86::covered_seg(id as u32, seg, false, &st.scopes[u.scope_start..u.scope_end], |bus, devfn| {
+                        bridge(st, seg, bus, devfn)
+                    })
+            })
+        }
     };
-    let r = if translated { attach_locked(phys, s, id, root) } else { Err(Error::Unsupported) };
+    let r = if translated { attach_locked(phys, s, seg_idx, seg, id & 0xFFFF, root) } else { Err(Error::Unsupported) };
     LOCK.unlock();
     r
 }
 
-/// A bridge's secondary and subordinate bus numbers, read from segment 0's
-/// mapped configuration space (`State::ecam`: `(va_first_bus, first, last)`):
-/// `None` for a function that is not a bridge, absent, or on a bus outside
-/// every window.
-fn bridge(s: &State, bus: u8, devfn: u8) -> Option<(u8, u8)> {
+/// A bridge's secondary and subordinate bus numbers, read from `segment`'s
+/// mapped configuration space (`State::ecam`: `(segment, va_first_bus, first, last)`).
+fn bridge(s: &State, segment: u16, bus: u8, devfn: u8) -> Option<(u8, u8)> {
     let at = s.ecam[..s.windows]
         .iter()
-        .find(|&&(va, first, last)| va != 0 && (first..=last).contains(&bus))
-        .map(|&(va, first, _)| va + (((bus - first) as u64) << 20 | (devfn as u64) << 12))?;
-    // SAFETY: a dword of segment 0's configuration space, mapped uncached in
-    // the direct physical map or via `map_mmio`; reading it has no effect.
+        .find(|&&(seg, va, first, last)| seg == segment && va != 0 && (first..=last).contains(&bus))
+        .map(|&(_, va, first, _)| va + (((bus - first) as u64) << 20 | (devfn as u64) << 12))?;
+    // SAFETY: a dword of ECAM configuration space mapped uncached.
     let read = |reg: u64| unsafe { ((at + reg) as *const u32).read_volatile() };
     if read(0) & 0xFFFF == 0xFFFF || (read(0x0C) >> 16) & 0x7F != 1 {
         return None;
@@ -1243,7 +1372,10 @@ fn bridge(s: &State, bus: u8, devfn: u8) -> Option<(u8, u8)> {
     Some(((buses >> 8) as u8, (buses >> 16) as u8))
 }
 
-fn rmrr_of(s: &State, sid: u16) -> Option<RmrrDev> {
+fn rmrr_of(s: &State, seg: u16, sid: u16) -> Option<RmrrDev> {
+    if seg != 0 {
+        return None;
+    }
     s.rmrr_devs[..s.nrmrr_devs].iter().copied().find(|r| r.sid == sid)
 }
 
@@ -1251,8 +1383,9 @@ fn is_rmrr_slpt(s: &State, slpt: u64) -> bool {
     slpt != 0 && s.rmrr_devs[..s.nrmrr_devs].iter().any(|r| r.slpt_root == slpt)
 }
 
-fn attach_locked(phys: &Phys, s: &mut State, id: u64, root: Paddr) -> Result<Paddr, Error> {
+fn attach_locked(phys: &Phys, s: &mut State, seg_idx: usize, seg: u16, id: u64, root: Paddr) -> Result<Paddr, Error> {
     let (bus, devfn) = (id >> 8, id & 0xFF);
+    let seg_root = s.segments[seg_idx].root;
     // The table a context entry points at for an address space, and back.
     let skip = if s.four_levels { 0 } else { PAGE };
     let aw = if s.four_levels { 2 } else { 1 };
@@ -1260,7 +1393,7 @@ fn attach_locked(phys: &Phys, s: &mut State, id: u64, root: Paddr) -> Result<Pad
     // kernel memory nobody else writes; the units read them, and are told to
     // forget what they read where it changes.
     unsafe {
-        let root_pa = s.root + bus * 16;
+        let root_pa = seg_root + bus * 16;
         let root_entry = word(phys, root_pa);
         if *root_entry & 1 == 0 {
             if root == 0 {
@@ -1275,7 +1408,7 @@ fn attach_locked(phys: &Phys, s: &mut State, id: u64, root: Paddr) -> Result<Pad
             root_entry.write_volatile(page | 1);
             sync_table(phys, s, root_pa, 16);
             if s.caching {
-                invalidate(phys, s, &[[1 | 1 << 4, 0]]);
+                invalidate_segment(phys, s, seg_idx, &[[1 | 1 << 4, 0]]);
             }
         }
         let ctx_pa = (*root_entry & !0xFFF) + devfn * 16;
@@ -1303,33 +1436,27 @@ fn attach_locked(phys: &Phys, s: &mut State, id: u64, root: Paddr) -> Result<Pad
             entry.write_volatile(0);
             entry.add(1).write_volatile(0);
             sync_table(phys, s, ctx_pa, 16);
-            invalidate(phys, s, &[context_of(old_did, id), domain(old_did)]);
+            invalidate_segment(phys, s, seg_idx, &[context_of(old_did, id), domain(old_did)]);
             if !was_rmrr {
                 leave(phys, s, old, old_did);
-                s.per_bus[bus as usize] -= 1;
+                s.segments[seg_idx].per_bus[bus as usize] -= 1;
             }
         }
         if root != 0 {
-            // Note: while attached to a userspace driver's device address space,
-            // the driver owns the device and its mappings; the device's RMRR
-            // table stays preserved in `s.rmrr_devs` and is restored on detach
-            // or address-space release.
             entry.add(1).write_volatile(aw | did << 8);
             entry.write_volatile((root + skip) | 1);
             sync_table(phys, s, ctx_pa, 16);
             if s.caching {
-                invalidate(phys, s, &[context_of(0, id), domain(did)]);
+                invalidate_segment(phys, s, seg_idx, &[context_of(0, id), domain(did)]);
             }
             *header(phys, root).add(1) += 1;
-            s.per_bus[bus as usize] += 1;
-        } else if let Some(rmrr) = rmrr_of(s, id as u16) {
-            // Restore the device's firmware RMRR identity-mapped SLPT so
-            // firmware-managed DMA stays confined solely to its RMRR ranges.
+            s.segments[seg_idx].per_bus[bus as usize] += 1;
+        } else if let Some(rmrr) = rmrr_of(s, seg, id as u16) {
             entry.add(1).write_volatile(aw | (rmrr.did as u64) << 8);
             entry.write_volatile(rmrr.slpt_root | 1);
             sync_table(phys, s, ctx_pa, 16);
             if s.caching {
-                invalidate(phys, s, &[context_of(0, id), domain(rmrr.did as u64)]);
+                invalidate_segment(phys, s, seg_idx, &[context_of(0, id), domain(rmrr.did as u64)]);
             }
         }
         listen(s);
@@ -1354,8 +1481,12 @@ unsafe fn leave(phys: &Phys, s: &mut State, root: Paddr, did: u64) {
     }
 }
 
-/// `Hal::io_flush`: mappings were removed from `root`.
+/// `Hal::io_flush`: domain-wide invalidation of `root`.
 pub fn flush(phys: &Phys, root: Paddr) {
+    if super::amd_vi::active() {
+        super::amd_vi::flush(phys, root);
+        return;
+    }
     LOCK.lock();
     // SAFETY: under `LOCK`; the header word is the kernel's.
     let (s, did) = unsafe { (&*STATE.0.get(), *header(phys, root)) };
@@ -1365,17 +1496,51 @@ pub fn flush(phys: &Phys, root: Paddr) {
     LOCK.unlock();
 }
 
+/// `Hal::io_flush_range`: address-selective IOTLB invalidation for `[vaddr, vaddr + (1 << bits))`.
+pub fn flush_range(phys: &Phys, root: Paddr, vaddr: u64, bits: u8) {
+    if super::amd_vi::active() {
+        super::amd_vi::flush_range(phys, root, vaddr, bits);
+        return;
+    }
+    LOCK.lock();
+    // SAFETY: under `LOCK`; the header word is the kernel's.
+    let (s, did) = unsafe { (&*STATE.0.get(), *header(phys, root)) };
+    if did != 0 {
+        let desc = kernel_core::x86::vtd_iotlb_desc(did, vaddr, bits, s.mamv);
+        invalidate(phys, s, &[desc]);
+    }
+    LOCK.unlock();
+}
+
 /// `Hal::io_mapped`: a unit that caches missing translations is told.
 pub fn mapped(phys: &Phys, root: Paddr) {
+    if super::amd_vi::active() {
+        return;
+    }
     // SAFETY: `caching` is set at boot and only read afterwards.
     if unsafe { (*STATE.0.get()).caching } {
         flush(phys, root);
     }
 }
 
+/// `Hal::io_mapped_range`: address-selective invalidation for caching-mode units.
+pub fn mapped_range(phys: &Phys, root: Paddr, vaddr: u64, bits: u8) {
+    if super::amd_vi::active() {
+        return;
+    }
+    // SAFETY: `caching` is set at boot and only read afterwards.
+    if unsafe { (*STATE.0.get()).caching } {
+        flush_range(phys, root, vaddr, bits);
+    }
+}
+
 /// `Hal::io_release`: every device attached to `root` reaches nothing (or its
 /// firmware RMRR identity mapping, if it has one).
 pub fn release(phys: &Phys, root: Paddr) {
+    if super::amd_vi::active() {
+        super::amd_vi::release(phys, root);
+        return;
+    }
     LOCK.lock();
     // SAFETY: under `LOCK`; table accesses as in `attach_locked`.
     unsafe {
@@ -1383,34 +1548,38 @@ pub fn release(phys: &Phys, root: Paddr) {
         let did = *header(phys, root);
         let target = root + if s.four_levels { 0 } else { PAGE };
         let aw = if s.four_levels { 2 } else { 1 };
-        for bus in 0..256u64 {
-            if s.per_bus[bus as usize] == 0 || did == 0 {
-                continue;
-            }
-            let table = *word(phys, s.root + bus * 16) & !0xFFF;
-            for devfn in 0..256u64 {
-                let ctx_pa = table + devfn * 16;
-                let entry = word(phys, ctx_pa);
-                if *entry & 1 != 0 && *entry & !0xFFF == target {
-                    let sid = bus << 8 | devfn;
-                    entry.write_volatile(0);
-                    entry.add(1).write_volatile(0);
-                    sync_table(phys, s, ctx_pa, 16);
-                    invalidate(phys, s, &[context_of(did, sid)]);
-                    if let Some(rmrr) = rmrr_of(s, sid as u16) {
-                        entry.add(1).write_volatile(aw | (rmrr.did as u64) << 8);
-                        entry.write_volatile(rmrr.slpt_root | 1);
-                        sync_table(phys, s, ctx_pa, 16);
-                        if s.caching {
-                            invalidate(phys, s, &[context_of(0, sid), domain(rmrr.did as u64)]);
+        if did != 0 {
+            for seg_idx in 0..s.nsegments {
+                let seg_id = s.segments[seg_idx].id;
+                let seg_root = s.segments[seg_idx].root;
+                for bus in 0..256u64 {
+                    if s.segments[seg_idx].per_bus[bus as usize] == 0 {
+                        continue;
+                    }
+                    let table = *word(phys, seg_root + bus * 16) & !0xFFF;
+                    for devfn in 0..256u64 {
+                        let ctx_pa = table + devfn * 16;
+                        let entry = word(phys, ctx_pa);
+                        if *entry & 1 != 0 && *entry & !0xFFF == target {
+                            let sid = bus << 8 | devfn;
+                            entry.write_volatile(0);
+                            entry.add(1).write_volatile(0);
+                            sync_table(phys, s, ctx_pa, 16);
+                            invalidate_segment(phys, s, seg_idx, &[context_of(did, sid)]);
+                            if let Some(rmrr) = rmrr_of(s, seg_id, sid as u16) {
+                                entry.add(1).write_volatile(aw | (rmrr.did as u64) << 8);
+                                entry.write_volatile(rmrr.slpt_root | 1);
+                                sync_table(phys, s, ctx_pa, 16);
+                                if s.caching {
+                                    invalidate_segment(phys, s, seg_idx, &[context_of(0, sid), domain(rmrr.did as u64)]);
+                                }
+                            }
+                            s.segments[seg_idx].per_bus[bus as usize] -= 1;
+                            leave(phys, s, root, did);
                         }
                     }
-                    s.per_bus[bus as usize] -= 1;
-                    leave(phys, s, root, did);
                 }
             }
-        }
-        if did != 0 {
             invalidate(phys, s, &[domain(did)]);
         }
         listen(s);
@@ -1418,39 +1587,31 @@ pub fn release(phys: &Phys, root: Paddr) {
     LOCK.unlock();
 }
 
-/// The devices a fault interrupt found refused, by source identifier (at
-/// most eight distinct a pass; more are counted in the log's line only).
+/// The devices a fault interrupt found refused, by full PCI identity
+/// (`seg << 16 | bus << 8 | devfn`).
 pub struct Refused {
-    pub sids: [u16; 8],
+    pub sids: [u32; 8],
     pub n: usize,
 }
 
-/// The console's ration of lines about refused accesses (the kernel log's
-/// rate: a serial port takes so many a second, whoever causes them).
 static FAULT_RATE: kernel_core::log::Rate = kernel_core::log::Rate::new();
 
-/// A unit's fault interrupt: say which device was refused what, and return
-/// the devices, whose attachers are told (`deliver`). Runs with or without
-/// the processor's lock; it touches only the units' registers and tables.
-///
-/// What is reported is then held quiet until someone takes the report,
-/// which the kernel is told of ([`taken`]), never for a time: a device
-/// refused a memory access has its fault processing disabled in its own
-/// context entry (it is still refused, and nobody else's reports stop);
-/// what a unit cannot hold per device (a refused interrupt message, a
-/// device on a bus with no context table) masks that unit's fault
-/// interrupt. Before, ten lines in a second held every unit's fault
-/// interrupt off for the rest of it, by the timer.
+pub(super) fn allow_fault_log(now: u64) -> bool {
+    FAULT_RATE.allow(now).is_some()
+}
+
 pub fn fault(phys: &Phys, now: u64) -> Refused {
     let mut out = Refused { sids: [0; 8], n: 0 };
+    if super::amd_vi::active() {
+        super::amd_vi::drain_events(phys, now, &mut out);
+        return out;
+    }
     LOCK.lock();
     // SAFETY: under `LOCK`.
     let s = unsafe { &*STATE.0.get() };
     for u in &s.units[..s.n] {
-        // Bounded drain (at most `MAX_FAULT_PASSES` passes = `2 * u.fault_count`
-        // records per IRQ): if a storming or unattached device keeps raising
-        // faults across all passes, mask `FECTL` and return immediately so the
-        // CPU can never livelock in IRQ context.
+        let seg_idx = u.seg_idx as usize;
+        let seg_hi = (u.segment as u32) << 16;
         let drained = kernel_core::x86::drain_faults_bounded(u.fault_count, |i| {
             let at = u.fault_regs + i * 16;
             let hi = r64(u.mmio, at + 8);
@@ -1460,12 +1621,13 @@ pub fn fault(phys: &Phys, now: u64) -> Refused {
             let lo = r64(u.mmio, at);
             let (address, sid, reason, read) = (lo & !0xFFF, hi & 0xFFFF, hi >> 32 & 0xFF, hi >> 62 & 1 != 0);
             w64(u.mmio, at + 8, 1 << 63);
-            if !out.sids[..out.n].contains(&(sid as u16)) && out.n < out.sids.len() {
-                out.sids[out.n] = sid as u16;
+            let full_id = seg_hi | (sid as u32);
+            if !out.sids[..out.n].contains(&full_id) && out.n < out.sids.len() {
+                out.sids[out.n] = full_id;
                 out.n += 1;
             }
             // SAFETY: under `LOCK`; table accesses as in `attach_locked`.
-            if reason >= 0x20 || !unsafe { quiet(phys, s, sid) } {
+            if reason >= 0x20 || !unsafe { quiet(phys, s, seg_idx, sid) } {
                 w32(u.mmio, FECTL, 1 << 31);
             }
             if let Some(missed) = FAULT_RATE.allow(now) {
@@ -1480,8 +1642,6 @@ pub fn fault(phys: &Phys, now: u64) -> Refused {
                         "kernel: device {b:02x}:{d:02x}.{f} was refused an interrupt in the old format (IOMMU fault reason {reason:#x})"
                     );
                 } else if reason >= 0x20 {
-                    // An interrupt request: the entry it named is in the
-                    // top bits of the record (VT-d 7.2.2).
                     klog!(
                         k,
                         "kernel: device {b:02x}:{d:02x}.{f} was refused interrupt entry {} (IOMMU fault reason {reason:#x})",
@@ -1497,33 +1657,20 @@ pub fn fault(phys: &Phys, now: u64) -> Refused {
         if !drained {
             w32(u.mmio, FECTL, 1 << 31);
         }
-        // Overflow and pending bits are cleared by writing them back. A
-        // unit whose records were all full dropped the faults after them
-        // (QEMU's has one record): said, so a missing line is explained.
         let status = r32(u.mmio, FSTS);
         if status & 1 != 0 && FAULT_RATE.allow(now).is_some() {
             klog!(super::kernel(), "kernel: the IOMMU's fault records overflowed: refused accesses went unreported");
         }
-        // Only the fault records' overflow is cleared here: a queue error
-        // is left for the wait it holds up, which says what failed.
         w32(u.mmio, FSTS, status & !FSTS_QUEUE_ERRORS);
     }
     LOCK.unlock();
     out
 }
 
-/// Disable fault processing for device `sid`, in its context entry (the
-/// bit counts whether or not the entry is present, and goes with the entry
-/// when the device is attached anew or detached): the unit still refuses
-/// the device and records nothing. `false` when the device's bus has no
-/// context table to say it in.
-///
-/// # Safety
-/// As for the table accesses of `attach_locked`.
-unsafe fn quiet(phys: &Phys, s: &State, sid: u64) -> bool {
+unsafe fn quiet(phys: &Phys, s: &State, seg_idx: usize, sid: u64) -> bool {
     // SAFETY: the caller's.
     unsafe {
-        let root_entry = *word(phys, s.root + (sid >> 8) * 16);
+        let root_entry = *word(phys, s.segments[seg_idx].root + (sid >> 8) * 16);
         if root_entry & 1 == 0 {
             return false;
         }
@@ -1533,16 +1680,12 @@ unsafe fn quiet(phys: &Phys, s: &State, sid: u64) -> bool {
         entry.write_volatile(lo | 2);
         sync_table(phys, s, ctx_pa, 16);
         if lo & 1 != 0 || s.caching {
-            invalidate(phys, s, &[context_of(*entry.add(1) >> 8 & 0xFFFF, sid)]);
+            invalidate_segment(phys, s, seg_idx, &[context_of(*entry.add(1) >> 8 & 0xFFFF, sid)]);
         }
         true
     }
 }
 
-/// The units' fault interrupts are taken again: something changed that
-/// makes their reports news (a report was taken, a device was attached or
-/// its space went). One masked meanwhile interrupts at once if it holds a
-/// record.
 fn listen(s: &State) {
     for u in &s.units[..s.n] {
         if u.fault_irq {
@@ -1554,20 +1697,26 @@ fn listen(s: &State) {
 /// `Hal::io_taken`: the holder of `root` has read its count of refusals;
 /// its devices' next refusals are reported again.
 pub fn taken(phys: &Phys, root: Paddr) {
+    if super::amd_vi::active() {
+        return;
+    }
     LOCK.lock();
     // SAFETY: under `LOCK`; table accesses as in `attach_locked`.
     unsafe {
         let s = &*STATE.0.get();
         let target = root + if s.four_levels { 0 } else { PAGE };
-        for bus in (0..256u64).filter(|b| s.per_bus[*b as usize] != 0) {
-            let table = *word(phys, s.root + bus * 16) & !0xFFF;
-            for devfn in 0..256u64 {
-                let ctx_pa = table + devfn * 16;
-                let entry = word(phys, ctx_pa);
-                if *entry & 3 == 3 && *entry & !0xFFF == target {
-                    entry.write_volatile(*entry & !2);
-                    sync_table(phys, s, ctx_pa, 16);
-                    invalidate(phys, s, &[context_of(*entry.add(1) >> 8 & 0xFFFF, bus << 8 | devfn)]);
+        for seg_idx in 0..s.nsegments {
+            let seg_root = s.segments[seg_idx].root;
+            for bus in (0..256u64).filter(|b| s.segments[seg_idx].per_bus[*b as usize] != 0) {
+                let table = *word(phys, seg_root + bus * 16) & !0xFFF;
+                for devfn in 0..256u64 {
+                    let ctx_pa = table + devfn * 16;
+                    let entry = word(phys, ctx_pa);
+                    if *entry & 3 == 3 && *entry & !0xFFF == target {
+                        entry.write_volatile(*entry & !2);
+                        sync_table(phys, s, ctx_pa, 16);
+                        invalidate_segment(phys, s, seg_idx, &[context_of(*entry.add(1) >> 8 & 0xFFFF, bus << 8 | devfn)]);
+                    }
                 }
             }
         }
@@ -1576,20 +1725,23 @@ pub fn taken(phys: &Phys, root: Paddr) {
     LOCK.unlock();
 }
 
-/// The device address space device `sid` is attached to now, by the root
-/// `Hal::io_attach` named it with (0: none, including RMRR-only contexts).
-pub fn space_of(phys: &Phys, sid: u16) -> Paddr {
+/// The device address space device `id` (`seg << 16 | bus << 8 | devfn`) is attached to now.
+pub fn space_of(phys: &Phys, id: u32) -> Paddr {
+    if super::amd_vi::active() {
+        return super::amd_vi::space_of(phys, id);
+    }
     if top() == 0 {
         return 0;
     }
+    let seg = (id >> 16) as u16;
+    let sid = id & 0xFFFF;
     LOCK.lock();
     // SAFETY: under `LOCK`.
     let s = unsafe { &*STATE.0.get() };
     let skip = if s.four_levels { 0 } else { PAGE };
     let (bus, devfn) = (sid as u64 >> 8, sid as u64 & 0xFF);
-    // SAFETY: the root and context tables are the kernel's (see `attach_locked`).
-    let root = unsafe {
-        let root_entry = *word(phys, s.root + bus * 16);
+    let root = s.segments[..s.nsegments].iter().find(|sg| sg.id == seg).map_or(0, |sg| unsafe {
+        let root_entry = *word(phys, sg.root + bus * 16);
         if root_entry & 1 == 0 {
             0
         } else {
@@ -1597,7 +1749,7 @@ pub fn space_of(phys: &Phys, sid: u16) -> Paddr {
             let slpt = if lo & 1 != 0 { lo & !0xFFF } else { 0 };
             if slpt != 0 && !is_rmrr_slpt(s, slpt) { slpt - skip } else { 0 }
         }
-    };
+    });
     LOCK.unlock();
     root
 }

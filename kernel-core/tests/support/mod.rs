@@ -97,6 +97,8 @@ pub struct TestHal {
     pub io_flushes: Cell<u64>,
     pub io_cleans: Cell<u64>,
     pub icache_syncs: Cell<u64>,
+    pub has_pke: Cell<bool>,
+    pub has_bti: Cell<bool>,
 }
 
 const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
@@ -180,6 +182,23 @@ impl Hal for TestHal {
         };
         (Rights(cur), Rights(max), cache)
     }
+    fn has_pke(&self) -> bool {
+        self.has_pke.get()
+    }
+    fn has_bti(&self) -> bool {
+        self.has_bti.get()
+    }
+    fn pte_with_attrs(pte: u64, pkey: u8, guarded: bool) -> u64 {
+        let mut e = pte & !(0xFu64 << 59) & !(1u64 << 50);
+        e |= ((pkey as u64) & 0xF) << 59;
+        if guarded {
+            e |= 1u64 << 50;
+        }
+        e
+    }
+    fn pte_attrs(pte: u64) -> (u8, bool) {
+        (((pte >> 59) & 0xF) as u8, (pte & (1u64 << 50)) != 0)
+    }
     fn pte_present(pte: u64) -> bool {
         pte & 1 != 0
     }
@@ -189,10 +208,10 @@ impl Hal for TestHal {
     fn pte_addr(pte: u64) -> Paddr {
         pte & ADDR
     }
-    fn io_pte_table(table: Paddr) -> u64 {
+    fn io_pte_table(&self, table: Paddr, _child_level: u8) -> u64 {
         table | 3
     }
-    fn io_pte_leaf(frame: Paddr, rights: Rights, level: u8) -> u64 {
+    fn io_pte_leaf(&self, frame: Paddr, rights: Rights, level: u8) -> u64 {
         frame | 1 | if rights.has(Rights::WRITE) { 2 } else { 0 } | if level == 1 { 0x80 } else { 0 }
     }
     fn io_top(&self) -> u64 {
@@ -577,6 +596,8 @@ impl Machine {
             io_flushes: Cell::new(0),
             io_cleans: Cell::new(0),
             icache_syncs: Cell::new(0),
+            has_pke: Cell::new(false),
+            has_bti: Cell::new(false),
         };
         let base = ram.ptr.wrapping_sub(RAM_BASE as usize);
         // SAFETY: every physical address the kernel is told about lies in
@@ -609,6 +630,7 @@ impl Machine {
             cpu_numa: &[],
             cpu_kind: &[],
             numa_ranges: &[],
+            cpu_features: [0; 4],
             last_panic: &[],
         };
         k.set_cpu_count(cpus);

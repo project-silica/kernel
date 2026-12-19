@@ -66,6 +66,8 @@ pub struct PerCpu {
     pub watch: kernel_core::sched::Watch,
     /// Core performance class (`CPU_KIND_STANDARD` or `CPU_KIND_EFFICIENCY`).
     pub cpu_kind: core::sync::atomic::AtomicU8,
+    /// Whether `CR4.PKE` + `XCR0[9]` have been enabled on this CPU.
+    pub pke_on: Cell<bool>,
 }
 const _: () = assert!(core::mem::offset_of!(PerCpu, index) == 40 && core::mem::offset_of!(PerCpu, lock) < 64);
 
@@ -127,6 +129,7 @@ impl Tables {
                 lock: 0,
                 state: 0,
                 cpu_kind: core::sync::atomic::AtomicU8::new(0),
+                pke_on: Cell::new(false),
             },
         }
     }
@@ -436,14 +439,17 @@ extern "rust-preserve-none" fn trap_user(vector: u64, err: u64) -> ! {
             let cr2: u64;
             // SAFETY: reading CR2 in ring 0 has no side effect.
             unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags)) }
-            // The x86 error code's present, write and fetch bits as the
-            // ABI's architecture-neutral access bits.
-            let access = ((err & 1) * silica_abi::FAULT_PRESENT)
-                | (((err >> 1) & 1) * silica_abi::FAULT_WRITE)
-                | (((err >> 4) & 1) * silica_abi::FAULT_FETCH);
+            // The x86 error code's present (bit 0), write (bit 1) and fetch (bit 4)
+            // bits mapped directly to the ABI's FAULT_PRESENT/WRITE/FETCH bits (0, 1, 2).
+            const _: () = assert!(silica_abi::FAULT_PRESENT == 1 && silica_abi::FAULT_WRITE == 2 && silica_abi::FAULT_FETCH == 4);
+            let access = (err & 3) | ((err >> 2) & 4);
             k.fault(Fault::Page, cr2, access);
         }
-        6 => k.fault(Fault::Instruction, 0, 0),
+        6 => {
+            if !super::try_enable_pke_on_ud() {
+                k.fault(Fault::Instruction, 0, 0);
+            }
+        }
         // Handled above, before the lock.
         2 => {}
         // A machine check consumed by the program: its fault (`super::machine_check_user`).

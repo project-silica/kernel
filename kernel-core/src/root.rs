@@ -71,6 +71,8 @@ pub struct RootSpec<'a> {
     pub cpu_kind: &'a [u8],
     /// Physical memory NUMA proximity ranges `(base, end, numa_node)` from ACPI SRAT / FDT.
     pub numa_ranges: &'a [(u64, u64, u8)],
+    /// Sanitized CPU ISA feature block intersected across all online processors.
+    pub cpu_features: [u64; 4],
     /// The last boot's crash record, as the kernel found it (empty: none).
     pub last_panic: &'a [u8],
 }
@@ -103,6 +105,8 @@ impl<H: Hal> Kernel<H> {
     }
 
     /// Create the root task and make its thread runnable. Returns the thread.
+    #[cold]
+    #[inline(never)]
     pub fn boot_root(&self, spec: &RootSpec<'_>) -> Result<Paddr, BootError> {
         let elf = Elf::parse(spec.elf, spec.machine).map_err(BootError::Image)?;
         let (_, hi) = elf.span().ok_or(BootError::Image(ElfError::BadSegment))?;
@@ -320,6 +324,7 @@ impl<H: Hal> Kernel<H> {
                 self.set_cpu_topology(i, llc, smt, numa, kind);
             }
         }
+        put(offset_of!(RootInfo, cpu_features), &spec.cpu_features);
 
         // The thread: its CapSpace, address space and IPC buffer, then go.
         let t = self.slot(slot(SLOT_THREAD)).obj.get();

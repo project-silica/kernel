@@ -2549,3 +2549,47 @@ fn wave2_smt_isolated_aspace_excludes_sibling_cpu() {
     // A thread sharing the SAME isolated address space is permitted.
     assert!(!m.k.smt_blocked_for(m.k.cpu_state_of(1), iso), "same isolated address space may co-schedule on SMT sibling");
 }
+
+/// Wave 3 trust-boundary attack test: x86_64 PKRU protection keys (`MAP_PKEY_*`)
+/// and AArch64 BTI guarded pages (`MAP_GUARDED`) must fail closed when unsupported
+/// or misused, and enforce capability-rights ceilings atomically in `Map` / `Protect`.
+#[test]
+fn wave3_pkey_and_bti_guarded_map_protect_enforcement() {
+    use silica_abi::{MAP_GUARDED, MAP_PKEY_SHIFT, Rights};
+    let m = Machine::with_cpus(HOSTILE_MIB, 1);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Frame, 12, FREE, 2);
+    // Read-only derived frame for privilege-escalation test.
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 2, FREE + 1, Rights::READ.0 as u64, 0, 0]);
+    let va = 0x2000_0000u64;
+    let rw = (Rights::READ.0 | Rights::WRITE.0) as u64;
+    let rx = (Rights::READ.0 | Rights::EXEC.0) as u64;
+
+    // 1. Without hardware PKE/BTI: non-zero pkey and MAP_GUARDED MUST fail with Unsupported.
+    assert_eq!(m.err(S::Map, [SLOT_ASPACE, FREE, va, rw | (5 << MAP_PKEY_SHIFT), 0, 0]), Error::Unsupported);
+    assert_eq!(m.err(S::Map, [SLOT_ASPACE, FREE, va, rx | MAP_GUARDED, 0, 0]), Error::Unsupported);
+
+    // 2. Enable PKE & BTI on HAL: valid pkey maps cleanly and Protect updates it atomically.
+    m.k.hal.has_pke.set(true);
+    m.k.hal.has_bti.set(true);
+    let asp_pa = m.cap(SLOT_ASPACE).unwrap().obj;
+    m.ok(S::Map, [SLOT_ASPACE, FREE, va, rw | (5 << MAP_PKEY_SHIFT), 0, 0]);
+    let pte1 = m.leaf(asp_pa, va);
+    assert_eq!((pte1 >> 59) & 0xF, 5, "Map did not install protection key 5 in PTE");
+
+    // Protect switches pkey 5 -> 9 and W->X atomically (W^X preserved).
+    m.ok(S::Protect, [SLOT_ASPACE, va, 4096, rx | (9 << MAP_PKEY_SHIFT) | MAP_GUARDED, 0, 0]);
+    let pte2 = m.leaf(asp_pa, va);
+    assert_eq!((pte2 >> 59) & 0xF, 9, "Protect did not update protection key to 9");
+    assert_ne!(pte2 & (1u64 << 50), 0, "Protect did not set BTI GP bit");
+
+    // 3. MAP_GUARDED on non-executable mapping MUST fail BadArg.
+    assert_eq!(m.err(S::Protect, [SLOT_ASPACE, va, 4096, rw | MAP_GUARDED, 0, 0]), Error::BadArg);
+
+    // 4. Read-only frame mapped with pkey=3 CANNOT escalate to WRITE via Protect.
+    m.ok(S::Map, [SLOT_ASPACE, FREE + 2, va + 4096, (Rights::READ.0 as u64) | (3 << MAP_PKEY_SHIFT), 0, 0]);
+    assert_eq!(m.err(S::Protect, [SLOT_ASPACE, va + 4096, 4096, rw | (3 << MAP_PKEY_SHIFT), 0, 0]), Error::NoRights);
+
+    // 5. Unknown high flag bits in Map/Protect MUST fail BadArg.
+    assert_eq!(m.err(S::Protect, [SLOT_ASPACE, va, 4096, rw | (1 << 20), 0, 0]), Error::BadArg);
+}

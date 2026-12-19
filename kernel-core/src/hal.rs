@@ -126,6 +126,25 @@ pub trait Hal {
     fn has_1g(&self) -> bool {
         false
     }
+    /// Whether the hardware has x86_64 User Memory Protection Keys (`CR4.PKE`).
+    fn has_pke(&self) -> bool {
+        false
+    }
+    /// Lazily activate hardware PKE (`CR4.PKE` + `XCR0[9]`) across CPUs on the
+    /// first non-zero protection key mapping.
+    fn enable_pke(&self) {}
+    /// Whether the hardware supports Branch Target Identification guarded pages (`FEAT_BTI`).
+    fn has_bti(&self) -> bool {
+        false
+    }
+    /// Apply optional protection key (`pkey`, 0..=15) and BTI guarded flag to a leaf PTE.
+    fn pte_with_attrs(pte: u64, _pkey: u8, _guarded: bool) -> u64 {
+        pte
+    }
+    /// Extract `(pkey, guarded)` from a present leaf PTE.
+    fn pte_attrs(_pte: u64) -> (u8, bool) {
+        (0, false)
+    }
     /// Whether the entry maps or points to anything.
     fn pte_present(pte: u64) -> bool;
     /// Whether a present entry at `level` is a leaf.
@@ -134,15 +153,15 @@ pub trait Hal {
     fn pte_addr(pte: u64) -> Paddr;
 
     /// An entry of a device address space's table (the IOMMU's format)
-    /// pointing to the next-level table at `table`. Entries of device
-    /// address spaces are read with [`Hal::pte_present`],
-    /// [`Hal::pte_is_leaf`] and [`Hal::pte_addr`] like a processor's.
-    fn io_pte_table(table: Paddr) -> u64 {
+    /// pointing to the next-level table at `table` (`child_level`: 0 for PT,
+    /// 1 for PD, 2 for PDP). Entries of device address spaces are read with
+    /// [`Hal::pte_present`], [`Hal::pte_is_leaf`] and [`Hal::pte_addr`].
+    fn io_pte_table(&self, table: Paddr, _child_level: u8) -> u64 {
         Self::pte_table(table)
     }
     /// A leaf entry of a device address space: devices may read `frame`,
     /// and write it with `Rights::WRITE`.
-    fn io_pte_leaf(frame: Paddr, rights: Rights, level: u8) -> u64 {
+    fn io_pte_leaf(&self, frame: Paddr, rights: Rights, level: u8) -> u64 {
         Self::pte_leaf(frame, rights, level, Cache::Normal)
     }
     /// One past the highest address a device address space translates; 0
@@ -164,6 +183,12 @@ pub trait Hal {
     /// Mappings of the device address space `root` were removed: its
     /// devices' cached translations are dropped before this returns.
     fn io_flush(&self, _phys: &Phys, _root: Paddr) {}
+    /// Mappings covering `[vaddr, vaddr + (1 << bits))` in device address space
+    /// `root` were removed: drop cached translations for that range before
+    /// returning (defaults to full-domain [`Hal::io_flush`]).
+    fn io_flush_range(&self, phys: &Phys, root: Paddr, _vaddr: u64, _bits: u8) {
+        self.io_flush(phys, root);
+    }
     /// Flush CPU data-cache lines covering `[pa, pa + len)` to memory for
     /// non-coherent IOMMU page-table walks (`ECAP.C == 0`) and drain write
     /// buffers (`CAP.RWBF`) when required by hardware.
@@ -175,6 +200,11 @@ pub trait Hal {
     /// devices attached (an IOMMU that caches missing translations must be
     /// told).
     fn io_mapped(&self, _phys: &Phys, _root: Paddr) {}
+    /// A frame of `1 << bits` bytes was mapped at `vaddr` in device address
+    /// space `root` with devices attached (defaults to [`Hal::io_mapped`]).
+    fn io_mapped_range(&self, phys: &Phys, root: Paddr, _vaddr: u64, _bits: u8) {
+        self.io_mapped(phys, root);
+    }
     /// The device address space `root` is going away: every device attached
     /// to it reaches nothing from now on.
     fn io_release(&self, _phys: &Phys, _root: Paddr) {}

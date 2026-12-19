@@ -384,6 +384,16 @@ pub const IRQ_MSI: u64 = 4;
 /// for linear framebuffers. Refused with `BadArg` on normal RAM, device IO
 /// spaces (`ASPACE_IO`), or executable mappings.
 pub const MAP_WRITE_COMBINE: u64 = 1 << 8;
+/// `Map` / `Protect` flag (bit 9 of `a3`): mark an executable user mapping as
+/// a Branch Target Identification guarded page (`FEAT_BTI` `GP` bit on aarch64).
+/// Refused with `Unsupported` when hardware lacks BTI or `BadArg` on non-exec/IO mappings.
+pub const MAP_GUARDED: u64 = 1 << 9;
+/// Bit shift of the 4-bit Memory Protection Key (`0..=15`) in `Map` / `Protect`
+/// flags (`a3` bits `15:12`, x86_64 `CR4.PKE` / `WRPKRU`). Refused with
+/// `Unsupported` when non-zero and hardware lacks PKE, or `BadArg` on IO spaces.
+pub const MAP_PKEY_SHIFT: u32 = 12;
+/// Mask of the 4-bit Memory Protection Key field in `Map` / `Protect` flags (`a3`).
+pub const MAP_PKEY_MASK: u64 = 0xF << MAP_PKEY_SHIFT;
 /// `Retype` of a Frame, added to the size in bits: memory that a device has
 /// and that the processor may cache (what a GPU shares, say), not registers.
 /// It is mapped cacheable by everyone who is given the frame and cannot be

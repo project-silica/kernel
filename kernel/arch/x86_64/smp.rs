@@ -222,6 +222,8 @@ fn madt_processors(bi: &BootInfo, phys: &Phys, out: &mut [u32; MAX_CPUS]) -> usi
 
 /// Find the processors and give each its memory. Returns how many there
 /// are, the boot processor included. Boot processor only, before `start`.
+#[cold]
+#[inline(never)]
 pub fn prepare(bi: &BootInfo, phys: &Phys, regions: &mut RegionTable, kernel_root: u64, boot_apic_id: u32) -> usize {
     let mut ids = [0u32; MAX_CPUS];
     let found = madt_processors(bi, phys, &mut ids);

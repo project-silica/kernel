@@ -31,3 +31,59 @@ pub fn serror(esr: u64) -> SError {
         _ => SError::Uncontainable,
     }
 }
+
+/// User-visible nibble masks for `[ID_AA64ISAR0_EL1, ID_AA64ISAR1_EL1, ID_AA64PFR0_EL1, ID_AA64PFR1_EL1]`.
+///
+/// - ISAR0: AES(7:4), SHA1(11:8), SHA2(15:12), CRC32(19:16), Atomic/LSE(23:20),
+///   RDM(31:28), SHA3(35:32), SM3(39:36), SM4(43:40), DP(47:44), FHM(51:48),
+///   TS(55:52), RNDR(63:60).
+/// - ISAR1: DPB(3:0), APA(7:4), API(11:8), JSCVT(15:12), FCMA(19:16),
+///   LRCPC(23:20), GPA(27:24), GPI(31:28), FRINTTS(35:32), SB(39:36),
+///   BF16(47:44), I8MM(55:52).
+/// - PFR0: FP(19:16), AdvSIMD(23:20), SVE(35:32), DIT(51:48).
+/// - PFR1: BT/BTI(3:0), SSBS(7:4), MTE(11:8), RNDR_TRAP(27:24).
+const ID_MASKS: [u64; 4] = [0xF0FF_FFFF_F0FF_FFF0, 0x00F0_F0FF_FFFF_FFFF, 0x000F_000F_00FF_0000, 0x0F00_0000_0000_0FFF];
+
+/// Mask raw AArch64 ID registers to their user-visible architectural ISA nibbles.
+pub const fn sanitize_id_regs(raw: [u64; 4]) -> [u64; 4] {
+    [raw[0] & ID_MASKS[0], raw[1] & ID_MASKS[1], raw[2] & ID_MASKS[2], raw[3] & ID_MASKS[3]]
+}
+
+/// Intersect two sanitized AArch64 ID register blocks across potentially
+/// heterogeneous (big.LITTLE) cores by taking the per-nibble minimum.
+///
+/// Handles the signed 4-bit `FP` (`PFR0[19:16]`) and `AdvSIMD` (`PFR0[23:20]`)
+/// fields where `0xF` means "not implemented" (`-1`), `0x0` means standard, and
+/// `0x1` means FP16.
+pub const fn intersect_id_regs(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let a = sanitize_id_regs(a);
+    let b = sanitize_id_regs(b);
+    let mut out = [0u64; 4];
+    let mut r = 0usize;
+    while r < 4 {
+        let mut word = 0u64;
+        let mut nib = 0u32;
+        while nib < 16 {
+            let shift = nib * 4;
+            let fa = (a[r] >> shift) & 0xF;
+            let fb = (b[r] >> shift) & 0xF;
+            let signed_fp = r == 2 && (nib == 4 || nib == 5);
+            let m = if signed_fp {
+                // Signed 4-bit field: 0xF (-1) means absent; otherwise smaller non-negative value.
+                let sa = if fa >= 8 { fa as i8 - 16 } else { fa as i8 };
+                let sb = if fb >= 8 { fb as i8 - 16 } else { fb as i8 };
+                let sm = if sa < sb { sa } else { sb };
+                (sm as u8 & 0xF) as u64
+            } else if fa < fb {
+                fa
+            } else {
+                fb
+            };
+            word |= m << shift;
+            nib += 1;
+        }
+        out[r] = word;
+        r += 1;
+    }
+    out
+}

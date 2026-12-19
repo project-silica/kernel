@@ -578,6 +578,8 @@ impl<H: Hal> Kernel<H> {
     /// left is unreachable (no capability names it) but its memory is not
     /// free: every system call that could reuse memory takes every lock and
     /// finishes this first ([`Kernel::reap_pending`]).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn drain_reap(&self) -> bool {
         let mut steps = 0u64;
         loop {

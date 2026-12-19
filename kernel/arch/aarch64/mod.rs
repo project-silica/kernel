@@ -14,6 +14,7 @@ mod gic;
 #[cfg(feature = "harness")]
 mod harness;
 mod its;
+mod smmuv3;
 mod smp;
 
 use core::arch::{asm, global_asm};
@@ -32,6 +33,14 @@ use silica_abi::{FAULT_FETCH, FAULT_PRESENT, FAULT_WRITE, Fault, Rights};
 const BLOCK: u64 = 2 << 20;
 const STACK_SIZE: usize = 64 << 10;
 pub(super) const MAX_GICR_REGIONS: usize = 8;
+/// Byte offset inside a 4 KiB Thread object for per-thread `FEAT_PAuth` keys
+/// (64 bytes, immediately after the 512-byte NEON save area).
+const PAUTH_KEY_OFFSET: u64 = kernel_core::thread::FPU_OFFSET as u64 + 512;
+
+static PAUTH_ENABLED: AtomicBool = AtomicBool::new(false);
+static PAUTH_SEED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static PAUTH_COUNTER: AtomicU64 = AtomicU64::new(1);
+static BTI_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Smallest data/unified cache line size in bytes, from `CTR_EL0.DminLine`.
 pub(super) fn dcache_line_size() -> u64 {
@@ -806,17 +815,34 @@ impl Hal for Arm {
     #[cold]
     #[inline(never)]
     fn flush_thread_state(&self, phys: &Phys, thread: Paddr) {
+        let me = percpu();
         let area = phys.ptr(thread + kernel_core::thread::FPU_OFFSET as u64);
         let regs = kernel().regs(thread);
-        // SAFETY: `thread` is the live loaded 4 KiB Thread object on this CPU.
-        unsafe {
-            cpu::silica_simd_save(area);
-            regs[cpu::REG_FPCTL].set(cpu::silica_fp_control());
+        if me.fpu_active.get() {
+            // SAFETY: `thread` is the live loaded 4 KiB Thread object on this CPU.
+            unsafe {
+                cpu::silica_simd_save(area);
+                regs[cpu::REG_FPCTL].set(cpu::silica_fp_control());
+            }
+            me.fpu_active.set(false);
+            me.fpu_need_clear.set(false);
+            cpu::fpu_trap_el0();
+        } else if me.fpu_need_clear.replace(false) {
+            phys.zero(thread + kernel_core::thread::FPU_OFFSET as u64, 512);
         }
     }
 
     fn has_1g(&self) -> bool {
         true
+    }
+    fn has_bti(&self) -> bool {
+        BTI_ENABLED.load(Ordering::Relaxed)
+    }
+    fn pte_with_attrs(pte: u64, _pkey: u8, guarded: bool) -> u64 {
+        if guarded { pte | (1u64 << 50) } else { pte & !(1u64 << 50) }
+    }
+    fn pte_attrs(pte: u64) -> (u8, bool) {
+        (0, (pte & (1u64 << 50)) != 0)
     }
 
     fn pte_table(table: Paddr) -> u64 {
@@ -888,11 +914,54 @@ impl Hal for Arm {
     fn pte_addr(pte: u64) -> Paddr {
         pte & ADDR
     }
+    fn io_pte_table(&self, table: Paddr, _child_level: u8) -> u64 {
+        smmuv3::io_pte_table(table)
+    }
+    fn io_pte_leaf(&self, frame: Paddr, rights: Rights, level: u8) -> u64 {
+        smmuv3::io_pte_leaf(frame, rights, level)
+    }
+    fn io_top(&self) -> u64 {
+        smmuv3::top()
+    }
+    fn io_large(&self) -> bool {
+        true
+    }
+    fn io_attach(&self, phys: &Phys, id: u64, root: Paddr) -> Result<Paddr, silica_abi::Error> {
+        smmuv3::attach(phys, id, root)
+    }
+    fn io_flush(&self, phys: &Phys, root: Paddr) {
+        smmuv3::flush(phys, root);
+    }
+    fn io_flush_range(&self, phys: &Phys, root: Paddr, vaddr: u64, bits: u8) {
+        smmuv3::flush_range(phys, root, vaddr, bits);
+    }
+    fn io_clean(&self, phys: &Phys, pa: Paddr, len: usize) {
+        smmuv3::clean(phys, pa, len);
+    }
+    fn io_release(&self, phys: &Phys, root: Paddr) {
+        smmuv3::release(phys, root);
+    }
 
     /// The kernel lives in TTBR1: a user root starts empty.
     fn init_root(&self, _phys: &Phys, _root: Paddr) {}
-    /// Retyped memory is zero: all vector registers zero, FPCR default.
-    fn init_thread(&self, _phys: &Phys, _thread: Paddr) {}
+    /// Retyped memory is zero: all vector registers zero, FPCR default; seed
+    /// unique per-thread `FEAT_PAuth` keys from boot entropy when enabled.
+    fn init_thread(&self, phys: &Phys, thread: Paddr) {
+        if PAUTH_ENABLED.load(Ordering::Relaxed) {
+            let s0 = PAUTH_SEED[0].load(Ordering::Relaxed);
+            let s1 = PAUTH_SEED[1].load(Ordering::Relaxed);
+            let mut z = s0 ^ PAUTH_COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ thread;
+            let mut next = || {
+                z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut x = z ^ s1;
+                x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                x ^ (x >> 31)
+            };
+            let keys = [next(), next(), next(), next(), next(), next(), next(), next()];
+            phys.write_val(thread + PAUTH_KEY_OFFSET, &keys);
+        }
+    }
 
     fn sync_icache(&self, phys: &Phys, pa: Paddr, len: usize) {
         if len == 0 {
@@ -915,30 +984,31 @@ impl Hal for Arm {
     fn switch_thread(&self, phys: &Phys, from: Paddr, to: Paddr, root: Paddr) {
         if from != to {
             let k = kernel();
+            let me = percpu();
             let area = |t: Paddr| phys.ptr(t + kernel_core::thread::FPU_OFFSET as u64);
-            // Vector state, as on x86: a thread that entered by SVC keeps only
-            // its control and status words (a system call clobbers the vector
-            // registers, as a call does) and finds them cleared; an interrupted
-            // or faulted thread gets a full save and restore.
+            // Lazy FPU/NEON via `CPACR_EL1.FPEN`: only save if `from` actually
+            // used FP/SIMD during its slice, and defer clearing/loading `to`'s
+            // registers until `to` first touches FP/SIMD (`EC = 0x07` trap).
+            // Zero SIMD instructions execute on pure IPC / syscall switches.
             //
-            // SAFETY: `from` and `to` are live Thread objects of 4 KiB, whose
-            // area from FPU_OFFSET has room for the 512 bytes of q0..q31.
+            // SAFETY: `from` and `to` are live 4 KiB Thread objects.
             unsafe {
-                if from != 0 {
+                if from != 0 && me.fpu_active.get() {
                     let regs = k.regs(from);
                     if regs[cpu::REG_BY_SVC].get() == 0 {
                         cpu::silica_simd_save(area(from));
                     }
                     regs[cpu::REG_FPCTL].set(cpu::silica_fp_control());
+                    me.fpu_active.set(false);
+                    cpu::fpu_trap_el0();
                 }
                 let to_regs = k.regs(to);
-                if to_regs[cpu::REG_BY_SVC].get() != 0 {
-                    cpu::silica_simd_clear();
-                } else {
-                    cpu::silica_simd_load(area(to));
+                me.fpu_need_clear.set(to_regs[cpu::REG_BY_SVC].get() != 0);
+                if PAUTH_ENABLED.load(Ordering::Relaxed) {
+                    let keys = *phys.ptr(to + PAUTH_KEY_OFFSET).cast::<[u64; 8]>();
+                    cpu::load_pauth_keys(&keys);
                 }
-                cpu::silica_fp_set_control(to_regs[cpu::REG_FPCTL].get());
-                percpu().regs.set(to_regs.as_ptr() as u64);
+                me.regs.set(to_regs.as_ptr() as u64);
             }
         }
         let want = if root == 0 { self.empty_root.get() } else { root };
@@ -1323,6 +1393,27 @@ extern "C" fn user_trap(kind: u64) {
         k.syscall();
         return;
     }
+    if class == 0x07 {
+        // Lazy FPU/NEON activation: current thread touched FP/SIMD while
+        // `CPACR_EL1.FPEN` trapped EL0. Enable EL0 access, clear or restore
+        // this thread's own state, and re-execute the instruction seamlessly.
+        let cur = k.current();
+        if cur != 0 {
+            let me = percpu();
+            cpu::fpu_enable_el0();
+            // SAFETY: `cur` is a live 4 KiB Thread object; EL0 FP/SIMD is enabled.
+            unsafe {
+                if me.fpu_need_clear.replace(false) {
+                    cpu::silica_simd_clear();
+                } else {
+                    cpu::silica_simd_load(k.phys.ptr(cur + kernel_core::thread::FPU_OFFSET as u64));
+                }
+                cpu::silica_fp_set_control(k.regs(cur)[cpu::REG_FPCTL].get());
+            }
+            me.fpu_active.set(true);
+            return;
+        }
+    }
     match class {
         // Instruction abort (0x20) or data abort (0x24) from EL0. Fault
         // status 0x0C-0x0F is a permission fault: something is mapped.
@@ -1379,6 +1470,22 @@ fn irq(locked: bool) {
                     loop {
                         // SAFETY: masking interrupts and waiting change nothing else.
                         unsafe { asm!("msr daifset, #0xf", "wfe", options(nomem, nostack)) }
+                    }
+                }
+            }
+            id if smmuv3::is_event_irq(id) => {
+                gic::end(id);
+                let refused = smmuv3::fault(&k.phys);
+                if refused.n != 0 {
+                    let space_of = |sid| smmuv3::space_of(&k.phys, sid);
+                    if locked {
+                        k.device_faults(&refused.sids[..refused.n], space_of);
+                    } else {
+                        percpu().mode.enter_kernel();
+                        k.enter();
+                        k.device_faults(&refused.sids[..refused.n], space_of);
+                        percpu().mode.idle();
+                        k.leave();
                     }
                 }
             }
@@ -1531,13 +1638,16 @@ extern "C" fn kmain(info: u64) -> ! {
     }
     decide_isolation();
     // Message-signalled interrupts, through the ITS when there is one.
-    let its_ok = m.its != 0
-        && map_device_range(m.its, 0x2_0000)
-            .is_some_and(|its| its::init(its, m.its, cpus, table, acpi_table(bi.rsdp, b"IORT"), |p| PHYS_MAP_BASE + p));
+    let iort = acpi_table(bi.rsdp, b"IORT");
+    let its_ok =
+        m.its != 0 && map_device_range(m.its, 0x2_0000).is_some_and(|its| its::init(its, m.its, cpus, table, iort, |p| PHYS_MAP_BASE + p));
     if m.its != 0 && !its_ok {
         let _ = write!(Out, "kernel: the GIC's ITS cannot be used; devices have no message interrupts\r\n");
     }
     its::enable_processor(0, gicr, gicr_phys);
+    if cmdline.get("iommu") != Some(b"off") {
+        smmuv3::init(iort, &k.phys, table, map_device_range);
+    }
     let regions = table.as_slice();
 
     // Time: the generic timer's counter.
@@ -1601,6 +1711,33 @@ extern "C" fn kmain(info: u64) -> ! {
     // before the root task is told how many there are.
     let cpus = if cpus > 1 { smp::launch(cpus) } else { 1 };
     k.set_cpu_count(cpus);
+    // Compute sanitized lowest-common-denominator AArch64 ISA feature block
+    // across all online CPUs (handling big.LITTLE asymmetry safely).
+    let mut cpu_features = kernel_core::arm::sanitize_id_regs([
+        BOOT_CPU.id_regs[0].load(Ordering::Acquire),
+        BOOT_CPU.id_regs[1].load(Ordering::Acquire),
+        BOOT_CPU.id_regs[2].load(Ordering::Acquire),
+        BOOT_CPU.id_regs[3].load(Ordering::Acquire),
+    ]);
+    for i in 1..cpus {
+        if let Some(p) = cpu::percpu_of(i) {
+            let raw = [
+                p.id_regs[0].load(Ordering::Acquire),
+                p.id_regs[1].load(Ordering::Acquire),
+                p.id_regs[2].load(Ordering::Acquire),
+                p.id_regs[3].load(Ordering::Acquire),
+            ];
+            cpu_features = kernel_core::arm::intersect_id_regs(cpu_features, raw);
+        }
+    }
+    PAUTH_SEED[0].store(u64::from_le_bytes(bi.entropy[0..8].try_into().unwrap()), Ordering::Relaxed);
+    PAUTH_SEED[1].store(u64::from_le_bytes(bi.entropy[8..16].try_into().unwrap()), Ordering::Relaxed);
+    if (cpu_features[1] & 0xFF0) != 0 {
+        PAUTH_ENABLED.store(true, Ordering::Release);
+    }
+    if (cpu_features[3] & 0xF) != 0 {
+        BTI_ENABLED.store(true, Ordering::Release);
+    }
     let mut cpu_llc = [0u16; silica_abi::root::MAX_CPUS];
     let mut cpu_smt_sibling = [silica_abi::root::SMT_NONE; silica_abi::root::MAX_CPUS];
     let mut cpu_numa = [0u8; silica_abi::root::MAX_CPUS];
@@ -1630,6 +1767,7 @@ extern "C" fn kmain(info: u64) -> ! {
         cpu_numa: &cpu_numa[..cpus],
         cpu_kind: &cpu_kind[..cpus],
         numa_ranges: &numa_ranges[..numa_range_n],
+        cpu_features,
         last_panic,
     };
     if let Err(e) = k.boot_root(&spec) {

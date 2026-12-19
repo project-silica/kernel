@@ -26,8 +26,12 @@ panic = "abort"
 debug = "line-tables-only"
 # Arithmetic that overflows stops the kernel instead of wrapping silently.
 overflow-checks = true
-# Speed first: at this level the kernel is about 60 KB of a 256 KB budget,
-# and "s" cost 10% on the IPC path (rep movs for small copies, loops kept).
-opt-level = 3
+# Speed first on hot paths while keeping cold/boot code within the 256 KB
+# kernel text+rodata budget ("s" cost 10% on the IPC path; 2 keeps full
+# hot-path speed while avoiding O3's aggressive unrolling of cold loops).
+opt-level = 2
 lto = true
 codegen-units = 1
+
+[profile.release.package.silica-formats]
+opt-level = "s"
