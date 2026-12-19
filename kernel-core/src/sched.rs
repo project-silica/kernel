@@ -186,6 +186,9 @@ pub struct SchedCtx {
     pub(crate) global_at: Cell<u64>,
     /// The threads bound to it, linked through `Thread::sc_next`.
     pub(crate) threads: Cell<Paddr>,
+    /// Threads currently inheriting this context via `Thread::eff_sc`, linked
+    /// through `Thread::boost_{prev,next}` under `Kernel::boost_lock`.
+    pub(crate) boost_head: Cell<Paddr>,
     /// Next object on `Kernel::reap` while draining bound threads.
     pub(crate) reap_next: Cell<Paddr>,
     /// Multi-CPU fair affinity bitmask for CPUs 0..63 (0: single-CPU pinned to
@@ -284,6 +287,55 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
+    /// Link thread `t` onto `src_sc`'s boosted-thread list (`eff_sc = src_sc`),
+    /// replacing any previous `eff_sc`. Protected by leaf lock `boost_lock`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn set_eff_sc(&self, t: Paddr, src_sc: Paddr) {
+        self.boost_lock.lock();
+        self.unlink_eff_sc_locked(t);
+        let th = self.thread(t);
+        let sc = self.sched(src_sc);
+        let head = sc.boost_head.get();
+        th.eff_sc.set(src_sc);
+        th.boost_prev.set(0);
+        th.boost_next.set(head);
+        if head != 0 {
+            self.thread(head).boost_prev.set(t);
+        }
+        sc.boost_head.set(t);
+        self.boost_lock.unlock();
+    }
+
+    /// Remove thread `t` from its inherited `SchedCtx`'s boosted list and clear `eff_sc`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unlink_eff_sc(&self, t: Paddr) {
+        self.boost_lock.lock();
+        self.unlink_eff_sc_locked(t);
+        self.boost_lock.unlock();
+    }
+
+    fn unlink_eff_sc_locked(&self, t: Paddr) {
+        let th = self.thread(t);
+        let s = th.eff_sc.get();
+        if s == 0 {
+            return;
+        }
+        let (p, n) = (th.boost_prev.get(), th.boost_next.get());
+        if p != 0 {
+            self.thread(p).boost_next.set(n);
+        } else {
+            self.sched(s).boost_head.set(n);
+        }
+        if n != 0 {
+            self.thread(n).boost_prev.set(p);
+        }
+        th.eff_sc.set(0);
+        th.boost_prev.set(0);
+        th.boost_next.set(0);
+    }
+
     /// Propagate urgency from `caller` to `server` (and along any synchronous
     /// reply chain up to depth 8) so a deadline or higher-weight caller never
     /// suffers unbounded priority inversion behind lower-priority fair work.
@@ -312,7 +364,7 @@ impl<H: Hal> Kernel<H> {
             if queued {
                 self.dequeue(home, server);
             }
-            st.eff_sc.set(src_sc);
+            self.set_eff_sc(server, src_sc);
             if queued {
                 let preempts = self.preempts(home, server);
                 self.enqueue_at(home, server, preempts);
@@ -353,7 +405,7 @@ impl<H: Hal> Kernel<H> {
         if queued {
             self.dequeue(home, t);
         }
-        th.eff_sc.set(0);
+        self.unlink_eff_sc(t);
         if queued {
             self.enqueue(home, t);
         }
@@ -386,6 +438,28 @@ impl<H: Hal> Kernel<H> {
     }
 
     #[cold]
+    #[inline]
+    fn stealable_inc(&self, cpu_idx: usize, cpu: &Cpu) {
+        let prev = cpu.stealable.get();
+        cpu.stealable.set(prev.wrapping_add(1));
+        if prev == 0 && cpu_idx < 256 {
+            self.stealable_mask[cpu_idx >> 6].fetch_or(1u64 << (cpu_idx & 63), Ordering::Release);
+            self.stealable_cpus.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn stealable_dec(&self, cpu_idx: usize, cpu: &Cpu) {
+        let prev = cpu.stealable.get();
+        debug_assert!(prev > 0);
+        let next = prev.saturating_sub(1);
+        cpu.stealable.set(next);
+        if next == 0 && prev > 0 && cpu_idx < 256 {
+            self.stealable_mask[cpu_idx >> 6].fetch_and(!(1u64 << (cpu_idx & 63)), Ordering::Relaxed);
+            self.stealable_cpus.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
     #[inline(never)]
     fn enqueue_special(&self, cpu: &Cpu, t: Paddr, s: Paddr, first: bool) {
         let th = self.thread(t);
@@ -404,13 +478,20 @@ impl<H: Hal> Kernel<H> {
         }
         crate::order::insert(&Shares(self, cpu), t | 1, first);
         if sc.is_multi_cpu() && th.eff_sc.get() == 0 {
-            cpu.stealable.fetch_add(1, Ordering::Relaxed);
+            let home = th.cpu.get() as usize;
+            self.stealable_inc(home, cpu);
             if cpu.cur.get() != 0 {
-                let wake = self.idle_mask.load(Ordering::Relaxed) & sc.cpu_mask.get();
-                if wake != 0 {
-                    let target = wake.trailing_zeros() as usize;
-                    if target < self.ncpu() && target != th.cpu.get() as usize {
+                let mut mask = sc.cpu_mask.get();
+                if home < 64 {
+                    mask &= !(1u64 << home);
+                }
+                let ncpu = self.ncpu();
+                while mask != 0 {
+                    let target = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if target < ncpu && self.cpus.get(target).idle.load(Ordering::Relaxed) {
                         self.hal.kick(target, false);
+                        break;
                     }
                 }
             }
@@ -433,7 +514,7 @@ impl<H: Hal> Kernel<H> {
             }
             crate::order::push_last(&Shares(self, cpu), t | 1);
             if sc.is_multi_cpu() && th.eff_sc.get() == 0 {
-                cpu.stealable.fetch_add(1, Ordering::Relaxed);
+                self.stealable_inc(th.cpu.get() as usize, cpu);
             }
             return;
         }
@@ -510,7 +591,7 @@ impl<H: Hal> Kernel<H> {
         if sc.is_multi_cpu() || th.eff_sc.get() != 0 {
             crate::order::remove(&Shares(self, cpu), t | 1);
             if sc.is_multi_cpu() && th.eff_sc.get() == 0 {
-                cpu.stealable.fetch_sub(1, Ordering::Relaxed);
+                self.stealable_dec(th.cpu.get() as usize, cpu);
             }
             return;
         }
@@ -621,7 +702,11 @@ impl<H: Hal> Kernel<H> {
         let th = self.thread(a);
         let s = self.active_sc(a);
         let sc = self.sched(s);
-        sc.consumed.fetch_add(ran, Ordering::Relaxed);
+        if sc.is_multi_cpu() {
+            sc.consumed.fetch_add(ran, Ordering::Relaxed);
+        } else {
+            sc.consumed.store(sc.consumed.load(Ordering::Relaxed).wrapping_add(ran), Ordering::Relaxed);
+        }
         if sc.class.get() == SCHED_DEADLINE {
             sc.remaining.set(sc.remaining.get().saturating_sub(ran));
             return;
@@ -738,7 +823,7 @@ impl<H: Hal> Kernel<H> {
             let t = crate::order::pop(&Shares(self, cpu)) & !1;
             let th = self.thread(t);
             if th.eff_sc.get() == 0 && self.sched(th.sc.get()).is_multi_cpu() {
-                cpu.stealable.fetch_sub(1, Ordering::Relaxed);
+                self.stealable_dec(th.cpu.get() as usize, cpu);
             }
             return t;
         }
@@ -794,72 +879,75 @@ impl<H: Hal> Kernel<H> {
         let ncpu = self.ncpu();
         let isolating = self.isolating.load(Ordering::Relaxed);
         for tier in 0..3u8 {
-            for v in 0..ncpu {
-                if v == me_idx {
-                    continue;
-                }
-                let victim = self.cpus.get(v);
-                if victim.stealable.load(Ordering::Relaxed) == 0 {
-                    continue;
-                }
-                let same_llc = victim.llc_id.get() == my_llc;
-                let same_numa = victim.numa_node.get() == my_numa;
-                let in_tier = match tier {
-                    0 => same_llc,
-                    1 => !same_llc && same_numa,
-                    _ => !same_llc && !same_numa,
-                };
-                if !in_tier {
-                    continue;
-                }
-                self.go_pair(v);
-                // Re-check local queues after potentially dropping our lock in go_pair.
-                let cur = me.cur.get();
-                let cur_runnable = cur != 0 && self.thread(cur).state.get() == RUNNABLE;
-                if cur_runnable || me.dl_first.get() != 0 || me.fq_first.get() != 0 || me.direct.get() != 0 {
-                    self.leave_pair();
-                    return 0;
-                }
-                let victim = self.cpus.get(v);
-                let shares = Shares(self, victim);
-                let mut node = victim.fq_first.get();
-                let mut stolen = 0;
-                while node != 0 {
-                    let next_node = crate::order::next(&shares, node);
-                    if node & 1 != 0 {
-                        let t = node & !1;
-                        let th = self.thread(t);
-                        let sc = self.sched(th.sc.get());
-                        if t != victim.cur.get()
-                            && t != victim.loaded.get()
-                            && t != victim.direct.get()
-                            && t != victim.account.get()
-                            && th.eff_sc.get() == 0
-                            && sc.allows_cpu(me_idx)
-                            && (!isolating || !self.smt_blocked_for(me, t))
-                        {
-                            crate::order::remove(&shares, node);
-                            victim.stealable.fetch_sub(1, Ordering::Relaxed);
-                            let dl = th.deadline.get();
-                            if dl != 0 {
-                                self.timer_remove(t);
-                                victim.dirty.set(true);
-                            }
-                            th.cpu.set(me_idx as u64);
-                            if dl != 0 {
-                                self.timer_insert(t, dl);
-                            }
-                            self.place(me, t);
-                            let _ = now;
-                            stolen = t;
-                            break;
-                        }
+            for (word_idx, word_atom) in self.stealable_mask.iter().enumerate() {
+                let mut mask = word_atom.load(Ordering::Acquire);
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let v = (word_idx << 6) | bit;
+                    if v >= ncpu || v == me_idx {
+                        continue;
                     }
-                    node = next_node;
-                }
-                self.leave_pair();
-                if stolen != 0 {
-                    return stolen;
+                    let victim = self.cpus.get(v);
+                    let same_llc = victim.llc_id.get() == my_llc;
+                    let same_numa = victim.numa_node.get() == my_numa;
+                    let in_tier = match tier {
+                        0 => same_llc,
+                        1 => !same_llc && same_numa,
+                        _ => !same_llc && !same_numa,
+                    };
+                    if !in_tier {
+                        continue;
+                    }
+                    self.go_pair(v);
+                    // Re-check local queues after potentially dropping our lock in go_pair.
+                    let cur = me.cur.get();
+                    let cur_runnable = cur != 0 && self.thread(cur).state.get() == RUNNABLE;
+                    if cur_runnable || me.dl_first.get() != 0 || me.fq_first.get() != 0 || me.direct.get() != 0 {
+                        self.leave_pair();
+                        return 0;
+                    }
+                    let victim = self.cpus.get(v);
+                    let shares = Shares(self, victim);
+                    let mut node = victim.fq_first.get();
+                    let mut stolen = 0;
+                    while node != 0 {
+                        let next_node = crate::order::next(&shares, node);
+                        if node & 1 != 0 {
+                            let t = node & !1;
+                            let th = self.thread(t);
+                            let sc = self.sched(th.sc.get());
+                            if t != victim.cur.get()
+                                && t != victim.loaded.get()
+                                && t != victim.direct.get()
+                                && t != victim.account.get()
+                                && th.eff_sc.get() == 0
+                                && sc.allows_cpu(me_idx)
+                                && (!isolating || !self.smt_blocked_for(me, t))
+                            {
+                                crate::order::remove(&shares, node);
+                                self.stealable_dec(v, victim);
+                                let dl = th.deadline.get();
+                                if dl != 0 {
+                                    self.timer_remove(t);
+                                    victim.dirty.set(true);
+                                }
+                                th.cpu.set(me_idx as u64);
+                                if dl != 0 {
+                                    self.timer_insert(t, dl);
+                                }
+                                self.place(me, t);
+                                let _ = now;
+                                stolen = t;
+                                break;
+                            }
+                        }
+                        node = next_node;
+                    }
+                    self.leave_pair();
+                    if stolen != 0 {
+                        return stolen;
+                    }
                 }
             }
         }
@@ -1123,7 +1211,9 @@ impl<H: Hal> Kernel<H> {
             }
             queued
         };
-        th.eff_sc.set(0);
+        if th.eff_sc.get() != 0 {
+            self.unlink_eff_sc(t);
+        }
         let floor = |s: Paddr| if s != 0 && self.sched(s).class.get() == SCHED_FAIR { self.sched(s).share.min_vr.get() } else { 0 };
         let (from, onto) = (floor(was), floor(s));
         self.sched_unlink(t);
@@ -1176,17 +1266,28 @@ impl<H: Hal> Kernel<H> {
     /// is given back. The caller holds every lock.
     pub(crate) fn finalise_sched(&self, s: Paddr) {
         let sc = self.sched(s);
-        if sc.threads.get() != 0 {
+        if sc.threads.get() != 0 || sc.boost_head.get() != 0 {
             sc.reap_next.set(self.reap.replace(s | 4));
         } else {
             self.release_reservation(sc);
         }
     }
 
-    /// Resumable drain of a destroyed scheduling context's bound threads,
-    /// releasing its deadline reservation once every thread has been unlinked.
+    /// Resumable drain of a destroyed scheduling context's bound and boosted
+    /// threads, releasing its deadline reservation once every thread is unlinked.
     pub(crate) fn drain_sched(&self, s: Paddr, steps: &mut u64) -> bool {
         let sc = self.sched(s);
+        loop {
+            let bt = sc.boost_head.get();
+            if bt == 0 {
+                break;
+            }
+            self.clear_boost_slow(bt);
+            *steps += 1;
+            if steps.is_multiple_of(crate::cap::REAP_STEP) && self.must_pause() {
+                return false;
+            }
+        }
         loop {
             let t = sc.threads.get();
             if t == 0 {

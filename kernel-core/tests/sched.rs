@@ -302,3 +302,70 @@ fn the_idle_watch_learns_how_long_to_watch() {
     }
     assert_eq!(w.length(), 0);
 }
+
+#[test]
+fn thread_control_pi_donate_preempts_medium_and_clears_on_destroy() {
+    let (m, ut) = machine();
+    // Low-weight lock holder, medium-weight spinner, and deadline waiter.
+    let low_sc = FREE;
+    let med_sc = FREE + 1;
+    let dl_sc = FREE + 2;
+    let low_t = FREE + 3;
+    let med_t = FREE + 4;
+    let dl_t = FREE + 5;
+    m.retype(ut, T::SchedContext, 0, low_sc, 3);
+    m.ok(S::SchedConfigure, [low_sc, SCHED_FAIR, 10, 0, 0, SLOT_SCHED]);
+    m.ok(S::SchedConfigure, [med_sc, SCHED_FAIR, 1000, 0, 0, SLOT_SCHED]);
+    m.ok(S::SchedConfigure, [dl_sc, SCHED_DEADLINE, 2 * MS, 10 * MS, 0, SLOT_SCHED]);
+    let low = m.spawn(ut, low_t);
+    let med = m.spawn(ut, med_t);
+    let dl = m.spawn(ut, dl_t);
+    m.ok(S::ThreadControl, [low_t, 2, low_sc, 0, 0, 0]);
+    m.ok(S::ThreadControl, [med_t, 2, med_sc, 0, 0, 0]);
+    m.ok(S::ThreadControl, [dl_t, 2, dl_sc, 0, 0, 0]);
+    // Suspend root via `dl` (since `dl` now preempts fair `root`), donate
+    // deadline urgency from `dl` to `low`, then suspend `dl` (simulating futex wait):
+    // `low` must immediately outrun `med` while boosted!
+    let r = m.sys_as(dl, S::ThreadControl, [SLOT_THREAD, 0, 0, 0, 0, 0]);
+    assert_eq!(r.status, 0);
+    let r = m.sys_as(dl, S::ThreadControl, [low_t, 3, 0, 0, 0, 0]);
+    assert_eq!(r.status, 0);
+    let r = m.sys_as(dl, S::ThreadControl, [dl_t, 0, 0, 0, 0, 0]);
+    assert_eq!(r.status, 0);
+
+    let until = m.k.hal.now.get() + MS;
+    let ran = run(&m, until);
+    assert!(
+        ran.get(&low).copied().unwrap_or(0) > ran.get(&med).copied().unwrap_or(0),
+        "boosted low thread ({:?}) must outrun medium thread ({:?})",
+        ran.get(&low),
+        ran.get(&med)
+    );
+    m.k.check_runqueues().unwrap();
+
+    // Clearing the boost from `low` itself restores `med`'s dominance over `low`.
+    let r = m.sys_as(low, S::ThreadControl, [low_t, 4, 0, 0, 0, 0]);
+    assert_eq!(r.status, 0);
+    let until2 = m.k.hal.now.get() + 20 * MS;
+    let ran2 = run(&m, until2);
+    assert!(
+        ran2.get(&med).copied().unwrap_or(0) > ran2.get(&low).copied().unwrap_or(0) * 5,
+        "after clear_boost, medium ({:?}) must dominate low ({:?})",
+        ran2.get(&med),
+        ran2.get(&low)
+    );
+    m.k.check_runqueues().unwrap();
+
+    // Re-boost `low` from `dl_sc` and delete `dl_sc`: `drain_sched` must unlink
+    // `low`'s inherited `eff_sc` with no dangling reference or queue corruption.
+    let r = m.sys_as(med, S::ThreadControl, [dl_t, 1, 0, 0, 0, 0]);
+    assert_eq!(r.status, 0);
+    let r2 = m.sys_as(dl, S::ThreadControl, [low_t, 3, 0, 0, 0, 0]);
+    assert_eq!(r2.status, 0);
+    let r = m.sys_as(dl, S::CapDelete, [dl_sc, 0, 0, 0, 0, 0]);
+    assert_eq!(r.status, 0);
+    m.k.check_runqueues().unwrap();
+    let until3 = m.k.hal.now.get() + 5 * MS;
+    let _ = run(&m, until3);
+    m.k.check_runqueues().unwrap();
+}

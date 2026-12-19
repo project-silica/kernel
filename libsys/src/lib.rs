@@ -470,6 +470,18 @@ pub fn thread_resume(thread: Cap) -> Result<()> {
     sys(Syscall::ThreadControl, [thread.0, 1, 0, 0, 0, 0]).map(|_| ())
 }
 
+/// Donate the calling thread's scheduling urgency to `thread` (`ThreadControl(3)`,
+/// priority inheritance for contended userspace futexes). Requires `Rights::WRITE`
+/// on `thread` and boosts `thread` only if the caller is strictly more urgent.
+pub fn thread_donate(thread: Cap) -> Result<()> {
+    sys(Syscall::ThreadControl, [thread.0, 3, 0, 0, 0, 0]).map(|_| ())
+}
+
+/// Clear any inherited priority boost on `thread` (`ThreadControl(4)`).
+pub fn thread_clear_boost(thread: Cap) -> Result<()> {
+    sys(Syscall::ThreadControl, [thread.0, 4, 0, 0, 0, 0]).map(|_| ())
+}
+
 /// Read `width` bytes (1, 2 or 4) from an I/O port covered by `ports`.
 pub fn port_in(ports: Cap, port: u16, width: u8) -> Result<u32> {
     sys(Syscall::PortIo, [ports.0, port as u64, width as u64, 0, 0, 0]).map(|r| r[0] as u32)

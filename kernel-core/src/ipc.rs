@@ -993,7 +993,9 @@ impl<H: Hal> Kernel<H> {
         // thread resumes where it faulted, a caller gets the message.
         self.unpend(c);
         th.caller.set(0);
-        th.eff_sc.set(0);
+        if th.eff_sc.get() != 0 {
+            self.unlink_eff_sc(t);
+        }
         ct.ipc_flags.set(0);
         if !fault {
             self.fast_transfer(a, t, c, 0);

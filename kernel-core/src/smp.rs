@@ -286,8 +286,11 @@ pub struct Cpu {
     /// once when the entry lets go of every lock.
     pub(crate) reload: Cell<bool>,
     /// Number of queued multi-CPU fair threads on this processor eligible for
-    /// idle-pull work stealing (`SchedCtx::cpu_mask != 0`).
-    pub(crate) stealable: core::sync::atomic::AtomicU32,
+    /// idle-pull work stealing (`SchedCtx::cpu_mask != 0`). Protected by `lock`.
+    pub(crate) stealable: Cell<u32>,
+    /// True while this processor is idling in `wait_idle`: kept on this CPU's
+    /// own cache line so entering/leaving idle causes zero cross-core traffic.
+    pub(crate) idle: core::sync::atomic::AtomicBool,
     /// Topology metadata populated at boot (`Kernel::set_cpu_topology`).
     pub(crate) llc_id: Cell<u16>,
     pub(crate) smt_sibling: Cell<u16>,
@@ -361,7 +364,8 @@ impl Cpu {
             flush_lo: Cell::new(0),
             flush_hi: Cell::new(0),
             reload: Cell::new(false),
-            stealable: core::sync::atomic::AtomicU32::new(0),
+            stealable: Cell::new(0),
+            idle: core::sync::atomic::AtomicBool::new(false),
             llc_id: Cell::new(0),
             smt_sibling: Cell::new(silica_abi::root::SMT_NONE),
             numa_node: Cell::new(0),

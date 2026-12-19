@@ -65,10 +65,16 @@ pub struct Kernel<H: Hal> {
     /// Physical address of the read-only kernel log ring (`SLOT_KLOG`), 0 until
     /// `boot_root` creates it.
     pub klog_pa: core::sync::atomic::AtomicU64,
-    /// Bitmask of CPUs `0..64` currently idling in `wait_idle`: checked when
-    /// a multi-CPU fair thread is enqueued on a busy CPU so an idle peer wakes
-    /// immediately to steal it.
-    pub(crate) idle_mask: core::sync::atomic::AtomicU64,
+    /// Number of processors that currently have at least one stealable
+    /// multi-CPU fair thread queued: stays 0 (read-only L1 hit, zero bus
+    /// traffic) whenever no multi-CPU queue has stealable work.
+    pub(crate) stealable_cpus: core::sync::atomic::AtomicU32,
+    /// Per-CPU bitmask (`0..256`) of processors with `stealable > 0`, mutated
+    /// only on 0<->1 transitions of a CPU's stealable count.
+    pub(crate) stealable_mask: [core::sync::atomic::AtomicU64; 4],
+    /// Leaf lock protecting `SchedCtx::boost_head` and `Thread::boost_{prev,next}`
+    /// on cold priority-inheritance boost/clear transitions (never taken on fast paths).
+    pub(crate) boost_lock: crate::lock::Lock,
 }
 
 impl<H: Hal> Kernel<H> {
@@ -95,7 +101,9 @@ impl<H: Hal> Kernel<H> {
             watched: Cell::new(0),
             root_thread: Cell::new(0),
             klog_pa: core::sync::atomic::AtomicU64::new(0),
-            idle_mask: core::sync::atomic::AtomicU64::new(0),
+            stealable_cpus: core::sync::atomic::AtomicU32::new(0),
+            stealable_mask: [const { core::sync::atomic::AtomicU64::new(0) }; 4],
+            boost_lock: crate::lock::Lock::new(),
         }
     }
 
@@ -439,6 +447,7 @@ impl<H: Hal> Kernel<H> {
                 };
                 of_caller.or_else(|| of_queue(crate::ipc::recv_slot(a[0])))
             }
+            Syscall::CapDelete => self.queue_partner(t, a[0], me),
             Syscall::ThreadRegs => self
                 .cslot(t, a[0])
                 .ok()
@@ -1120,6 +1129,14 @@ impl<H: Hal> Kernel<H> {
                         if home != self.hal.cpu() && self.cpus.get(home).cur.get() == th.obj {
                             self.hal.kick(home, false);
                         }
+                        Ok(Exit::Done)
+                    }
+                    3 => {
+                        self.propagate_boost(t, th.obj);
+                        Ok(Exit::Done)
+                    }
+                    4 => {
+                        self.clear_boost(th.obj);
                         Ok(Exit::Done)
                     }
                     _ => Err(Error::BadArg),
