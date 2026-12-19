@@ -7,6 +7,7 @@
 //! TSC-deadline timer; where the platform does not offer it (QEMU's own
 //! APIC emulation) the local APIC's one-shot counter is used instead.
 
+mod amd_vi;
 mod cpu;
 mod fbcon;
 #[cfg(feature = "harness")]
@@ -48,6 +49,8 @@ const REG_BY_SYSCALL: usize = 20;
 /// MXCSR (low half) and the x87 control word of a thread switched out
 /// inside a system call.
 const REG_FPCTL: usize = 21;
+/// Saved PKRU protection-key rights register for threads switched out via syscall (`CR4.PKE`).
+const REG_PKRU: usize = 22;
 
 pub(super) const PTE_P: u64 = 1;
 pub(super) const PTE_W: u64 = 2;
@@ -109,11 +112,16 @@ pub struct X86 {
     xcr0: Cell<u64>,
     /// XGETBV with ECX = 1 reports which state components are in use.
     xgetbv1: Cell<bool>,
+    /// Packed fast-path mode bits: bit 0 = `vzeroall_ok` (`xcr0 == 0b111 && xgetbv1`),
+    /// bit 1 = `pke_active` (lazily enabled on first PKEY map or user RDPKRU/WRPKRU).
+    fpu_mode: core::sync::atomic::AtomicU8,
     fsgsbase: Cell<bool>,
     /// The processors have process-context identifiers.
     pcid: Cell<bool>,
     /// CPUID 0x8000_0001 EDX bit 26: 1 GiB leaf mappings supported.
     pdpe1gb: Cell<bool>,
+    /// Hardware supports CR4.PKE + XCR0[9] (PKRU) fitting inside Thread FPU state.
+    pke: Cell<bool>,
     /// Bits: 1 enhanced IBRS on, 2 BHI_DIS_S on, 4 VERW on exit, 8 no
     /// enhanced IBRS (indirect branches unprotected), 16 Meltdown-affected.
     mitigations: Cell<u8>,
@@ -146,9 +154,11 @@ static KERNEL: Global = Global(Kernel::new(
         xsave_size: Cell::new(512),
         xcr0: Cell::new(0),
         xgetbv1: Cell::new(false),
+        fpu_mode: core::sync::atomic::AtomicU8::new(0),
         fsgsbase: Cell::new(false),
         pcid: Cell::new(false),
         pdpe1gb: Cell::new(false),
+        pke: Cell::new(false),
         mitigations: Cell::new(0),
         spec_ctrl: Cell::new(false),
         ibpb: Cell::new(false),
@@ -213,8 +223,6 @@ impl Hal for X86 {
 
     #[cold]
     #[inline(never)]
-    #[cold]
-    #[inline(never)]
     fn flush_thread_state(&self, phys: &Phys, thread: Paddr) {
         let regs = kernel().regs(thread);
         let area = phys.ptr(thread + FPU_OFFSET as u64);
@@ -244,6 +252,18 @@ impl Hal for X86 {
 
     fn has_1g(&self) -> bool {
         self.pdpe1gb.get()
+    }
+    fn has_pke(&self) -> bool {
+        self.pke.get()
+    }
+    fn enable_pke(&self) {
+        self.activate_pke();
+    }
+    fn pte_with_attrs(pte: u64, pkey: u8, _guarded: bool) -> u64 {
+        (pte & !(0xFu64 << 59)) | (((pkey as u64) & 0xF) << 59)
+    }
+    fn pte_attrs(pte: u64) -> (u8, bool) {
+        (((pte >> 59) & 0xF) as u8, false)
     }
 
     fn pte_table(table: Paddr) -> u64 {
@@ -320,13 +340,15 @@ impl Hal for X86 {
         pte & PTE_ADDR
     }
 
-    fn io_pte_table(table: Paddr) -> u64 {
-        table | PTE_P | PTE_W
+    fn io_pte_table(&self, table: Paddr, child_level: u8) -> u64 {
+        if iommu::is_amd_vi() { amd_vi::io_pte_table(table, child_level) } else { table | PTE_P | PTE_W }
     }
-    fn io_pte_leaf(frame: Paddr, rights: Rights, level: u8) -> u64 {
-        // Read and write as a processor's present and writable bits; the
-        // IOMMU ignores or defines nothing else that is set here.
-        frame | PTE_P | if rights.has(Rights::WRITE) { PTE_W } else { 0 } | if level == 1 { PTE_PS } else { 0 }
+    fn io_pte_leaf(&self, frame: Paddr, rights: Rights, level: u8) -> u64 {
+        if iommu::is_amd_vi() {
+            amd_vi::io_pte_leaf(frame, rights)
+        } else {
+            frame | PTE_P | if rights.has(Rights::WRITE) { PTE_W } else { 0 } | if level == 1 { PTE_PS } else { 0 }
+        }
     }
     fn io_top(&self) -> u64 {
         iommu::top()
@@ -340,11 +362,17 @@ impl Hal for X86 {
     fn io_flush(&self, phys: &Phys, root: Paddr) {
         iommu::flush(phys, root);
     }
+    fn io_flush_range(&self, phys: &Phys, root: Paddr, vaddr: u64, bits: u8) {
+        iommu::flush_range(phys, root, vaddr, bits);
+    }
     fn io_clean(&self, phys: &Phys, pa: Paddr, len: usize) {
         iommu::clean(phys, pa, len);
     }
     fn io_mapped(&self, phys: &Phys, root: Paddr) {
         iommu::mapped(phys, root);
+    }
+    fn io_mapped_range(&self, phys: &Phys, root: Paddr, vaddr: u64, bits: u8) {
+        iommu::mapped_range(phys, root, vaddr, bits);
     }
     fn io_release(&self, phys: &Phys, root: Paddr) {
         iommu::release(phys, root);
@@ -449,7 +477,6 @@ impl Hal for X86 {
         // user-written `FS_BASE`/`GS_BASE` with the stale frame value (0 on a
         // thread that has not switched out yet). Only `CR3` needs reloading.
         if from != to {
-            let kind = self.xsave_kind.get();
             let to_regs = kernel().regs(to);
             // The writes below cannot fault: a frame's FS and GS bases are only
             // ever what this function read from the processor or the zero
@@ -479,13 +506,13 @@ impl Hal for X86 {
                 // own loaded only where they differ, and they rarely do.
                 let mut hw = [0u32; 2];
                 asm!("stmxcsr [{p}]", "fnstcw [{p} + 4]", p = in(reg) hw.as_mut_ptr(), options(nostack));
-                if from != 0 {
-                    let regs = kernel().regs(from);
+                let from_regs = if from != 0 { Some(kernel().regs(from)) } else { None };
+                if let Some(regs) = from_regs {
                     if regs[REG_BY_SYSCALL].get() != 0 {
                         regs[REG_FPCTL].set(hw[0] as u64 | (hw[1] as u64) << 32);
                     } else {
                         let area = phys.ptr(from + FPU_OFFSET as u64);
-                        match kind {
+                        match self.xsave_kind.get() {
                             2 => asm!("xsaves64 [{}]", in(reg) area, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)),
                             1 => asm!("xsaveopt64 [{}]", in(reg) area, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)),
                             _ => asm!("xsave64 [{}]", in(reg) area, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack)),
@@ -495,14 +522,8 @@ impl Hal for X86 {
                 if to_regs[REG_BY_SYSCALL].get() != 0 {
                     let ctl = to_regs[REG_FPCTL].get();
                     let ctl = [ctl as u32, (ctl >> 32) as u32];
-                    if self.xcr0.get() != 0b111 || !self.xgetbv1.get() {
-                        // Other than exactly x87, SSE and AVX is enabled (more,
-                        // or no AVX, without which VZEROALL is undefined), or
-                        // the processor cannot say what is in use: restore the
-                        // initial image.
-                        self.restore(INIT_STATE.0.get().cast());
-                        hw = [MXCSR_DEFAULT, FCW_DEFAULT];
-                    } else {
+                    let mode = self.fpu_mode.load(core::sync::atomic::Ordering::Relaxed);
+                    if mode == 1 {
                         // VZEROALL clears every SSE and AVX register (MXCSR is
                         // kept). x87 is reset only when XINUSE says it holds
                         // anything, and FNINIT sets its control word to the default.
@@ -514,6 +535,11 @@ impl Hal for X86 {
                         if x87 != 0 {
                             hw[1] = FCW_DEFAULT;
                         }
+                    } else if mode == 0 {
+                        self.restore(INIT_STATE.0.get().cast());
+                        hw = [MXCSR_DEFAULT, FCW_DEFAULT];
+                    } else {
+                        hw = self.switch_fpu_pke_slow(from_regs, to_regs, mode, hw);
                     }
                     if ctl[0] != hw[0] {
                         asm!("ldmxcsr [{p}]", p = in(reg) ctl.as_ptr(), options(nostack));
@@ -522,6 +548,9 @@ impl Hal for X86 {
                         asm!("fldcw [{p} + 4]", p = in(reg) ctl.as_ptr(), options(nostack));
                     }
                 } else {
+                    if self.fpu_mode.load(core::sync::atomic::Ordering::Relaxed) & 2 != 0 {
+                        self.save_pkru_slow(from_regs);
+                    }
                     self.restore(phys.ptr(to + FPU_OFFSET as u64));
                 }
                 let (old_fs, old_gs): (u64, u64);
@@ -539,8 +568,7 @@ impl Hal for X86 {
                     wrmsr(MSR_FS_BASE, fs);
                     wrmsr(MSR_KERNEL_GS_BASE, gs);
                 }
-                if from != 0 {
-                    let regs = kernel().regs(from);
+                if let Some(regs) = from_regs {
                     regs[REG_FS_BASE].set(old_fs);
                     regs[REG_GS_BASE].set(old_gs);
                 }
@@ -1024,6 +1052,8 @@ fn power() -> Option<Power> {
 }
 
 /// Read the FADT and the DSDT's `\_S5` (boot processor, once).
+#[cold]
+#[inline(never)]
 fn init_power(bi: &BootInfo, phys: &Phys) {
     let Some(fadt) = acpi_table(bi, phys, b"FACP") else { return };
     let Some(registers) = kernel_core::acpi::power(fadt) else { return };
@@ -1091,6 +1121,119 @@ impl X86 {
         (self.tsc0.get() as u128 + ticks).clamp(1, u64::MAX as u128 - 1) as u64
     }
 
+    /// Enable `CR4.PKE` + `XCR0[9]` on this processor once PKE is activated.
+    #[cold]
+    #[inline(never)]
+    fn enable_pke_local(&self) {
+        if percpu().pke_on.get() || !self.pke.get() {
+            return;
+        }
+        // SAFETY: `self.pke` verified hardware support and XSAVE size at boot.
+        unsafe {
+            let mut cr4: u64;
+            asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+            cr4 |= 1 << 22;
+            asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
+            let xcr0 = self.xcr0.get() | (1 << 9);
+            asm!("xsetbv", in("ecx") 0u32, in("eax") xcr0 as u32, in("edx") 0u32, options(nomem, nostack, preserves_flags));
+            asm!("xor ecx, ecx", "xor edx, edx", "xor eax, eax", "wrpkru", out("eax") _, out("ecx") _, out("edx") _, options(nostack, nomem));
+        }
+        percpu().pke_on.set(true);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn activate_pke(&self) {
+        if !self.pke.get() {
+            return;
+        }
+        let first = (self.fpu_mode.fetch_or(2, core::sync::atomic::Ordering::AcqRel) & 2) == 0;
+        if !percpu().pke_on.get() {
+            self.enable_pke_local();
+        }
+        if first {
+            let me = percpu().index;
+            for i in 0..silica_abi::root::MAX_CPUS {
+                if i != me && cpu::percpu_of(i).is_some() {
+                    self.kick(i, true);
+                }
+            }
+        }
+    }
+
+    /// Combined syscall-resume FPU clear + PKRU switch path (only called once
+    /// PKE has been lazily activated).
+    #[cold]
+    #[inline(never)]
+    unsafe fn switch_fpu_pke_slow(
+        &self,
+        from_regs: Option<&[Cell<u64>; 40]>,
+        to_regs: &[Cell<u64>; 40],
+        mode: u8,
+        mut hw: [u32; 2],
+    ) -> [u32; 2] {
+        if !percpu().pke_on.get() {
+            self.enable_pke_local();
+        }
+        let cur: u32;
+        // SAFETY: `enable_pke_local` enabled CR4.PKE on this CPU.
+        unsafe {
+            asm!("xor ecx, ecx", "rdpkru", out("eax") cur, out("ecx") _, out("edx") _, options(nostack, nomem));
+        }
+        if let Some(regs) = from_regs
+            && regs[REG_BY_SYSCALL].get() != 0
+        {
+            regs[REG_PKRU].set(cur as u64);
+        }
+        let want = to_regs[REG_PKRU].get() as u32;
+        if mode & 1 != 0 {
+            let x87: u32;
+            // SAFETY: AVX + XGETBV(1) verified at boot (`mode & 1 != 0`).
+            unsafe {
+                asm!(
+                    "vzeroall", "mov ecx, 1", "xgetbv", "and eax, 1", "jz 2f", "fninit", "2:",
+                    out("eax") x87, out("ecx") _, out("edx") _, options(nostack, nomem),
+                );
+            }
+            if x87 != 0 {
+                hw[1] = FCW_DEFAULT;
+            }
+            if want != cur {
+                // SAFETY: CR4.PKE is enabled on this CPU.
+                unsafe {
+                    asm!("xor ecx, ecx", "xor edx, edx", "wrpkru", in("eax") want, out("ecx") _, out("edx") _, options(nostack, nomem));
+                }
+            }
+            hw
+        } else {
+            // SAFETY: `INIT_STATE` is a valid aligned XSAVE image initialized at boot.
+            unsafe { self.restore(INIT_STATE.0.get().cast()) };
+            // SAFETY: CR4.PKE is enabled; restore `to`'s PKRU after INIT_STATE.
+            unsafe {
+                asm!("xor ecx, ecx", "xor edx, edx", "wrpkru", in("eax") want, out("ecx") _, out("edx") _, options(nostack, nomem));
+            }
+            [MXCSR_DEFAULT, FCW_DEFAULT]
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn save_pkru_slow(&self, from_regs: Option<&[Cell<u64>; 40]>) {
+        if !percpu().pke_on.get() {
+            self.enable_pke_local();
+        }
+        if let Some(regs) = from_regs
+            && regs[REG_BY_SYSCALL].get() != 0
+        {
+            let cur: u32;
+            // SAFETY: CR4.PKE is enabled on this CPU.
+            unsafe {
+                asm!("xor ecx, ecx", "rdpkru", out("eax") cur, out("ecx") _, out("edx") _, options(nostack, nomem));
+            }
+            regs[REG_PKRU].set(cur as u64);
+        }
+    }
+
     /// Load extended state from a save area.
     ///
     /// # Safety
@@ -1150,6 +1293,18 @@ const WAKE_ADVANCE_MAX_NS: u64 = 50_000;
 const MXCSR_DEFAULT: u32 = 0x1F80;
 const FCW_DEFAULT: u32 = 0x037F;
 
+/// Lazily activate `CR4.PKE` + `XCR0[9]` if user code executed `RDPKRU`/`WRPKRU`
+/// before any non-zero PKEY mapping activated PKE on this CPU.
+pub(super) fn try_enable_pke_on_ud() -> bool {
+    let k = kernel();
+    if k.hal.pke.get() && !percpu().pke_on.get() {
+        k.hal.activate_pke();
+        true
+    } else {
+        false
+    }
+}
+
 /// An interrupt from the local APIC or a device. `locked`: it interrupted
 /// user code and this processor holds its lock; otherwise it interrupted
 /// the idle wait, which looks at everything again when it has the lock.
@@ -1165,7 +1320,11 @@ pub fn irq(vector: u64, locked: bool) {
             percpu().deadline.set(u64::MAX);
             console_tick(k);
         }
-        KICK_VECTOR => {}
+        KICK_VECTOR => {
+            if (k.hal.fpu_mode.load(core::sync::atomic::Ordering::Acquire) & 2 != 0) && !percpu().pke_on.get() {
+                k.hal.enable_pke_local();
+            }
+        }
         iommu::FAULT_VECTOR => {
             let refused = iommu::fault(&k.phys, k.hal.now());
             if refused.n != 0 {
@@ -1581,6 +1740,8 @@ fn require(ok: bool, what: &str) {
 /// Control registers, extended state, the local APIC, mitigations: on
 /// every processor. The boot processor (`first`) also records what the
 /// machine has, for all of them.
+#[cold]
+#[inline(never)]
 pub(super) fn init_processor(first: bool) {
     let k = kernel();
     let f1 = cpuid(1, 0);
@@ -1636,6 +1797,14 @@ pub(super) fn init_processor(first: bool) {
         if f7[2] & 1 << 2 != 0 {
             cr4 |= 1 << 11; // UMIP
         }
+        // Memory Protection Keys (CR4.PKE) and Control-flow Enforcement (CR4.CET)
+        // when supported by hardware. PKE is probed for Thread FPU size fit and
+        // enabled lazily on first non-zero PKEY mapping or user RDPKRU/WRPKRU.
+        let supported = cpuid(0xD, 0)[0] as u64;
+        let can_pke = f7[2] & (1 << 3) != 0 && supported & (1 << 9) != 0;
+        if (f7[2] & (1 << 7) != 0) || (f7[3] & (1 << 20) != 0) {
+            cr4 |= 1 << 23; // CET (CR0.WP is already set; U_CET/S_CET default 0)
+        }
         // Machine checks are taken (CR4.MCE) and every bank reports
         // (`init_mca`): without this a memory error shuts the processor
         // down with nothing said.
@@ -1648,19 +1817,33 @@ pub(super) fn init_processor(first: bool) {
             init_mca(first);
         }
         // x87, SSE, AVX, and AVX-512 when its state fits the Thread object.
-        let supported = cpuid(0xD, 0)[0] as u64;
         let mut xcr0 = supported & 0b111;
         require(xcr0 & 0b111 == 0b111, "SSE and AVX state in XSAVE");
         if supported & 0xE0 == 0xE0 {
             xcr0 |= 0xE0;
         }
+        let mut pke_fits = false;
         loop {
-            asm!("xsetbv", in("ecx") 0u32, in("eax") xcr0 as u32, in("edx") 0u32, options(nomem, nostack, preserves_flags));
+            let probe = if can_pke { xcr0 | (1 << 9) } else { xcr0 };
+            asm!("xsetbv", in("ecx") 0u32, in("eax") probe as u32, in("edx") 0u32, options(nomem, nostack, preserves_flags));
             if cpuid(0xD, 0)[1] as usize <= 4096 - FPU_OFFSET {
+                pke_fits = can_pke;
                 break;
             }
-            require(xcr0 & 0xE0 != 0, "an extended state small enough for a Thread object");
-            xcr0 &= !0xE0;
+            if xcr0 & 0xE0 != 0 {
+                xcr0 &= !0xE0;
+            } else {
+                asm!("xsetbv", in("ecx") 0u32, in("eax") xcr0 as u32, in("edx") 0u32, options(nomem, nostack, preserves_flags));
+                require(cpuid(0xD, 0)[1] as usize <= 4096 - FPU_OFFSET, "an extended state small enough for a Thread object");
+                break;
+            }
+        }
+        if pke_fits {
+            // Keep XCR0[9] clear until lazily activated by `activate_pke`.
+            asm!("xsetbv", in("ecx") 0u32, in("eax") xcr0 as u32, in("edx") 0u32, options(nomem, nostack, preserves_flags));
+        }
+        if first {
+            k.hal.pke.set(pke_fits);
         }
         // The cheapest save the processor has: XSAVES skips components that
         // are in their initial state or unchanged since they were restored.
@@ -1683,13 +1866,25 @@ pub(super) fn init_processor(first: bool) {
             k.hal.xsave_kind.set(kind);
             let xsz = (cpuid(0xD, 0)[1] as usize).clamp(512, silica_abi::THREAD_FPU_BYTES);
             k.hal.xsave_size.set(xsz);
-            k.hal.xgetbv1.set(xs & 1 << 2 != 0);
+            let has_xgetbv1 = xs & 1 << 2 != 0;
+            k.hal.xgetbv1.set(has_xgetbv1);
+            k.hal.fpu_mode.store(u8::from(xcr0 == 0b111 && has_xgetbv1), core::sync::atomic::Ordering::Release);
             // The initial image: default control words, nothing in use.
             let init = INIT_STATE.0.get().cast::<u8>();
             init.cast::<u16>().write(0x037F);
             init.add(24).cast::<u32>().write(MXCSR_DEFAULT);
             if kind == 2 {
                 init.add(520).cast::<u64>().write(1 << 63 | xcr0);
+            }
+        }
+        let feats = kernel_core::x86::cpu_features(cpuid, xcr0 | if pke_fits { 1 << 9 } else { 0 }, pke_fits, (cr4 & (1 << 23)) != 0);
+        if first {
+            for (dst, &v) in X86_CPU_FEATURES.iter().zip(&feats) {
+                dst.store(v, Ordering::Release);
+            }
+        } else {
+            for (dst, &v) in X86_CPU_FEATURES.iter().zip(&feats) {
+                dst.fetch_and(v, Ordering::AcqRel);
             }
         }
         init_mitigations(first);
@@ -1798,6 +1993,8 @@ unsafe fn init_mitigations(first: bool) {
 
 /// Without a TSC-deadline timer: measure the local APIC timer against the
 /// timestamp counter and switch it to one-shot mode.
+#[cold]
+#[inline(never)]
 fn init_oneshot_timer(tsc_hz: u64) {
     if cpuid(1, 0)[2] & 1 << 24 != 0 {
         return;
@@ -1826,6 +2023,8 @@ fn init_oneshot_timer(tsc_hz: u64) {
 }
 
 /// The frequency of the timestamp counter.
+#[cold]
+#[inline(never)]
 fn tsc_frequency(bi: &BootInfo, phys: &Phys) -> u64 {
     // 1. The processor says (Intel: crystal frequency and ratio).
     if cpuid(0, 0)[0] >= 0x15 {
@@ -1947,6 +2146,7 @@ pub extern "C" fn kmain(info: u64) -> ! {
 /// The rest of [`kmain`], once the GS base is set: out of line, so that no
 /// read of the processor's index or slot (constant to the compiler,
 /// `Hal::cpu_slot`) can be placed before `cpu::init`.
+#[cold]
 #[inline(never)]
 fn kmain_on_cpu(entered: u64, bi: BootInfo) -> ! {
     let k = kernel();
@@ -2185,6 +2385,12 @@ fn kmain_on_cpu(entered: u64, bi: BootInfo) -> ! {
         cpu_numa: &cpu_numa[..cpus],
         cpu_kind: &cpu_kind[..cpus],
         numa_ranges: &numa_ranges[..numa_range_n],
+        cpu_features: [
+            X86_CPU_FEATURES[0].load(Ordering::Acquire),
+            X86_CPU_FEATURES[1].load(Ordering::Acquire),
+            X86_CPU_FEATURES[2].load(Ordering::Acquire),
+            X86_CPU_FEATURES[3].load(Ordering::Acquire),
+        ],
         last_panic,
     };
     if let Err(e) = k.boot_root(&spec) {
@@ -2285,6 +2491,8 @@ const MCG_RIPV: u64 = 1;
 
 /// Every machine-check bank reports. On the boot processor, errors left
 /// from before (a previous boot's, the firmware's) are said and cleared.
+#[cold]
+#[inline(never)]
 fn init_mca(first: bool) {
     let cap = rdmsr(MSR_MCG_CAP);
     let banks = (cap & 0xFF) as u32;
@@ -2476,6 +2684,7 @@ fn pm_timer_hz(port: u16) -> Option<u64> {
 }
 
 static HAS_MWAIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static X86_CPU_FEATURES: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
 static MWAIT_DEEP_HINT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 #[cold]

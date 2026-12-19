@@ -44,6 +44,15 @@ pub struct PerCpu {
     pub asid_next: Cell<u64>,
     /// How long this processor watches for work before it halts.
     pub watch: kernel_core::sched::Watch,
+    /// Raw AArch64 ISA ID registers read on this processor during `install`:
+    /// `[ID_AA64ISAR0_EL1, ID_AA64ISAR1_EL1, ID_AA64PFR0_EL1, ID_AA64PFR1_EL1]`.
+    pub id_regs: [AtomicU64; 4],
+    /// Lazy FPU/NEON state on this CPU: true while `CPACR_EL1.FPEN == 0b11`
+    /// (current thread has touched FP/SIMD since its last switch-in).
+    pub fpu_active: Cell<bool>,
+    /// True when the next EL0 FP/SIMD trap must clear `q0..q31` (thread resumed
+    /// from an SVC syscall); false when it must load `area(cur)`.
+    pub fpu_need_clear: Cell<bool>,
 }
 
 impl PerCpu {
@@ -60,6 +69,9 @@ impl PerCpu {
             asid_gen: Cell::new(1),
             asid_next: Cell::new(1),
             watch: kernel_core::sched::Watch::new(),
+            id_regs: [const { AtomicU64::new(0) }; 4],
+            fpu_active: Cell::new(false),
+            fpu_need_clear: Cell::new(true),
         }
     }
 }
@@ -98,8 +110,10 @@ pub unsafe fn install(p: &'static PerCpu) {
     // SAFETY: guaranteed by the caller. CNTKCTL_EL1.EL0VCTEN lets user code
     // read the virtual counter (the monotonic clock without a system call);
     // SCTLR_EL1.SPAN = 0 sets PSTATE.PAN on every exception, so the kernel
-    // cannot touch user memory even by accident; FP and SIMD are not trapped;
-    // user code may maintain the caches for code it writes.
+    // cannot touch user memory even by accident; FP/SIMD starts trapped for EL0
+    // (`CPACR_EL1.FPEN = 0b01`) for lazy context switching; user code may
+    // maintain the caches for code it writes.
+    let (isar0, isar1, pfr0, pfr1): (u64, u64, u64, u64);
     unsafe {
         core::arch::asm!(
             "msr tpidr_el1, {p}",
@@ -108,7 +122,7 @@ pub unsafe fn install(p: &'static PerCpu) {
             "msr vbar_el1, {t}",
             "mov {t}, #2",
             "msr cntkctl_el1, {t}",
-            "mov {t}, #(3 << 20)",
+            "mov {t}, #(1 << 20)",
             "msr cpacr_el1, {t}",
             "mrs {t}, sctlr_el1",
             // UCI and UCT: user code may clean and invalidate cache lines by
@@ -116,11 +130,34 @@ pub unsafe fn install(p: &'static PerCpu) {
             "orr {t}, {t}, #(1 << 26)",
             "orr {t}, {t}, #(1 << 15)",
             "msr sctlr_el1, {t}",
+            "mrs {i0}, id_aa64isar0_el1",
+            "mrs {i1}, id_aa64isar1_el1",
+            "mrs {p0}, id_aa64pfr0_el1",
+            "mrs {p1}, id_aa64pfr1_el1",
             "isb",
             p = in(reg) core::ptr::from_ref(p),
             t = out(reg) _,
+            i0 = out(reg) isar0,
+            i1 = out(reg) isar1,
+            p0 = out(reg) pfr0,
+            p1 = out(reg) pfr1,
             options(nostack),
         )
+    }
+    p.id_regs[0].store(isar0, Ordering::Release);
+    p.id_regs[1].store(isar1, Ordering::Release);
+    p.id_regs[2].store(pfr0, Ordering::Release);
+    p.id_regs[3].store(pfr1, Ordering::Release);
+    // Enable EL0 Pointer Authentication (`EnIA | EnIB | EnDA | EnDB`) when
+    // this core implements `FEAT_PAuth` (`ID_AA64ISAR1_EL1` APA/API != 0).
+    if (isar1 & 0xFF0) != 0 {
+        // SAFETY: `FEAT_PAuth` is present on this core; SCTLR_EL1 bits 31,30,27,13 enable user PAC keys.
+        unsafe {
+            let mut sctlr: u64;
+            core::arch::asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack));
+            sctlr |= (1u64 << 31) | (1u64 << 30) | (1u64 << 27) | (1u64 << 13);
+            core::arch::asm!("msr sctlr_el1, {}", "isb", in(reg) sctlr, options(nomem, nostack));
+        }
     }
     // PAN where the processor has it (Armv8.1 on). On an Armv8.0 core
     // (Cortex-A53, A57, A72), which the user programs are built for, the
@@ -436,4 +473,49 @@ pub fn has_pan() -> bool {
     // SAFETY: reading an identification register has no effect.
     unsafe { core::arch::asm!("mrs {}, id_aa64mmfr1_el1", out(reg) v, options(nomem, nostack, preserves_flags)) }
     v >> 20 & 0xF != 0
+}
+
+/// Trap EL0 FP/SIMD accesses (`CPACR_EL1.FPEN = 0b01`, EL1 remains enabled).
+#[inline(always)]
+pub fn fpu_trap_el0() {
+    // SAFETY: toggling CPACR_EL1.FPEN only affects EL0 FP/SIMD trapping.
+    unsafe { core::arch::asm!("mov {t}, #(1 << 20)", "msr cpacr_el1, {t}", "isb", t = out(reg) _, options(nomem, nostack)) }
+}
+
+/// Enable EL0 FP/SIMD accesses (`CPACR_EL1.FPEN = 0b11`).
+#[inline(always)]
+pub fn fpu_enable_el0() {
+    // SAFETY: enabling EL0 FP/SIMD after loading/clearing this thread's registers.
+    unsafe { core::arch::asm!("mov {t}, #(3 << 20)", "msr cpacr_el1, {t}", "isb", t = out(reg) _, options(nomem, nostack)) }
+}
+
+/// Load a thread's 4×128-bit `FEAT_PAuth` keys (`APIA`, `APIB`, `APDA`, `APDB`).
+///
+/// # Safety
+/// Must only be called when `FEAT_PAuth` is present on this processor.
+#[inline(always)]
+pub unsafe fn load_pauth_keys(keys: &[u64; 8]) {
+    // SAFETY: caller guarantees `FEAT_PAuth` is implemented on this CPU.
+    unsafe {
+        core::arch::asm!(
+            "msr S3_0_C2_C1_0, {k0}",
+            "msr S3_0_C2_C1_1, {k1}",
+            "msr S3_0_C2_C1_2, {k2}",
+            "msr S3_0_C2_C1_3, {k3}",
+            "msr S3_0_C2_C2_0, {k4}",
+            "msr S3_0_C2_C2_1, {k5}",
+            "msr S3_0_C2_C2_2, {k6}",
+            "msr S3_0_C2_C2_3, {k7}",
+            "isb",
+            k0 = in(reg) keys[0],
+            k1 = in(reg) keys[1],
+            k2 = in(reg) keys[2],
+            k3 = in(reg) keys[3],
+            k4 = in(reg) keys[4],
+            k5 = in(reg) keys[5],
+            k6 = in(reg) keys[6],
+            k7 = in(reg) keys[7],
+            options(nomem, nostack),
+        )
+    }
 }

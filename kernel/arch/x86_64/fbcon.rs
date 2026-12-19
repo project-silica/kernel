@@ -34,6 +34,8 @@ static PANICKING: AtomicBool = AtomicBool::new(false);
 
 /// Find the framebuffer and start drawing. Boot processor, once, with the
 /// physical map up.
+#[cold]
+#[inline(never)]
 pub fn init(bi: &BootInfo, phys: &Phys, table: &mut kernel_core::boot::RegionTable, regions: &[kernel_core::boot::Region]) {
     let (w, h, stride) = (bi.fb_width as u64, bi.fb_height as u64, bi.fb_stride as u64);
     let Some(bytes) = stride.checked_mul(h).and_then(|b| b.checked_mul(4)) else { return };

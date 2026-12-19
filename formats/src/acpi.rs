@@ -625,6 +625,275 @@ pub fn srat_mem(srat: &[u8]) -> impl Iterator<Item = SratMem> + '_ {
     })
 }
 
+/// One AMD-Vi IOMMU hardware unit parsed from an ACPI IVRS IVHD subtable
+/// (types `0x10`, `0x11`, `0x40`; AMD I/O Virtualization Technology Spec §5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IvrsIvhd {
+    /// IVHD subtable type (`0x10`, `0x11`, or `0x40`).
+    pub kind: u8,
+    /// PCI segment group covered by this IOMMU.
+    pub segment: u16,
+    /// PCI requester ID of the IOMMU PCI device itself.
+    pub device_id: u16,
+    /// Physical MMIO base address of the IOMMU registers.
+    pub base: u64,
+    /// True when the IVHD carries the Extended Feature Register (`0x11`/`0x40`).
+    pub efr_sup: bool,
+}
+
+/// One AMD-Vi IVMD reserved memory region (types `0x20`, `0x21`, `0x22`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IvrsIvmd {
+    /// `0x20` = all devices, `0x21` = single `device_id`, `0x22` = range `device_id..=aux_data`.
+    pub kind: u8,
+    /// IVMD flags (bit 0: Unity, bit 1: IR, bit 2: IW, bit 3: ExclusionRange).
+    pub flags: u8,
+    pub device_id: u16,
+    pub aux_data: u16,
+    pub start: u64,
+    pub len: u64,
+}
+
+/// Every valid IVHD subtable (`0x10`, `0x11`, `0x40`) in an ACPI `IVRS` table.
+/// Malformed or truncated subtables end iteration cleanly without panicking.
+pub fn ivrs_ivhds(ivrs: &[u8]) -> impl Iterator<Item = IvrsIvhd> + '_ {
+    let mut o = if ivrs.len() >= 48 && &ivrs[..4] == b"IVRS" { 48usize } else { ivrs.len() };
+    core::iter::from_fn(move || {
+        while o + 4 <= ivrs.len() {
+            let kind = ivrs[o];
+            let len = u16::from_le_bytes([ivrs[o + 2], ivrs[o + 3]]) as usize;
+            if len < 4 || o.checked_add(len).is_none_or(|e| e > ivrs.len()) {
+                o = ivrs.len();
+                return None;
+            }
+            let e = &ivrs[o..o + len];
+            o += len;
+            let min_hdr = match kind {
+                0x10 => 24,
+                0x11 | 0x40 => 40,
+                _ => continue,
+            };
+            if e.len() < min_hdr {
+                continue;
+            }
+            let device_id = u16::from_le_bytes([e[4], e[5]]);
+            let base = u64::from_le_bytes([e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]]);
+            let segment = u16::from_le_bytes([e[16], e[17]]);
+            if base != 0 && base.is_multiple_of(4096) {
+                return Some(IvrsIvhd { kind, segment, device_id, base, efr_sup: kind != 0x10 });
+            }
+        }
+        None
+    })
+}
+
+/// Every valid IVMD reserved-memory subtable (`0x20`, `0x21`, `0x22`) in an ACPI `IVRS` table.
+pub fn ivrs_ivmds(ivrs: &[u8]) -> impl Iterator<Item = IvrsIvmd> + '_ {
+    let mut o = if ivrs.len() >= 48 && &ivrs[..4] == b"IVRS" { 48usize } else { ivrs.len() };
+    core::iter::from_fn(move || {
+        while o + 4 <= ivrs.len() {
+            let kind = ivrs[o];
+            let flags = ivrs[o + 1];
+            let len = u16::from_le_bytes([ivrs[o + 2], ivrs[o + 3]]) as usize;
+            if len < 4 || o.checked_add(len).is_none_or(|e| e > ivrs.len()) {
+                o = ivrs.len();
+                return None;
+            }
+            let e = &ivrs[o..o + len];
+            o += len;
+            if matches!(kind, 0x20..=0x22) && e.len() >= 32 {
+                let device_id = u16::from_le_bytes([e[4], e[5]]);
+                let aux_data = u16::from_le_bytes([e[6], e[7]]);
+                let start = u64::from_le_bytes([e[16], e[17], e[18], e[19], e[20], e[21], e[22], e[23]]);
+                let mem_len = u64::from_le_bytes([e[24], e[25], e[26], e[27], e[28], e[29], e[30], e[31]]);
+                if mem_len != 0 && start.checked_add(mem_len).is_some() {
+                    return Some(IvrsIvmd { kind, flags, device_id, aux_data, start, len: mem_len });
+                }
+            }
+        }
+        None
+    })
+}
+
+/// One ARM SMMUv3 node parsed from an ACPI `IORT` table (Node Type 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IortSmmuv3 {
+    /// Physical MMIO base address of the SMMUv3 registers.
+    pub base: u64,
+    /// Flags (bit 0 = COHACC coherent table walks).
+    pub flags: u32,
+    /// Event queue interrupt GSIV (0 when polling/absent).
+    pub event_gsiv: u32,
+    /// Global error interrupt GSIV.
+    pub gerr_gsiv: u32,
+    /// Byte offset of this node inside the IORT table (used to match ID mappings).
+    pub node_offset: u32,
+}
+
+/// Every valid SMMUv3 node (Type 4) in an ACPI `IORT` table.
+pub fn iort_smmuv3_nodes(iort: &[u8]) -> impl Iterator<Item = IortSmmuv3> + '_ {
+    let (count, first) = if iort.len() >= 48 && &iort[..4] == b"IORT" {
+        (u32_at(iort, 36).unwrap_or(0) as usize, u32_at(iort, 40).unwrap_or(0) as usize)
+    } else {
+        (0, iort.len())
+    };
+    let mut at = first;
+    let mut seen = 0usize;
+    let max_nodes = count.min(1024);
+    core::iter::from_fn(move || {
+        while seen < max_nodes && at + 4 <= iort.len() {
+            seen += 1;
+            let ty = iort[at];
+            let len = u16::from_le_bytes([iort[at + 1], iort[at + 2]]) as usize;
+            if len < 16 || at.checked_add(len).is_none_or(|e| e > iort.len()) {
+                seen = max_nodes;
+                return None;
+            }
+            let here = at;
+            let e = &iort[here..here + len];
+            at += len;
+            if ty == 4 && e.len() >= 60 {
+                let base = u64_at(e, 16)?;
+                let flags = u32_at(e, 24)?;
+                let event_gsiv = u32_at(e, 44)?;
+                let gerr_gsiv = u32_at(e, 52)?;
+                if base != 0 && base.is_multiple_of(4096) {
+                    return Some(IortSmmuv3 { base, flags, event_gsiv, gerr_gsiv, node_offset: here as u32 });
+                }
+            }
+        }
+        None
+    })
+}
+
+/// Map a PCI function `(segment, rid)` through an ACPI `IORT` Root Complex node
+/// (Type 2) to its covering SMMUv3 node's `(base, stream_id)`.
+pub fn iort_smmuv3_stream(iort: &[u8], segment: u32, rid: u32) -> Option<(u64, u32)> {
+    if iort.len() < 48 || &iort[..4] != b"IORT" {
+        return None;
+    }
+    let count = u32_at(iort, 36)? as usize;
+    let first = u32_at(iort, 40)? as usize;
+    let node = |at: usize| -> Option<(u8, usize, usize, usize)> {
+        let len = u16::from_le_bytes(iort.get(at + 1..at + 3)?.try_into().ok()?) as usize;
+        if len < 16 || at.checked_add(len)? > iort.len() {
+            return None;
+        }
+        Some((iort[at], len, u32_at(iort, at + 12)? as usize, u32_at(iort, at + 8)? as usize))
+    };
+    let mut at = first;
+    for _ in 0..count.min(1024) {
+        let (ty, len, maps, n) = node(at)?;
+        if ty == 2 && len >= 32 && u32_at(iort, at + 28) == Some(segment) {
+            for i in 0..n.min(4096) {
+                let m = at.checked_add(maps)?.checked_add(i * 20)?;
+                let (base, ids, out, to, flags) =
+                    (u32_at(iort, m)?, u32_at(iort, m + 4)?, u32_at(iort, m + 8)?, u32_at(iort, m + 12)? as usize, u32_at(iort, m + 16)?);
+                if flags & 1 == 0 && rid >= base && rid - base <= ids {
+                    let (tty, tlen, _, _) = node(to)?;
+                    if tty == 4 && tlen >= 60 {
+                        let smmu_base = u64_at(iort, to + 16)?;
+                        if smmu_base != 0 && smmu_base.is_multiple_of(4096) {
+                            return Some((smmu_base, out.checked_add(rid - base)?));
+                        }
+                    }
+                }
+            }
+        }
+        at = at.checked_add(len)?;
+    }
+    None
+}
+
+#[cfg(test)]
+mod iommu_acpi_tests {
+    use super::*;
+
+    #[test]
+    fn parses_ivrs_ivhd_and_ivmd_and_rejects_truncation() {
+        let mut ivrs = [0u8; 48 + 40 + 32 + 24];
+        ivrs[..4].copy_from_slice(b"IVRS");
+        let tlen = ivrs.len() as u32;
+        ivrs[4..8].copy_from_slice(&tlen.to_le_bytes());
+        // IVHD 0x11 at offset 48 (len 40)
+        let mut o = 48;
+        ivrs[o] = 0x11;
+        ivrs[o + 2..o + 4].copy_from_slice(&40u16.to_le_bytes());
+        ivrs[o + 4..o + 6].copy_from_slice(&0x0002u16.to_le_bytes());
+        ivrs[o + 8..o + 16].copy_from_slice(&0xFEB0_0000u64.to_le_bytes());
+        ivrs[o + 16..o + 18].copy_from_slice(&1u16.to_le_bytes());
+        o += 40;
+        // IVMD 0x21 at offset 88 (len 32)
+        ivrs[o] = 0x21;
+        ivrs[o + 1] = 0x07;
+        ivrs[o + 2..o + 4].copy_from_slice(&32u16.to_le_bytes());
+        ivrs[o + 4..o + 6].copy_from_slice(&0x0108u16.to_le_bytes());
+        ivrs[o + 16..o + 24].copy_from_slice(&0x2000_0000u64.to_le_bytes());
+        ivrs[o + 24..o + 32].copy_from_slice(&0x0010_0000u64.to_le_bytes());
+        o += 32;
+        // IVHD 0x10 at offset 120 (len 24)
+        ivrs[o] = 0x10;
+        ivrs[o + 2..o + 4].copy_from_slice(&24u16.to_le_bytes());
+        ivrs[o + 4..o + 6].copy_from_slice(&0x0002u16.to_le_bytes());
+        ivrs[o + 8..o + 16].copy_from_slice(&0xFEC0_0000u64.to_le_bytes());
+
+        let mut ih = ivrs_ivhds(&ivrs);
+        assert_eq!(ih.next(), Some(IvrsIvhd { kind: 0x11, segment: 1, device_id: 2, base: 0xFEB0_0000, efr_sup: true }));
+        assert_eq!(ih.next(), Some(IvrsIvhd { kind: 0x10, segment: 0, device_id: 2, base: 0xFEC0_0000, efr_sup: false }));
+        assert_eq!(ih.next(), None);
+
+        let mut im = ivrs_ivmds(&ivrs);
+        assert_eq!(
+            im.next(),
+            Some(IvrsIvmd { kind: 0x21, flags: 7, device_id: 0x0108, aux_data: 0, start: 0x2000_0000, len: 0x0010_0000 })
+        );
+        assert_eq!(im.next(), None);
+
+        // Truncated table yields empty without panicking.
+        assert_eq!(ivrs_ivhds(&ivrs[..52]).next(), None);
+    }
+
+    #[test]
+    fn parses_iort_smmuv3_nodes_and_stream_mapping() {
+        // IORT header (48) + SMMUv3 node (64, at 48) + Root Complex node (36 + 20 = 56, at 112)
+        let mut iort = [0u8; 48 + 64 + 56];
+        iort[..4].copy_from_slice(b"IORT");
+        let ilen = iort.len() as u32;
+        iort[4..8].copy_from_slice(&ilen.to_le_bytes());
+        iort[36..40].copy_from_slice(&2u32.to_le_bytes()); // node count
+        iort[40..44].copy_from_slice(&48u32.to_le_bytes()); // node offset
+
+        // SMMUv3 node at 48
+        let smmu = 48usize;
+        iort[smmu] = 4;
+        iort[smmu + 1..smmu + 3].copy_from_slice(&64u16.to_le_bytes());
+        iort[smmu + 16..smmu + 24].copy_from_slice(&0x0905_0000u64.to_le_bytes());
+        iort[smmu + 24..smmu + 28].copy_from_slice(&1u32.to_le_bytes()); // COHACC
+        iort[smmu + 44..smmu + 48].copy_from_slice(&106u32.to_le_bytes()); // event GSIV
+        iort[smmu + 52..smmu + 56].copy_from_slice(&108u32.to_le_bytes()); // gerr GSIV
+
+        // Root Complex node at 112 (len 56, 1 ID mapping at +36)
+        let rc = 112usize;
+        iort[rc] = 2;
+        iort[rc + 1..rc + 3].copy_from_slice(&56u16.to_le_bytes());
+        iort[rc + 8..rc + 12].copy_from_slice(&1u32.to_le_bytes()); // num mappings
+        iort[rc + 12..rc + 16].copy_from_slice(&36u32.to_le_bytes()); // mapping offset
+        iort[rc + 28..rc + 32].copy_from_slice(&0u32.to_le_bytes()); // segment 0
+        // ID mapping at rc + 36: input 0..=0xFFFF -> output 0x1000.. -> SMMUv3 at 48
+        let m = rc + 36;
+        iort[m..m + 4].copy_from_slice(&0u32.to_le_bytes());
+        iort[m + 4..m + 8].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        iort[m + 8..m + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        iort[m + 12..m + 16].copy_from_slice(&(smmu as u32).to_le_bytes());
+
+        let mut nodes = iort_smmuv3_nodes(&iort);
+        assert_eq!(nodes.next(), Some(IortSmmuv3 { base: 0x0905_0000, flags: 1, event_gsiv: 106, gerr_gsiv: 108, node_offset: 48 }));
+        assert_eq!(nodes.next(), None);
+        assert_eq!(iort_smmuv3_stream(&iort, 0, 0x0018), Some((0x0905_0000, 0x1018)));
+        assert_eq!(iort_smmuv3_stream(&iort, 1, 0x0018), None);
+    }
+}
+
 #[cfg(test)]
 mod srat_tests {
     use super::*;

@@ -185,6 +185,18 @@ pub struct RootInfo {
     pub cpu_numa: [u8; MAX_CPUS],
     /// Core performance class per logical processor (`CPU_KIND_STANDARD` or `CPU_KIND_EFFICIENCY`).
     pub cpu_kind: [u8; MAX_CPUS],
+    /// Sanitized lowest-common-denominator CPU ISA feature block across all
+    /// online processors (0 syscalls to read; copied into every child's
+    /// `ProcessInfo::cpu_features`).
+    ///
+    /// - **aarch64:** `[ID_AA64ISAR0_EL1, ID_AA64ISAR1_EL1, ID_AA64PFR0_EL1, ID_AA64PFR1_EL1]`
+    ///   masked to user-visible architectural ISA nibbles and intersected per-nibble.
+    /// - **x86_64:** OS-gated CPUID feature words:
+    ///   `[0] = (leaf 1 ECX) | (leaf 1 EDX << 32)`,
+    ///   `[1] = (leaf 7.0 EBX) | (leaf 7.0 ECX << 32)` (AVX-512 gated by XCR0, PKU/OSPKE by CR4.PKE, CET_SS by CR4.CET),
+    ///   `[2] = (leaf 7.0 EDX) | (leaf 7.1 EAX << 32)` (CET_IBT gated by CR4.CET, AVX-512_BF16 by XCR0),
+    ///   `[3] = (leaf 0x8000_0001 ECX) | (leaf 0x8000_0001 EDX << 32)`.
+    pub cpu_features: [u64; 4],
 }
 
 /// How much of the last boot's crash record [`RootInfo`] carries.

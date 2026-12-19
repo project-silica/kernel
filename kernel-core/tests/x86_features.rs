@@ -364,9 +364,9 @@ fn tiger_lake_dual_drhd_unit_remaps_distinguishes_igpu_from_pcie() {
     let scopes = [Scope { sub: false, start_bus: 0, path, len: 1 }];
     let units = [
         // DRHD #0: graphics-only, ECAP.IR == 0.
-        UnitIr { include_all: false, remap: false, scope_start: 0, scope_end: 1 },
+        UnitIr { segment: 0, include_all: false, remap: false, scope_start: 0, scope_end: 1 },
         // DRHD #1: INCLUDE_PCI_ALL + I/O APIC, ECAP.IR == 1 && ECAP.EIM == 1.
-        UnitIr { include_all: true, remap: true, scope_start: 1, scope_end: 1 },
+        UnitIr { segment: 0, include_all: true, remap: true, scope_start: 1, scope_end: 1 },
     ];
     let global_ir = ir_policy_enabled(&[(false, false, false), (true, true, true)]);
     assert!(global_ir);
@@ -487,4 +487,74 @@ fn wave2_topology_and_mwait_cpuid_helpers() {
     };
     assert_eq!(smt_shift(amd_smt), 1);
     assert_eq!(core_kind(amd_smt), CPU_KIND_STANDARD);
+}
+
+#[test]
+fn wave3_vtd_page_selective_iotlb_and_multi_segment() {
+    use kernel_core::x86::{UnitIr, covered_seg, unit_remaps, vtd_iotlb_desc};
+
+    // 4 KiB page-selective IOTLB descriptor: Type=2, G=3, DR=1, DW=1, DID=7, AM=0.
+    let d4k = vtd_iotlb_desc(7, 0x0012_3456, 12, 9);
+    assert_eq!(d4k[0], 2 | (3 << 4) | (1 << 6) | (1 << 7) | (7 << 16));
+    assert_eq!(d4k[1], 0x0012_3000);
+
+    // 2 MiB page-selective IOTLB descriptor: AM=9, aligned to 2 MiB.
+    let d2m = vtd_iotlb_desc(7, 0x0034_5000, 21, 9);
+    assert_eq!(d2m[0], 2 | (3 << 4) | (1 << 6) | (1 << 7) | (7 << 16));
+    assert_eq!(d2m[1], 0x0020_0000 | 9);
+
+    // When AM exceeds CAP.MAMV (e.g. MAMV=4) or range > 2 MiB, fall back to domain-wide (G=2).
+    let dfall = vtd_iotlb_desc(7, 0x0020_0000, 21, 4);
+    assert_eq!(dfall[0], 2 | (2 << 4) | (1 << 6) | (1 << 7) | (7 << 16));
+    assert_eq!(dfall[1], 0);
+    let d1g = vtd_iotlb_desc(7, 0x4000_0000, 30, 63);
+    assert_eq!(d1g[0], 2 | (2 << 4) | (1 << 6) | (1 << 7) | (7 << 16));
+
+    // Multi-segment coverage and unit_remaps distinguish segment 0 vs segment 1.
+    let bdf = |seg: u32, bus: u32, dev: u32, func: u32| seg << 16 | bus << 8 | dev << 3 | func;
+    assert!(covered_seg(bdf(1, 0, 1, 0), 1, true, &[], |_, _| None));
+    assert!(!covered_seg(bdf(0, 0, 1, 0), 1, true, &[], |_, _| None));
+
+    let units = [
+        UnitIr { segment: 0, include_all: true, remap: true, scope_start: 0, scope_end: 0 },
+        UnitIr { segment: 1, include_all: true, remap: false, scope_start: 0, scope_end: 0 },
+    ];
+    assert!(unit_remaps(bdf(0, 0, 4, 0) as u64, true, &units, &[], |_, _| None));
+    assert!(!unit_remaps(bdf(1, 0, 4, 0) as u64, true, &units, &[], |_, _| None));
+    assert!(!unit_remaps(bdf(2, 0, 4, 0) as u64, true, &units, &[], |_, _| None));
+}
+
+#[test]
+fn wave3_x86_cpu_features_gates_avx512_pku_and_cet_by_os_state() {
+    use kernel_core::x86::cpu_features;
+    let rich_cpu = |leaf: u32, sub: u32| -> [u32; 4] {
+        match (leaf, sub) {
+            (0, 0) => [7, 0, 0, 0],
+            (1, 0) => [0, 0, (1 << 25) | (1 << 28), 0], // AES-NI | AVX
+            (7, 0) => [1, (1 << 5) | (1 << 16) | (1 << 30), (1 << 3) | (1 << 7) | (1 << 9), 1 << 20], // AVX2|AVX512F|BW, PKU|CET_SS|VAES, CET_IBT
+            (7, 1) => [1 << 5, 0, 0, 0],                                                              // AVX512_BF16
+            (0x8000_0000, 0) => [0x8000_0001, 0, 0, 0],
+            (0x8000_0001, 0) => [0, 0, 1 << 5, 1 << 27], // LZCNT, RDTSCP
+            _ => [0; 4],
+        }
+    };
+
+    // Without AVX-512 XCR0, CR4.PKE, or CR4.CET: those bits MUST be masked off.
+    let gated = cpu_features(rich_cpu, 0b111, false, false);
+    assert_ne!(gated[0] & (1 << 25), 0); // AES-NI kept
+    assert_ne!(gated[1] & (1 << 5), 0); // AVX2 kept
+    assert_eq!(gated[1] & (1 << 16), 0); // AVX-512F masked
+    assert_eq!(gated[1] & (1u64 << (32 + 3)), 0); // PKU masked
+    assert_eq!(gated[1] & (1u64 << (32 + 7)), 0); // CET_SS masked
+    assert_eq!(gated[2] & (1 << 20), 0); // CET_IBT masked
+    assert_eq!(gated[2] & (1u64 << (32 + 5)), 0); // AVX512_BF16 masked
+
+    // With AVX-512 XCR0 (0xE7), CR4.PKE=true, CR4.CET=true: all exposed cleanly.
+    let full = cpu_features(rich_cpu, 0xE7, true, true);
+    assert_ne!(full[1] & (1 << 16), 0); // AVX-512F exposed
+    assert_ne!(full[1] & (1u64 << (32 + 3)), 0); // PKU exposed
+    assert_ne!(full[1] & (1u64 << (32 + 4)), 0); // OSPKE exposed
+    assert_ne!(full[1] & (1u64 << (32 + 7)), 0); // CET_SS exposed
+    assert_ne!(full[2] & (1 << 20), 0); // CET_IBT exposed
+    assert_ne!(full[2] & (1u64 << (32 + 5)), 0); // AVX512_BF16 exposed
 }
