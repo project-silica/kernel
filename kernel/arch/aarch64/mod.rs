@@ -1712,16 +1712,14 @@ extern "C" fn kmain(info: u64) -> ! {
         BOOT_CPU.id_regs[3].load(Ordering::Acquire),
     ]);
     for i in 1..cpus {
-        if let Some(p) = cpu::percpu_of(i) {
-            let raw = [
-                p.id_regs[0].load(Ordering::Acquire),
-                p.id_regs[1].load(Ordering::Acquire),
-                p.id_regs[2].load(Ordering::Acquire),
-                p.id_regs[3].load(Ordering::Acquire),
-            ];
-            cpu_features = kernel_core::arm::intersect_id_regs(cpu_features, raw);
-        }
+        // Admission reserves an index before the secondary installs its
+        // registers and interrupt controller. Pair with ap_main's release
+        // before reading either the ID registers or the GIC topology.
+        let p = smp::wait_online(i);
+        cpu_features = kernel_core::arm::intersect_id_regs(cpu_features, p.id_regs.each_ref().map(|reg| reg.load(Ordering::Relaxed)));
     }
+    #[cfg(feature = "harness")]
+    harness::ALL_ONLINE.store(true, Ordering::Release);
     PAUTH_SEED[0].store(u64::from_le_bytes(bi.entropy[0..8].try_into().unwrap()), Ordering::Relaxed);
     PAUTH_SEED[1].store(u64::from_le_bytes(bi.entropy[8..16].try_into().unwrap()), Ordering::Relaxed);
     if (cpu_features[1] & 0xFF0) != 0 {

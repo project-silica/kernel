@@ -324,6 +324,23 @@ pub fn launch(slots: usize) -> usize {
     cpus
 }
 
+/// Finish the hardware startup handshake with the same progress bound
+/// as CPU_ON above. Once admitted, a core cannot safely be removed from
+/// the count or ignored when choosing instructions for the whole machine.
+pub fn wait_online(index: usize) -> &'static cpu::PerCpu {
+    let start = super::counter();
+    let freq = super::counter_frequency();
+    loop {
+        if let Some(p) = cpu::percpu_of(index).filter(|p| p.online.load(Ordering::Acquire)) {
+            return p;
+        }
+        if super::counter().wrapping_sub(start) > freq {
+            panic!("processor {index} did not finish interrupt controller setup after admission");
+        }
+        core::hint::spin_loop();
+    }
+}
+
 static GICR_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static GICR_REGIONS: [[AtomicU64; 3]; super::MAX_GICR_REGIONS] =
     [const { [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)] }; super::MAX_GICR_REGIONS];
@@ -378,14 +395,18 @@ extern "C" fn ap_main(slot: usize) -> ! {
     // interrupts masked.
     unsafe { cpu::install(p) };
     super::verify_stack(p.kstack_top.load(Ordering::Relaxed));
-    #[cfg(feature = "harness")]
-    if index == 1 && super::harness::SECONDARY.load(Ordering::Acquire) {
-        super::harness::deliberate_panic(index);
-    }
+
     super::reset_ttbr0(kernel().hal.empty_root());
     gic::init_processor(index, r);
     super::its::enable_processor(index, r, r_phys);
     p.online.store(true, Ordering::Release);
+    #[cfg(feature = "harness")]
+    if index == 1 && super::harness::SECONDARY.load(Ordering::Acquire) {
+        while !super::harness::ALL_ONLINE.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        super::harness::deliberate_panic(index);
+    }
     let k = kernel();
     k.enter();
     // SAFETY: vectors, per-processor data and the kernel lock are set up.
