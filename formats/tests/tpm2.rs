@@ -1,8 +1,9 @@
-//! Every command, against a TPM: `swtpm`, started here on a socket. Where
-//! there is no `swtpm` the test says so and checks nothing (CI installs
-//! it).
+//! Every command against a TPM. The host prerequisite check requires
+//! `swtpm`, and a failed launch must not count as a successful test.
 use silica_formats::tpm2::{self as cmd, Command, Error};
 use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command as Process, Stdio};
 
@@ -21,32 +22,27 @@ impl Drop for Tpm {
 }
 
 impl Tpm {
-    fn start(name: &str) -> Option<Tpm> {
+    fn start(name: &str) -> Self {
+        // Pass an already connected endpoint to swtpm. There is no
+        // filesystem socket name, address length limit or listen race.
+        let (sock, peer) = UnixStream::pair().unwrap();
         let dir = std::env::temp_dir().join(format!("silica-tpm2-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("tpm.sock");
-        let child = Process::new("swtpm")
-            .args(["socket", "--tpm2", "--tpmstate"])
-            .arg(format!("dir={}", dir.display()))
-            .arg("--server")
-            .arg(format!("type=unixio,path={}", path.display()))
-            .args(["--flags", "not-need-init"])
-            .stderr(Stdio::null())
-            .spawn();
-        let Ok(child) = child else {
-            println!("SKIPPED: no swtpm on this host: the TPM's commands were not checked");
-            let _ = std::fs::remove_dir_all(&dir);
-            return None;
-        };
-        let mut sock = None;
-        for _ in 0..500 {
-            if let Ok(s) = UnixStream::connect(&path) {
-                sock = Some(s);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        Some(Tpm { child, sock: sock.expect("swtpm listens"), dir })
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        // Command maps only standard I/O, while swtpm reserves descriptors
+        // 0..=2. Move the socket to fd 3 in the child at exec, never by
+        // clearing CLOEXEC in this multithreaded process. The shell handles
+        // only constant redirections. No test data is interpreted as code.
+        let child = Process::new("sh")
+            .current_dir(&dir)
+            .stdin(Stdio::from(OwnedFd::from(peer)))
+            .args(["-c", r#"exec "$@" 3<&0 </dev/null"#, "tpm2"])
+            .args(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=.", "--fd", "3", "--flags", "not-need-init"])
+            .spawn()
+            .unwrap_or_else(|e| {
+                let _ = std::fs::remove_dir(&dir);
+                panic!("cannot start swtpm: {e}");
+            });
+        Self { child, sock, dir }
     }
 
     fn run(&mut self, mut c: Command) -> Vec<u8> {
@@ -74,8 +70,17 @@ impl Tpm {
 }
 
 #[test]
+fn tpm_channel_survives_a_long_state_path() {
+    let mut t = Tpm::start(&"deep".repeat(32));
+    let state = t.dir.clone();
+    t.ok(cmd::startup(), cmd::ST_NO_SESSIONS);
+    drop(t);
+    assert!(!state.exists());
+}
+
+#[test]
 fn seal_unseal_and_quote_are_the_tpms_own() {
-    let Some(mut t) = Tpm::start("a") else { return };
+    let mut t = Tpm::start("a");
     t.ok(cmd::startup(), cmd::ST_NO_SESSIONS);
     assert_eq!(cmd::parse_get_random(&t.run(cmd::get_random(16))).unwrap().len(), 16);
     cmd::parse_get_property(&t.run(cmd::get_property(cmd::PT_MANUFACTURER))).unwrap();
@@ -171,7 +176,7 @@ fn seal_unseal_and_quote_are_the_tpms_own() {
 /// A blob sealed by one TPM is nothing to another.
 #[test]
 fn another_tpm_does_not_open_it() {
-    let (Some(mut a), Some(mut b)) = (Tpm::start("b"), Tpm::start("c")) else { return };
+    let (mut a, mut b) = (Tpm::start("b"), Tpm::start("c"));
     let mut sealed = Vec::new();
     for t in [&mut a, &mut b] {
         t.ok(cmd::startup(), cmd::ST_NO_SESSIONS);
@@ -242,7 +247,7 @@ impl cmd::Transport for Tpm {
 /// and the TPM is left with nothing loaded each time.
 #[test]
 fn sealed_to_the_machine_as_it_is() {
-    let (Some(mut a), Some(mut b)) = (Tpm::start("seal-a"), Tpm::start("seal-b")) else { return };
+    let (mut a, mut b) = (Tpm::start("seal-a"), Tpm::start("seal-b"));
     a.ok(cmd::startup(), cmd::ST_NO_SESSIONS);
     b.ok(cmd::startup(), cmd::ST_NO_SESSIONS);
     let (mut a, mut b) = (cmd::Tpm::new(a), cmd::Tpm::new(b));
@@ -331,7 +336,7 @@ fn sealed_blob_pcr_mask_validates_and_rejects_mismatch() {
 
 #[test]
 fn seal_auth_enforces_tpm_da_lockout() {
-    let Some(mut raw) = Tpm::start("da") else { return };
+    let mut raw = Tpm::start("da");
     raw.ok(cmd::startup(), cmd::ST_NO_SESSIONS);
 
     struct Sock(Tpm);
