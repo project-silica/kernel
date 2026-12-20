@@ -124,7 +124,7 @@ impl Boot {
     fn crash_region(&self, ram: u64) -> u64 {
         let pages = (kernel_core::crash::REGION_BYTES / PAGE) as usize;
         for at in CRASH_AT {
-            let mut addr = ram + at;
+            let Some(mut addr) = ram.checked_add(at) else { continue };
             // SAFETY: valid boot services; `addr` outlives the call. Type 2
             // is AllocateAddress: exactly these pages or nothing.
             if unsafe { ((*self.bs).allocate_pages)(2, efi::MEM_SILICA_CRASH, pages, &mut addr) } == efi::SUCCESS {
@@ -569,6 +569,36 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *const efi::SystemTable)
         unsafe { ((*st).boot_services, (*st).runtime_services, core::slice::from_raw_parts((*st).config_table, (*st).config_count)) };
     let boot = Boot { bs };
 
+    // Claim the record before file and archive allocations can overwrite
+    // the previous boot's bytes or occupy every fixed candidate.
+    let map = boot.pages(efi::MEM_LOADER_DATA, MAP_BYTES, "out of memory for the firmware memory map");
+    let memory_map = || {
+        let (mut size, mut key, mut stride, mut version) = (MAP_BYTES as usize, 0usize, 0usize, 0u32);
+        // SAFETY: the same MAP_BYTES buffer is reused until ExitBootServices.
+        if unsafe { ((*bs).get_memory_map)(&mut size, map as *mut u8, &mut key, &mut stride, &mut version) } != efi::SUCCESS
+            || size > MAP_BYTES as usize
+            || stride < size_of::<efi::MemoryDescriptor>()
+            || !stride.is_multiple_of(align_of::<efi::MemoryDescriptor>())
+            || !size.is_multiple_of(stride)
+        {
+            fail("cannot read the firmware memory map");
+        }
+        (size, stride, key)
+    };
+    let (size, dsize, _) = memory_map();
+    let mut ram = u64::MAX;
+    for i in 0..size / dsize {
+        // SAFETY: the firmware wrote `size` bytes of descriptors of `dsize` bytes each.
+        let d = unsafe { &*((map as usize + i * dsize) as *const efi::MemoryDescriptor) };
+        if !matches!(kind_of(d.ty), RegionKind::Firmware | RegionKind::FirmwareMemory) {
+            ram = ram.min(d.phys);
+        }
+    }
+    // The crash record's region, at the same place every boot: an offset
+    // from the start of the machine's memory (0 on a PC, 1 GiB on an Arm
+    // virtual machine).
+    let crash = boot.crash_region(if ram == u64::MAX { 0 } else { ram & !0xF_FFFF });
+
     let li: *mut efi::LoadedImage = boot.protocol(image, &efi::LOADED_IMAGE).unwrap_or_else(|| fail("no loaded-image protocol"));
     // SAFETY: the protocol pointer is valid while boot services run.
     let device = unsafe { (*li).device };
@@ -702,29 +732,18 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *const efi::SystemTable)
     // Memory for the things that must exist before the final memory map.
     let info_page = boot.pages(efi::MEM_LOADER_DATA, PAGE, "out of memory for boot information");
     let regions = boot.pages(efi::MEM_LOADER_DATA, (MAX_REGIONS * size_of::<Region>()) as u64, "out of memory for the region table");
-    let map = boot.pages(efi::MEM_LOADER_DATA, MAP_BYTES, "out of memory for the firmware memory map");
-
-    // Page tables. Sized from a first look at the memory map.
-    let (mut size, mut key, mut dsize, mut dver) = (MAP_BYTES as usize, 0usize, 0usize, 0u32);
-    // SAFETY: `map` has MAP_BYTES bytes; the out-parameters outlive the call.
-    if unsafe { ((*bs).get_memory_map)(&mut size, map as *mut u8, &mut key, &mut dsize, &mut dver) } != efi::SUCCESS {
-        fail("cannot read the firmware memory map");
-    }
+    // Loading the image changes the map. Size and build page tables from
+    // a fresh snapshot, reusing the buffer from the early reservation.
+    let (size, dsize, _) = memory_map();
     let mut top = 4u64 << 30;
-    let mut ram = u64::MAX;
     for i in 0..size / dsize {
         // SAFETY: the firmware wrote `size` bytes of descriptors of `dsize` bytes each.
         let d = unsafe { &*((map as usize + i * dsize) as *const efi::MemoryDescriptor) };
         if !matches!(kind_of(d.ty), RegionKind::Firmware | RegionKind::FirmwareMemory) {
             top = top.max(d.phys + d.pages * PAGE);
-            ram = ram.min(d.phys);
         }
     }
     let top = (top + (1 << 30) - 1) & !((1 << 30) - 1);
-    // The crash record's region, at the same place every boot: an offset
-    // from the start of the machine's memory (0 on a PC, 1 GiB on an Arm
-    // virtual machine).
-    let crash = boot.crash_region(if ram == u64::MAX { 0 } else { ram & !0xF_FFFF });
     let root = boot.pages(efi::MEM_SILICA_KERNEL, PAGE, "out of memory for page tables");
     let low = if arch::SPLIT_ROOTS { boot.pages(efi::MEM_SILICA_KERNEL, PAGE, "out of memory for page tables") } else { root };
     let tables = Tables { boot: &boot, root, low };
@@ -855,22 +874,18 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *const efi::SystemTable)
     // between GetMemoryMap and ExitBootServices; if the map changed anyway
     // (the firmware allows one retry), read it again.
     let mut tries = 0;
-    loop {
-        size = MAP_BYTES as usize;
-        // SAFETY: as for the first call.
-        if unsafe { ((*bs).get_memory_map)(&mut size, map as *mut u8, &mut key, &mut dsize, &mut dver) } != efi::SUCCESS {
-            fail("cannot read the firmware memory map");
-        }
+    let (size, dsize) = loop {
+        let (size, dsize, key) = memory_map();
         // SAFETY: `image` is this image's handle and `key` is current.
         if unsafe { ((*bs).exit_boot_services)(image, key) } == efi::SUCCESS {
             arch::console_after_exit();
-            break;
+            break (size, dsize);
         }
         tries += 1;
         if tries == 3 {
             fail("the firmware refused ExitBootServices");
         }
-    }
+    };
     // Where the loader's time went, in counter ticks (the kernel says the
     // counter's rate): finding the volume, reading the files, checking and
     // measuring them, entropy and the machine's secret, the
