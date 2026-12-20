@@ -8,6 +8,8 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     for machine in [62, 183, 243] {
         if let Ok(e) = Elf::parse(data, machine) {
             let _ = e.span();
+            let _ = e.phdr_vaddr();
+            let _ = e.interp();
             for s in e.segments() {
                 assert!(s.data.len() as u64 <= s.memsz);
             }
