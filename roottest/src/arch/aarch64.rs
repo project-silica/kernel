@@ -161,7 +161,24 @@ pub fn vectors_after_yield() -> (u64, u64, bool) {
             out("x20") a, out("x21") b, clobber_abi("C"), options(nostack),
         );
     }
-    (a, b, false)
+    if a != 0 || b != 0 {
+        return (a, b, false);
+    }
+    // Exercise a second return with a timer preemption between SVC and
+    // the first SIMD access. Keep the whole interval in integer assembly
+    // so the compiler cannot trigger the lazy restore before the timer.
+    let (late_a, late_b): (u64, u64);
+    // SAFETY: Yield, read-only counter accesses and declared registers.
+    unsafe {
+        asm!(
+            "mov x8, #4", "svc #0",
+            "mrs x20, cntfrq_el0", "mrs x21, cntvct_el0", "add x20, x21, x20, lsr #7",
+            "2: yield", "mrs x21, cntvct_el0", "cmp x21, x20", "b.lo 2b",
+            "umov x20, v15.d[1]", "umov x21, v7.d[0]",
+            out("x20") late_a, out("x21") late_b, clobber_abi("C"), options(nostack),
+        );
+    }
+    (late_a, late_b, false)
 }
 
 /// Set a non-default rounding mode and thread pointer, yield, and return

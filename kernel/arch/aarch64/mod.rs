@@ -1001,6 +1001,11 @@ impl Hal for Arm {
                     regs[cpu::REG_FPCTL].set(cpu::silica_fp_control());
                     me.fpu_active.set(false);
                     cpu::fpu_trap_el0();
+                } else if from != 0 && me.fpu_need_clear.get() && k.regs(from)[cpu::REG_BY_SVC].get() == 0 {
+                    // An interrupt before the first SIMD access replaced the
+                    // SVC marker. Persist the pending zero in this thread's
+                    // save area before reusing the CPU flag for another thread.
+                    self.flush_thread_state(phys, from);
                 }
                 let to_regs = k.regs(to);
                 me.fpu_need_clear.set(to_regs[cpu::REG_BY_SVC].get() != 0);
