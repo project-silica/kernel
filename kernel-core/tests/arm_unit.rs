@@ -2,7 +2,38 @@
 mod tests {
     use kernel_core::arm::*;
 
+    use silica_abi::{FAULT_FETCH, FAULT_PRESENT, FAULT_WRITE, Fault};
+
     const CLASS: u64 = 0x2F << 26;
+
+    #[test]
+    fn user_fault_never_reads_an_undefined_address() {
+        let stale = || panic!("FAR_EL1 was read without a valid address");
+        for class in 0..64u64 {
+            let esr = class << 26;
+            match class {
+                0x20 | 0x22 | 0x24 | 0x34 => continue,
+                0x00 | 0x0E | 0x18 => assert_eq!(user_fault(esr, stale), (Fault::Instruction, 0, esr)),
+                _ => assert_eq!(user_fault(esr, stale), (Fault::Exception, 0, esr)),
+            }
+        }
+        for class in [0x34u64, 0x20, 0x24] {
+            let status = if class == 0x34 { 0x22 } else { 0x10 };
+            let esr = class << 26 | 1 << 10 | status;
+            assert_eq!(user_fault(esr, stale), (Fault::Exception, 0, esr));
+        }
+    }
+
+    #[test]
+    fn user_fault_preserves_valid_addresses_and_access_bits() {
+        let far = || 0x12340;
+        for esr in [0x22 << 26, 0x34 << 26 | 0x22] {
+            assert_eq!(user_fault(esr, far), (Fault::Exception, far(), esr));
+        }
+        assert_eq!(user_fault(0x20 << 26 | 0x0F, far), (Fault::Page, far(), FAULT_FETCH | FAULT_PRESENT));
+        assert_eq!(user_fault(0x24 << 26 | 0x47, far), (Fault::Page, far(), FAULT_WRITE));
+        assert_eq!(user_fault(0x24 << 26 | 0x07, far), (Fault::Page, far(), 0));
+    }
 
     #[test]
     fn an_serror_is_the_programs_only_when_the_processor_says_it_was_contained() {

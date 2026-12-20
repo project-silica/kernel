@@ -28,7 +28,7 @@ use kernel_core::boot::{BOOT_MAGIC, BOOT_VERSION, BootInfo, Cmdline, PHYS_MAP_BA
 use kernel_core::hal::Hal;
 use kernel_core::mem::{Paddr, Phys};
 use kernel_core::root::RootSpec;
-use silica_abi::{FAULT_FETCH, FAULT_PRESENT, FAULT_WRITE, Fault, Rights};
+use silica_abi::{Fault, Rights};
 
 const BLOCK: u64 = 2 << 20;
 const STACK_SIZE: usize = 64 << 10;
@@ -1385,9 +1385,9 @@ extern "C" fn user_trap(kind: u64) {
         irq(true);
         return;
     }
-    let (esr, far): (u64, u64);
-    // SAFETY: reading the syndrome and fault address of this exception.
-    unsafe { asm!("mrs {}, esr_el1", "mrs {}, far_el1", out(reg) esr, out(reg) far, options(nomem, nostack, preserves_flags)) }
+    let esr: u64;
+    // SAFETY: reading the syndrome of this exception.
+    unsafe { asm!("mrs {}, esr_el1", out(reg) esr, options(nomem, nostack, preserves_flags)) }
     let class = esr >> 26 & 0x3F;
     if class == 0x15 {
         k.syscall();
@@ -1414,21 +1414,13 @@ extern "C" fn user_trap(kind: u64) {
             return;
         }
     }
-    match class {
-        // Instruction abort (0x20) or data abort (0x24) from EL0. Fault
-        // status 0x0C-0x0F is a permission fault: something is mapped.
-        0x20 | 0x24 => {
-            let status = esr & 0x3F;
-            let access = if (0x0C..=0x0F).contains(&status) { FAULT_PRESENT } else { 0 }
-                | if class == 0x24 && esr >> 6 & 1 != 0 { FAULT_WRITE } else { 0 }
-                | if class == 0x20 { FAULT_FETCH } else { 0 };
-            k.fault(Fault::Page, far, access);
-        }
-        // Undefined instruction, illegal execution state, a trapped system
-        // register access: an instruction EL0 may not run.
-        0x00 | 0x0E | 0x18 => k.fault(Fault::Instruction, far, esr),
-        _ => k.fault(Fault::Exception, far, esr),
-    }
+    let (kind, address, detail) = kernel_core::arm::user_fault(esr, || {
+        let far: u64;
+        // SAFETY: user_fault requests FAR_EL1 only for an exception that sets it.
+        unsafe { asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack, preserves_flags)) }
+        far
+    });
+    k.fault(kind, address, detail);
 }
 
 /// Interrupts for this processor until none is pending. `locked`: it
