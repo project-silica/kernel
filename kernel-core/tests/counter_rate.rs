@@ -1,8 +1,8 @@
 //! The timestamp counter's rate measured against a reference timer
-//! (`kernel_core::x86::counter_hz`), on a simulated machine whose
+//! (`kernel_core::amd64::counter_hz`), on a simulated machine whose
 //! processor is taken away at chosen moments, as a loaded host's guest is.
 
-use kernel_core::x86::{PM_TIMER_HZ, counter_hz};
+use kernel_core::amd64::{PM_TIMER_HZ, counter_hz};
 use std::cell::Cell;
 
 const TSC_HZ: u64 = 2_595_000_000;

@@ -286,7 +286,7 @@ fn address_space_table_pool_runs_out_cleanly_and_destroying_it_unmaps_frames() {
 }
 
 /// The memory of an address space another processor has loaded is reused
-/// only once that processor has stopped running on it. On x86_64 every root
+/// only once that processor has stopped running on it. On amd64 every root
 /// maps the kernel too, so a processor runs the kernel through the root it
 /// has loaded even when it is not in user mode: idle, or waiting for its
 /// lock while a global entry holds it. Before this was asked of it, an idle

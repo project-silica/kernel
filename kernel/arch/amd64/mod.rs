@@ -1,7 +1,7 @@
-//! x86_64: boot, the `Hal` implementation, the clock and the panic path.
+//! amd64: boot, the `Hal` implementation, the clock and the panic path.
 //!
 //! Required of the processor: x2APIC, an invariant TSC, XSAVE and NX. Every
-//! x86_64 processor made since 2013 and QEMU (KVM, or TCG with `-cpu max`)
+//! amd64 processor made since 2013 and QEMU (KVM, or TCG with `-cpu max`)
 //! has them; the kernel stops with a message naming the missing one
 //! otherwise. There is no PIC, PIT or xAPIC fallback. The timer is the
 //! TSC-deadline timer; where the platform does not offer it (QEMU's own
@@ -68,7 +68,7 @@ const PTE_A: u64 = 0x20;
 const PTE_D: u64 = 0x40;
 const PTE_PS: u64 = 0x80;
 /// Software-available PTE bits recording the underlying Frame capability's
-/// maximum rights for `Syscall::Protect` (ignored by x86_64 hardware).
+/// maximum rights for `Syscall::Protect` (ignored by amd64 hardware).
 const PTE_SW_MAX_W: u64 = 1 << 9;
 const PTE_SW_MAX_X: u64 = 1 << 10;
 const PTE_NX: u64 = 1 << 63;
@@ -90,10 +90,10 @@ const MSR_X2APIC_TIMER_DIVIDE: u32 = 0x83E;
 const MSR_FS_BASE: u32 = 0xC000_0100;
 const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
 
-/// What the x86_64 layer knows about the machine. Set by the boot processor
+/// What the amd64 layer knows about the machine. Set by the boot processor
 /// before any other starts, then only read; per-processor state is in
 /// `cpu::PerCpu`.
-pub struct X86 {
+pub struct AMD64 {
     tsc_hz: Cell<u64>,
     /// Timestamp counter at monotonic time 0.
     tsc0: Cell<u64>,
@@ -138,14 +138,14 @@ pub struct X86 {
     spec_isolated: Cell<u64>,
 }
 
-struct Global(Kernel<X86>);
+struct Global(Kernel<AMD64>);
 // SAFETY: every processor enters the kernel through `Kernel::enter`, and
 // kernel-core's lock protocol (`smp.rs` there) decides what each may touch.
-// The `X86` fields are written by the boot processor before any other starts.
+// The `AMD64` fields are written by the boot processor before any other starts.
 unsafe impl Sync for Global {}
 
 static KERNEL: Global = Global(Kernel::new(
-    X86 {
+    AMD64 {
         tsc_hz: Cell::new(0),
         tsc0: Cell::new(0),
         ns_per_tick: Cell::new(0),
@@ -175,11 +175,11 @@ static KERNEL: Global = Global(Kernel::new(
 ));
 
 /// The kernel.
-pub fn kernel() -> &'static Kernel<X86> {
+pub fn kernel() -> &'static Kernel<AMD64> {
     &KERNEL.0
 }
 
-impl Hal for X86 {
+impl Hal for AMD64 {
     const IP: usize = REG_RIP;
     const SP: usize = REG_RSP;
     const FP: usize = REG_RBP;
@@ -195,7 +195,7 @@ impl Hal for X86 {
     const USER_TOP: u64 = 0x0000_7FFF_FFFF_F000;
     /// CR3 is the only root: every program's carries the kernel's upper half.
     const KERNEL_IN_ROOT: bool = true;
-    const ARCH_ID: u32 = silica_abi::ARCH_X86_64;
+    const ARCH_ID: u32 = silica_abi::ARCH_AMD64;
     const TLS_REG: usize = REG_FS_BASE;
 
     fn sanitize_flags(flags: u64) -> u64 {
@@ -1146,7 +1146,7 @@ struct InitState(core::cell::UnsafeCell<[u8; 4096 - FPU_OFFSET]>);
 unsafe impl Sync for InitState {}
 static INIT_STATE: InitState = InitState(core::cell::UnsafeCell::new([0; 4096 - FPU_OFFSET]));
 
-impl X86 {
+impl AMD64 {
     /// The monotonic time of TSC value `tsc`.
     #[inline(always)]
     fn ns_at(&self, tsc: u64) -> u64 {
@@ -1329,7 +1329,7 @@ impl X86 {
 }
 
 /// The most an idle processor arms its timer ahead of a deadline, and so
-/// the most it spins waiting for it (`X86::idle`).
+/// the most it spins waiting for it (`AMD64::idle`).
 const WAKE_ADVANCE_MAX_NS: u64 = 50_000;
 
 /// MXCSR and the x87 control word as the processor's initial state has them.
@@ -1481,7 +1481,7 @@ static HAS_CLWB: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool
 static HAS_WAITPKG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Execute `INVPCID` (`kind`: 0 = individual-address, 1 = single-context) for
-/// `pcid` and `addr`. Only called when `X86::invpcid` is true.
+/// `pcid` and `addr`. Only called when `AMD64::invpcid` is true.
 #[inline(always)]
 fn invpcid_exec(kind: u64, pcid: u64, addr: u64) {
     let desc: [u64; 2] = [pcid & 0xFFF, addr];
@@ -1806,17 +1806,17 @@ pub(super) fn init_processor(first: bool) {
     let k = kernel();
     let f1 = cpuid(1, 0);
     let f7 = cpuid(7, 0);
-    // x86-64-v3, NX, x2APIC, XSAVE and a constant TSC (`kernel_core::x86`),
+    // AMD64 v3, NX, x2APIC, XSAVE and a constant TSC (`kernel_core::amd64`),
     // on every processor: the loader checked the boot processor already.
-    let v = kernel_core::x86::check(cpuid);
+    let v = kernel_core::amd64::check(cpuid);
     if let Some(m) = v.missing {
         require(false, m);
     }
     if first && v.tsc_trusted {
         klog!(k, "kernel: the hypervisor reports no invariant TSC; the clock trusts it to count at a constant rate");
     }
-    cpu::percpu().cpu_kind.store(kernel_core::x86::core_kind(cpuid), Ordering::Relaxed);
-    if first && let Some(deep_hint) = kernel_core::x86::mwait_info(cpuid) {
+    cpu::percpu().cpu_kind.store(kernel_core::amd64::core_kind(cpuid), Ordering::Relaxed);
+    if first && let Some(deep_hint) = kernel_core::amd64::mwait_info(cpuid) {
         MWAIT_DEEP_HINT.store(deep_hint, Ordering::Relaxed);
         HAS_MWAIT.store(true, Ordering::Relaxed);
     }
@@ -1942,13 +1942,13 @@ pub(super) fn init_processor(first: bool) {
                 init.add(520).cast::<u64>().write(1 << 63 | xcr0);
             }
         }
-        let feats = kernel_core::x86::cpu_features(cpuid, xcr0 | if pke_fits { 1 << 9 } else { 0 }, pke_fits, (cr4 & (1 << 23)) != 0);
+        let feats = kernel_core::amd64::cpu_features(cpuid, xcr0 | if pke_fits { 1 << 9 } else { 0 }, pke_fits, (cr4 & (1 << 23)) != 0);
         if first {
-            for (dst, &v) in X86_CPU_FEATURES.iter().zip(&feats) {
+            for (dst, &v) in AMD64_CPU_FEATURES.iter().zip(&feats) {
                 dst.store(v, Ordering::Release);
             }
         } else {
-            for (dst, &v) in X86_CPU_FEATURES.iter().zip(&feats) {
+            for (dst, &v) in AMD64_CPU_FEATURES.iter().zip(&feats) {
                 dst.fetch_and(v, Ordering::AcqRel);
             }
         }
@@ -2027,7 +2027,7 @@ unsafe fn init_mitigations(first: bool) {
         // SAFETY: IA32_SPEC_CTRL exists (CPUID.7:EDX[26]); the bits set are enumerated.
         unsafe { wrmsr(0x48, spec) };
     }
-    // What isolating an address space can use (`X86::isolate`): IA32_SPEC_CTRL
+    // What isolating an address space can use (`AMD64::isolate`): IA32_SPEC_CTRL
     // and IBPB (Intel: CPUID.7:EDX 26; AMD: 0x80000008 EBX 14 and 12), STIBP
     // (EDX 27; EBX 15) and SSBD (EDX 31; EBX 24).
     let amd = if cpuid(0x8000_0000, 0)[0] >= 0x8000_0008 { cpuid(0x8000_0008, 0)[1] } else { 0 };
@@ -2428,11 +2428,11 @@ fn kmain_on_cpu(entered: u64, bi: BootInfo) -> ! {
     let mut cpu_kind = [silica_abi::root::CPU_KIND_STANDARD; silica_abi::root::MAX_CPUS];
     let mut numa_ranges = [(0u64, 0u64, 0u8); 64];
     let numa_range_n =
-        collect_x86_topology(&bi, &k.phys, cpus, &mut cpu_llc, &mut cpu_smt_sibling, &mut cpu_numa, &mut cpu_kind, &mut numa_ranges);
+        collect_amd64_topology(&bi, &k.phys, cpus, &mut cpu_llc, &mut cpu_smt_sibling, &mut cpu_numa, &mut cpu_kind, &mut numa_ranges);
     let spec = RootSpec {
         regions,
         elf: image,
-        machine: kernel_core::elf::EM_X86_64,
+        machine: kernel_core::elf::EM_AMD64,
         reserved: &reserved,
         device_top: top,
         ports: true,
@@ -2451,10 +2451,10 @@ fn kmain_on_cpu(entered: u64, bi: BootInfo) -> ! {
         cpu_kind: &cpu_kind[..cpus],
         numa_ranges: &numa_ranges[..numa_range_n],
         cpu_features: [
-            X86_CPU_FEATURES[0].load(Ordering::Acquire),
-            X86_CPU_FEATURES[1].load(Ordering::Acquire),
-            X86_CPU_FEATURES[2].load(Ordering::Acquire),
-            X86_CPU_FEATURES[3].load(Ordering::Acquire),
+            AMD64_CPU_FEATURES[0].load(Ordering::Acquire),
+            AMD64_CPU_FEATURES[1].load(Ordering::Acquire),
+            AMD64_CPU_FEATURES[2].load(Ordering::Acquire),
+            AMD64_CPU_FEATURES[3].load(Ordering::Acquire),
         ],
         last_panic,
     };
@@ -2502,7 +2502,7 @@ fn changed(words: &[kernel_core::hal::Watched]) -> bool {
 }
 
 /// Continue a CRC32C over `data` with the processor's instruction (SSE4.2,
-/// which `kernel_core::x86` requires): eight bytes an instruction, a boot
+/// which `kernel_core::amd64` requires): eight bytes an instruction, a boot
 /// archive of a few megabytes in a fraction of a millisecond.
 fn crc32c(state: u32, data: &[u8]) -> u32 {
     let (words, tail) = data.as_chunks::<8>();
@@ -2522,7 +2522,7 @@ fn crc32c(state: u32, data: &[u8]) -> u32 {
 /// The timer fired: feed the console what waits, and while something
 /// still does, keep the timer armed for it (the scheduler arms it only for
 /// its own deadlines, and `set_timer` takes the console's into account).
-fn console_tick(k: &kernel_core::Kernel<X86>) {
+fn console_tick(k: &kernel_core::Kernel<AMD64>) {
     report_nmis(k);
     let now = k.hal.now();
     serial::drain(now);
@@ -2603,7 +2603,7 @@ fn take_machine_check() -> (bool, bool, bool, u64, u64) {
 /// what it was computing with), and is its fault: reported to its fault
 /// endpoint like any exception (vector 18, the bank's status), as a page
 /// fault would be, and the machine goes on.
-pub fn machine_check_user(k: &kernel_core::Kernel<X86>) {
+pub fn machine_check_user(k: &kernel_core::Kernel<AMD64>) {
     let mcg = rdmsr(MSR_MCG_STATUS);
     let (any, uc, pcc, status, addr) = take_machine_check();
     mc_write(MSR_MCG_STATUS, 0);
@@ -2660,7 +2660,7 @@ pub fn nmi() {
 }
 
 /// Say the NMIs and corrected machine checks taken since the last time.
-fn report_nmis(k: &kernel_core::Kernel<X86>) {
+fn report_nmis(k: &kernel_core::Kernel<AMD64>) {
     if NMI_PENDING.load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -2730,7 +2730,7 @@ pub(super) fn check_uncached(phys: &Phys, pa: u64, what: &str) {
 }
 
 /// The timestamp counter's frequency measured against the ACPI PM timer at
-/// `port` (`kernel_core::x86::counter_hz`: samples of 10 ms, 35,795 of its
+/// `port` (`kernel_core::amd64::counter_hz`: samples of 10 ms, 35,795 of its
 /// ticks, whose ends are readings bracketed by the counter, so a host
 /// preempting the virtual processor between readings is not taken for
 /// time). `None` when the timer does not count: a sample that has taken
@@ -2741,7 +2741,7 @@ fn pm_timer_hz(port: u16) -> Option<u64> {
         let at = kernel().hal.port_io(port, 4, false, 0);
         (before, at, rdtsc())
     };
-    let hz = kernel_core::x86::counter_hz(kernel_core::x86::PM_TIMER_HZ, 0xFF_FFFF, 35_795, 1 << 33, read);
+    let hz = kernel_core::amd64::counter_hz(kernel_core::amd64::PM_TIMER_HZ, 0xFF_FFFF, 35_795, 1 << 33, read);
     if hz.is_none() {
         klog!(kernel(), "kernel: the ACPI PM timer does not count; the timestamp counter is not measured against it");
     }
@@ -2749,13 +2749,13 @@ fn pm_timer_hz(port: u16) -> Option<u64> {
 }
 
 static HAS_MWAIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static X86_CPU_FEATURES: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+static AMD64_CPU_FEATURES: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
 static MWAIT_DEEP_HINT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn collect_x86_topology(
+fn collect_amd64_topology(
     bi: &BootInfo,
     phys: &Phys,
     cpus: usize,
@@ -2765,8 +2765,8 @@ fn collect_x86_topology(
     cpu_kind: &mut [u8; silica_abi::root::MAX_CPUS],
     numa_ranges: &mut [(u64, u64, u8); 64],
 ) -> usize {
-    let llc_shift = kernel_core::x86::llc_shift(cpuid);
-    let smt_shift = kernel_core::x86::smt_shift(cpuid);
+    let llc_shift = kernel_core::amd64::llc_shift(cpuid);
+    let smt_shift = kernel_core::amd64::smt_shift(cpuid);
     let mut apic = [0u32; silica_abi::root::MAX_CPUS];
     for i in 0..cpus {
         if let Some(pc) = cpu::percpu_of(i) {

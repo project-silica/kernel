@@ -124,7 +124,7 @@ _start:
 /// The console UART's virtual address (0: none known).
 static UART: AtomicU64 = AtomicU64::new(0);
 /// The console's lock, its bytes not yet sent (16 KiB), and when it must be
-/// fed again (`u64::MAX`: nothing waits): as on x86_64 (`serial.rs`), the
+/// fed again (`u64::MAX`: nothing waits): as on amd64 (`serial.rs`), the
 /// UART is given what its FIFO takes and never waited for; every processor
 /// arms its timer no later than `CONSOLE_DUE`.
 static CONSOLE_LOCK: kernel_core::lock::Lock = kernel_core::lock::Lock::new();
@@ -193,7 +193,7 @@ impl Write for Out {
 }
 
 /// The crash record's region (`kernel_core::crash`, physical; 0: none), and
-/// this kernel's part in writing it. As on x86_64.
+/// this kernel's part in writing it. As on amd64.
 static CRASH: AtomicU64 = AtomicU64::new(0);
 static RECORD: kernel_core::crash::Recorder = kernel_core::crash::Recorder::new();
 
@@ -695,7 +695,7 @@ impl Arm {
     /// translations cached for each address space: it has an ASID per
     /// processor for that processor's current generation, kept in its
     /// header page (words owned by this module from offset 2048, as on
-    /// x86_64). A processor hands out its ASIDs in order; when they run out
+    /// amd64). A processor hands out its ASIDs in order; when they run out
     /// it starts a new generation, so every address space takes a fresh one
     /// there. An ASID is dropped from this processor's TLB as it is handed
     /// out, so whatever an earlier holder left cached is gone first. ASID 0
@@ -1122,7 +1122,7 @@ impl Hal for Arm {
         // than when it must be fed again.
         console_drain(self.now());
         let until = until.min(CONSOLE_DUE.load(Ordering::Relaxed));
-        // Watch for work first, as on x86; without `words` (or once `watch`
+        // Watch for work first, as on amd64; without `words` (or once `watch`
         // decayed to 0), halt immediately.
         let me = percpu();
         let budget = if kernel_core::sched::IDLE_WATCH_NS == 0 {
@@ -1225,7 +1225,7 @@ impl Hal for Arm {
             return;
         }
         gic::kick(them.mpidr.load(Ordering::Relaxed));
-        // Bounded as on x86_64: sent again after a second, then named.
+        // Bounded as on amd64: sent again after a second, then named.
         let mut stall = kernel_core::smp::Stall::new();
         let mut resent = false;
         while wait && them.mode.is_user() {
@@ -1258,7 +1258,7 @@ impl Hal for Arm {
     }
 
     fn wait_left(&self, cpu: usize, request: &kernel_core::lock::Leave) {
-        // Never asked here (`KERNEL_IN_ROOT` is false), but as on x86: it
+        // Never asked here (`KERNEL_IN_ROOT` is false), but as on amd64: it
         // answers while it waits for its lock.
         let mut stall = kernel_core::smp::Stall::new();
         while !request.answered() {
@@ -1365,7 +1365,7 @@ extern "C" fn user_trap(kind: u64) {
     k.enter();
     if kind == 2 {
         // An SError from a program: its fault when the processor says the
-        // error was contained (as an x86 machine check in user mode is);
+        // error was contained (as an amd64 machine check in user mode is);
         // the machine stops when nothing says so (`kernel_core::arm::serror`).
         let esr: u64;
         // SAFETY: reading the syndrome of this exception.
@@ -1787,7 +1787,7 @@ static EMPTY_ROOT: Table = Table(UnsafeCell::new([0; 512]));
 #[inline(always)]
 fn changed(words: &[kernel_core::hal::Watched]) -> bool {
     words.iter().any(|w| {
-        // SAFETY: as on x86_64: `at` is in the kernel's window on physical
+        // SAFETY: as on amd64: `at` is in the kernel's window on physical
         // memory, in a frame of RAM live when the scheduler gathered it; a
         // read of reused memory only makes the kernel look again under the
         // lock. The device's write is seen through coherent DMA.

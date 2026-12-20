@@ -40,7 +40,7 @@ pub enum SError {
     Corrected,
     /// An uncorrected error the processor says was contained (the RAS
     /// extension's unrecoverable, restartable or recoverable kinds): the
-    /// program consumed it, so it is the program's fault, as an x86 machine
+    /// program consumed it, so it is the program's fault, as an amd64 machine
     /// check in user mode is.
     Contained,
     /// Nothing says it was contained (a processor without the RAS

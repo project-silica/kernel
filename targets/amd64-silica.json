@@ -8,13 +8,13 @@
   "features": "-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,+soft-float",
   "linker": "rust-lld",
   "linker-flavor": "gnu-lld",
-  "llvm-target": "x86_64-projectsilica-silica",
+  "llvm-target": "amd64-projectsilica-silica",
   "vendor": "projectsilica",
   "os": "silica",
   "env": "kernel",
   "max-atomic-width": 64,
   "metadata": {
-    "description": "Silica kernel, x86_64",
+    "description": "Silica kernel, amd64",
     "host_tools": false,
     "std": false,
     "tier": 3

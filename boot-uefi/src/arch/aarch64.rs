@@ -15,7 +15,7 @@
 //!   attributes with Silica's.
 //! - Test status (test images only, the `harness` feature): a test harness
 //!   (QEMU with semihosting) is told the exit code through the semihosting
-//!   exit call, with the same value encoding as x86's debug-exit device;
+//!   exit call, with the same value encoding as amd64's debug-exit device;
 //!   only when the command line asks for it, because on hardware without a
 //!   debugger the call is an exception.
 
@@ -169,7 +169,7 @@ pub fn print(s: &str) {
 #[cfg(feature = "harness")]
 pub fn tell(code: u8) {
     // SYS_EXIT_EXTENDED with ADP_Stopped_ApplicationExit; the status is
-    // encoded as x86's debug-exit device reports it, (code << 1) | 1.
+    // encoded as amd64's debug-exit device reports it, (code << 1) | 1.
     let block = [0x2_0026u64, (code as u64) << 1 | 1];
     // SAFETY: the semihosting call reads the two-word block and ends
     // the emulation.

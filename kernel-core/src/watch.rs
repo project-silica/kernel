@@ -295,7 +295,7 @@ impl<H: Hal> Kernel<H> {
             self.loud(w);
         }
         // The flag is cleared before the news is read (the atomic
-        // read-modify-write orders them on x86; a fence on the rest).
+        // read-modify-write orders them on amd64; a fence on the rest).
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         for (line, w) in self.watched().filter(|(_, w)| w.cpu.get() == me) {
             let Some(word) = self.word(w) else { continue };

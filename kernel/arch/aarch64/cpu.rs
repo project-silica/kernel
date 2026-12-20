@@ -163,7 +163,7 @@ pub unsafe fn install(p: &'static PerCpu) {
     // (Cortex-A53, A57, A72), which the user programs are built for, the
     // instruction that sets it is undefined and SCTLR_EL1 bit 23 is RES1:
     // neither is touched there, and the kernel runs without that guard, as
-    // on x86_64 without SMAP (the boot says so).
+    // on amd64 without SMAP (the boot says so).
     if has_pan() {
         // SAFETY: boot-time setup of this processor, PAN implemented.
         unsafe {

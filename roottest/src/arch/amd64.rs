@@ -1,4 +1,4 @@
-//! What the in-OS tests do differently on x86_64.
+//! What the in-OS tests do differently on amd64.
 
 use core::arch::asm;
 use libsys::Message;

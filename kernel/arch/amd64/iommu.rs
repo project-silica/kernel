@@ -225,10 +225,10 @@ struct State {
     /// Each I/O APIC's identifier and source identifier, from the DMAR.
     ioapics: [(u8, u16); MAX_IOAPICS],
     ioapic_count: usize,
-    scopes: [kernel_core::x86::Scope; kernel_core::x86::MAX_SCOPES],
+    scopes: [kernel_core::amd64::Scope; kernel_core::amd64::MAX_SCOPES],
     nscopes: usize,
     /// Mapped ECAM configuration windows: `(segment, va_first_bus, first, last)`.
-    ecam: [(u16, u64, u8, u8); kernel_core::x86::MAX_WINDOWS],
+    ecam: [(u16, u64, u8, u8); kernel_core::amd64::MAX_WINDOWS],
     windows: usize,
 }
 
@@ -260,10 +260,10 @@ static STATE: Racy = Racy(UnsafeCell::new(State {
     eime: false,
     ioapics: [(0, 0); MAX_IOAPICS],
     ioapic_count: 0,
-    scopes: [kernel_core::x86::Scope { sub: false, start_bus: 0, path: [(0, 0); kernel_core::x86::MAX_PATH], len: 0 };
-        kernel_core::x86::MAX_SCOPES],
+    scopes: [kernel_core::amd64::Scope { sub: false, start_bus: 0, path: [(0, 0); kernel_core::amd64::MAX_PATH], len: 0 };
+        kernel_core::amd64::MAX_SCOPES],
     nscopes: 0,
-    ecam: [(0, 0, 0, 0); kernel_core::x86::MAX_WINDOWS],
+    ecam: [(0, 0, 0, 0); kernel_core::amd64::MAX_WINDOWS],
     windows: 0,
 }));
 static LOCK: Lock = Lock::new();
@@ -567,7 +567,7 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
                 if let Some((mmio, from_phys_map)) = mapped
                     && s.n < MAX_UNITS
                 {
-                    let include_all = field(4, 1).unwrap_or(0) as u8 & kernel_core::x86::INCLUDE_PCI_ALL != 0;
+                    let include_all = field(4, 1).unwrap_or(0) as u8 & kernel_core::amd64::INCLUDE_PCI_ALL != 0;
                     if include_all {
                         s.segments[seg_idx].all_covered = true;
                     }
@@ -602,8 +602,8 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
                         match sc.kind {
                             1 | 2 => {
                                 let elems = sc.path_len as usize;
-                                if s.nscopes < kernel_core::x86::MAX_SCOPES && (1..=kernel_core::x86::MAX_PATH).contains(&elems) {
-                                    let mut scope = kernel_core::x86::Scope {
+                                if s.nscopes < kernel_core::amd64::MAX_SCOPES && (1..=kernel_core::amd64::MAX_PATH).contains(&elems) {
+                                    let mut scope = kernel_core::amd64::Scope {
                                         sub: sc.kind == 2,
                                         start_bus: sc.start_bus,
                                         len: sc.path_len,
@@ -617,8 +617,8 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
                                     klog!(
                                         super::kernel(),
                                         "kernel: a device scope of the IOMMU at {base:#x} has an empty path or one longer than {} elements, or is past the {} kept; the devices only it names are not confined",
-                                        kernel_core::x86::MAX_PATH,
-                                        kernel_core::x86::MAX_SCOPES
+                                        kernel_core::amd64::MAX_PATH,
+                                        kernel_core::amd64::MAX_SCOPES
                                     );
                                 }
                             }
@@ -698,7 +698,7 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
     }
     s.four_levels = widths & 0b100 != 0;
     let top = 1u64 << mgaw.min(if s.four_levels { 48 } else { 39 });
-    let global_remap = kernel_core::x86::ir_policy_enabled(&ir_info[..s.n]);
+    let global_remap = kernel_core::amd64::ir_policy_enabled(&ir_info[..s.n]);
     // A context table pool covering every bus across all driven segments (from MCFG).
     let mcfg = super::acpi_table(bi, phys, b"MCFG");
     let total_buses: u64 = s.segments[..s.nsegments]
@@ -712,7 +712,7 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
             for seg_i in 0..s.nsegments {
                 let seg = s.segments[seg_i].id;
                 for w in silica_formats::acpi::mcfg_windows(t, seg) {
-                    let va_first = if kernel_core::x86::ecam_window_fits(w, bi.phys_map_len) {
+                    let va_first = if kernel_core::amd64::ecam_window_fits(w, bi.phys_map_len) {
                         Some(phys.ptr(w.0 + ((w.1 as u64) << 20)) as u64)
                     } else if w.1 <= w.2 && w.0.is_multiple_of(1 << 20) {
                         let pa_first = w.0.checked_add((w.1 as u64) << 20);
@@ -722,7 +722,7 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
                         None
                     };
                     if let Some(va) = va_first {
-                        if s.windows == kernel_core::x86::MAX_WINDOWS {
+                        if s.windows == kernel_core::amd64::MAX_WINDOWS {
                             klog!(
                                 super::kernel(),
                                 "kernel: more than {} MCFG windows; devices below the bridges of the rest are not confined",
@@ -752,7 +752,7 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
         let seg = raw_ioapic_segs[i];
         let st: &State = s;
         if let Some(sid) =
-            kernel_core::x86::resolve_scope_sid(sc.start_bus, &sc.path[..sc.path_len as usize], |b, df| bridge(st, seg, b, df))
+            kernel_core::amd64::resolve_scope_sid(sc.start_bus, &sc.path[..sc.path_len as usize], |b, df| bridge(st, seg, b, df))
         {
             s.ioapics[s.ioapic_count] = (sc.enum_id, sid);
             s.ioapic_count += 1;
@@ -803,7 +803,7 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
             if sc.kind == 1 && sc.path_len > 0 {
                 let st: &State = s;
                 if let Some(sid) =
-                    kernel_core::x86::resolve_scope_sid(sc.start_bus, &sc.path[..sc.path_len as usize], |b, df| bridge(st, 0, b, df))
+                    kernel_core::amd64::resolve_scope_sid(sc.start_bus, &sc.path[..sc.path_len as usize], |b, df| bridge(st, 0, b, df))
                 {
                     if nbindings < MAX_RMRR_ENTRIES {
                         rmrr_bindings[nbindings] = (sid, lo, hi);
@@ -831,26 +831,26 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
     // Validate RMRR entry/device/page budgets strictly (fail closed on any
     // overflow rather than enabling `GCMD_TE` with missing RMRR identity maps).
     let mut rmrr_sids = [0u16; MAX_RMRR_DEVS];
-    let (nrmrr_sids, rmrr_pages) = match kernel_core::x86::plan_rmrr_pages(
+    let (nrmrr_sids, rmrr_pages) = match kernel_core::amd64::plan_rmrr_pages(
         &rmrr_bindings[..nbindings],
         bindings_overflow,
-        kernel_core::x86::RmrrBudget { max_entries: MAX_RMRR_ENTRIES, max_devs: MAX_RMRR_DEVS, max_pages: MAX_RMRR_PAGES },
+        kernel_core::amd64::RmrrBudget { max_entries: MAX_RMRR_ENTRIES, max_devs: MAX_RMRR_DEVS, max_pages: MAX_RMRR_PAGES },
         s.four_levels,
         s.large,
         &mut rmrr_sids,
     ) {
         Ok(plan) => plan,
-        Err(kernel_core::x86::RmrrBudgetError::TooManyEntries) => {
+        Err(kernel_core::amd64::RmrrBudgetError::TooManyEntries) => {
             klog!(super::kernel(), "ERROR: iommu: DMAR RMRR bindings exceed {MAX_RMRR_ENTRIES}; aborting IOMMU confinement");
             abort_confinement(s);
             return;
         }
-        Err(kernel_core::x86::RmrrBudgetError::TooManyDevices) => {
+        Err(kernel_core::amd64::RmrrBudgetError::TooManyDevices) => {
             klog!(super::kernel(), "ERROR: iommu: DMAR RMRR devices exceed {MAX_RMRR_DEVS}; aborting IOMMU confinement");
             abort_confinement(s);
             return;
         }
-        Err(kernel_core::x86::RmrrBudgetError::PageBudgetExceeded { needed, limit }) => {
+        Err(kernel_core::amd64::RmrrBudgetError::PageBudgetExceeded { needed, limit }) => {
             klog!(
                 super::kernel(),
                 "ERROR: iommu: DMAR RMRR SLPT requirement ({needed} pages) exceeds budget ({limit}); aborting IOMMU confinement"
@@ -1048,7 +1048,7 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
         start(phys, &mut u, unit_root, s.status + (i as u64) * 8, unit_irt);
         // Its fault interrupt, to the boot processor (using FEUADDR under EIME
         // when this unit has IR+EIM enabled and BSP's x2APIC ID >= 0xFF).
-        let fmsi = kernel_core::x86::fault_msi(boot_apic, unit_irt.is_some(), FAULT_VECTOR as u8);
+        let fmsi = kernel_core::amd64::fault_msi(boot_apic, unit_irt.is_some(), FAULT_VECTOR as u8);
         u.fault_irq = fmsi.is_some();
         if let Some((fedata, feaddr, feuaddr)) = fmsi {
             w32(u.mmio, FEDATA, fedata);
@@ -1082,7 +1082,7 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
                     );
                     for sc in &s.scopes[u.scope_start..u.scope_end] {
                         let st: &State = s;
-                        if let Some(sid) = kernel_core::x86::resolve_scope_sid(sc.start_bus, &sc.path[..sc.len as usize], |b, df| {
+                        if let Some(sid) = kernel_core::amd64::resolve_scope_sid(sc.start_bus, &sc.path[..sc.len as usize], |b, df| {
                             bridge(st, u.segment, b, df)
                         }) {
                             let kind = if sc.sub { "sub-hierarchy" } else { "endpoint" };
@@ -1203,7 +1203,7 @@ pub fn top() -> u64 {
     TOP.load(Ordering::Acquire)
 }
 
-/// Whether the active x86_64 IOMMU backend is AMD-Vi (rather than Intel VT-d).
+/// Whether the active amd64 IOMMU backend is AMD-Vi (rather than Intel VT-d).
 #[inline(always)]
 pub fn is_amd_vi() -> bool {
     super::amd_vi::active()
@@ -1233,9 +1233,9 @@ pub fn unit_remaps(source: u64) -> bool {
     LOCK.lock();
     // SAFETY: under `LOCK`.
     let s = unsafe { &*STATE.0.get() };
-    let mut caps = [kernel_core::x86::UnitIr::default(); MAX_UNITS];
+    let mut caps = [kernel_core::amd64::UnitIr::default(); MAX_UNITS];
     for (dst, u) in caps[..s.n].iter_mut().zip(&s.units[..s.n]) {
-        *dst = kernel_core::x86::UnitIr {
+        *dst = kernel_core::amd64::UnitIr {
             segment: u.segment,
             include_all: u.include_all,
             remap: u.remap,
@@ -1243,7 +1243,8 @@ pub fn unit_remaps(source: u64) -> bool {
             scope_end: u.scope_end,
         };
     }
-    let remaps = kernel_core::x86::unit_remaps(source, true, &caps[..s.n], &s.scopes[..s.nscopes], |bus, devfn| bridge(s, seg, bus, devfn));
+    let remaps =
+        kernel_core::amd64::unit_remaps(source, true, &caps[..s.n], &s.scopes[..s.nscopes], |bus, devfn| bridge(s, seg, bus, devfn));
     LOCK.unlock();
     remaps
 }
@@ -1345,7 +1346,7 @@ pub fn attach(phys: &Phys, id: u64, root: Paddr) -> Result<Paddr, Error> {
         } else {
             st.units[..st.n].iter().any(|u| {
                 u.seg_idx as usize == seg_idx
-                    && kernel_core::x86::covered_seg(id as u32, seg, false, &st.scopes[u.scope_start..u.scope_end], |bus, devfn| {
+                    && kernel_core::amd64::covered_seg(id as u32, seg, false, &st.scopes[u.scope_start..u.scope_end], |bus, devfn| {
                         bridge(st, seg, bus, devfn)
                     })
             })
@@ -1506,7 +1507,7 @@ pub fn flush_range(phys: &Phys, root: Paddr, vaddr: u64, bits: u8) {
     // SAFETY: under `LOCK`; the header word is the kernel's.
     let (s, did) = unsafe { (&*STATE.0.get(), *header(phys, root)) };
     if did != 0 {
-        let desc = kernel_core::x86::vtd_iotlb_desc(did, vaddr, bits, s.mamv);
+        let desc = kernel_core::amd64::vtd_iotlb_desc(did, vaddr, bits, s.mamv);
         invalidate(phys, s, &[desc]);
     }
     LOCK.unlock();
@@ -1612,7 +1613,7 @@ pub fn fault(phys: &Phys, now: u64) -> Refused {
     for u in &s.units[..s.n] {
         let seg_idx = u.seg_idx as usize;
         let seg_hi = (u.segment as u32) << 16;
-        let drained = kernel_core::x86::drain_faults_bounded(u.fault_count, |i| {
+        let drained = kernel_core::amd64::drain_faults_bounded(u.fault_count, |i| {
             let at = u.fault_regs + i * 16;
             let hi = r64(u.mmio, at + 8);
             if hi >> 63 == 0 {

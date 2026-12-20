@@ -8,7 +8,7 @@
 #![deny(unsafe_code)]
 
 #[cfg(target_arch = "x86_64")]
-#[path = "arch/x86_64.rs"]
+#[path = "arch/amd64.rs"]
 #[allow(unsafe_code)]
 mod arch;
 #[cfg(target_arch = "aarch64")]
@@ -19,14 +19,14 @@ mod arch;
 mod buffer;
 
 /// The thread block: what each thread of a program keeps at its thread
-/// pointer (x86_64 FS base, aarch64 TPIDR_EL0), which the processor keeps
+/// pointer (amd64 FS base, aarch64 TPIDR_EL0), which the processor keeps
 /// for each thread (the kernel saves it with the thread's registers) and the
 /// thread sets itself, so a thread finds its own state without asking
 /// anyone. Two words: the address of the thread's IPC buffer
 /// ([`block::IPC_BUFFER`]) and one its runtime keeps ([`block::RUNTIME`]).
 /// Where they are from the pointer is the ELF TLS ABI's: thread-local data
 /// (`#[thread_local]`, C `_Thread_local`) goes beside the block, below it
-/// on x86_64 and above its reserved bytes on aarch64.
+/// on amd64 and above its reserved bytes on aarch64.
 pub mod block {
     pub use crate::arch::{
         BLOCK_ABOVE, BLOCK_BELOW, BLOCK_WORD as WORD_AT, block_init as init, set_thread_pointer as set, thread_entry, thread_pointer,
@@ -46,7 +46,7 @@ use silica_abi::NONBLOCK;
 pub use silica_abi::Syscall;
 pub use silica_abi::root;
 pub use silica_abi::{
-    ARCH_AARCH64, ARCH_RISCV64, ARCH_X86_64, ASPACE_IO, ASPACE_ISOLATED, Error, FAULT_CONTINUE, FAULT_FETCH, FAULT_LABEL, FAULT_MAP,
+    ARCH_AARCH64, ARCH_AMD64, ARCH_RISCV64, ASPACE_IO, ASPACE_ISOLATED, Error, FAULT_CONTINUE, FAULT_FETCH, FAULT_LABEL, FAULT_MAP,
     FAULT_PRESENT, FAULT_RESUME, FAULT_WRITE, FRAME_CACHED, Fault, GIGA_BITS, IPC_BUFFER_BITS, IRQ_ACTIVE_LOW, IRQ_LEVEL, IRQ_LINES,
     IRQ_MSI, KEEP, LARGE_BITS, LISTEN_SHIFT, MsgInfo, ObjectType, PAGE_BITS, REGS_HAS_FPU, REGS_INCLUDE_FPU, REGS_READ, REGS_VERSION,
     REGS_WRITE, Rights, SAME, SCHED_CPU_MASK, SCHED_DEADLINE, SCHED_DEFAULT_WEIGHT, SCHED_FAIR, SCHED_MAX_WEIGHT, THREAD_FPU_BYTES,

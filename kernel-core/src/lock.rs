@@ -41,9 +41,9 @@ impl Lock {
             }
         }
     }
-    /// Take the lock if it is free, without waiting. This is what the x86_64
+    /// Take the lock if it is free, without waiting. This is what the amd64
     /// system-call entry does with one XCHG before it saves the registers
-    /// (`kernel/arch/x86_64/cpu.rs`); the loom models run it in its place.
+    /// (`kernel/arch/amd64/cpu.rs`); the loom models run it in its place.
     pub fn try_lock(&self) -> bool {
         !self.0.swap(true, Ordering::Acquire)
     }
@@ -221,7 +221,7 @@ impl Presence {
     // while the owner stores "kernel" may see the old "user" and then
     // interrupts a processor that has already left, which costs an
     // interrupt and nothing else. So no store needs to be sequentially
-    // consistent, and on x86 none is a locked instruction: two of the
+    // consistent, and on amd64 none is a locked instruction: two of the
     // three atomic read-modify-writes a system call made are gone.
 
     /// The processor came into the kernel (registers saved, lock not yet taken),
@@ -279,7 +279,7 @@ impl Presence {
         self.0.load(Ordering::Acquire) == KERNEL
     }
     /// Raw pointer to the underlying presence byte, for hardware address
-    /// monitoring (`MONITOR`/`MWAIT` on x86_64).
+    /// monitoring (`MONITOR`/`MWAIT` on amd64).
     #[cfg(not(loom))]
     pub fn as_ptr(&self) -> *const u8 {
         self.0.as_ptr()

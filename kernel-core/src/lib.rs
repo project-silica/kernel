@@ -19,6 +19,7 @@ pub mod cap;
 pub mod crash;
 /// The image format readers (their own crate, shared with the loader and userspace).
 pub use silica_formats::{acpi, elf, ramdisk};
+pub mod amd64;
 #[cfg(test)]
 mod exhaustive;
 pub mod hal;
@@ -39,7 +40,6 @@ pub mod thread;
 pub mod untyped;
 pub mod vm;
 pub mod watch;
-pub mod x86;
 
 pub use kernel::Kernel;
 

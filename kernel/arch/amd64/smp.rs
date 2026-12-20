@@ -4,7 +4,7 @@
 //! each one a kernel stack, an interrupt stack and a table page out of free
 //! memory (with unmapped guard pages below both stacks), and starts them all
 //! at once with a broadcast INIT and STARTUP. An application processor
-//! begins in real mode in a page below 1 MiB (`TRAMPOLINE`), gets to long
+//! begins in real mode in a page below 1 MiB (`ap_start`), gets to long
 //! mode on a throw-away page table, jumps to `ap_entry` in the kernel,
 //! finds its stack by its APIC identifier and joins the scheduler. The boot
 //! processor closes admission before giving userspace its processor count.
@@ -51,32 +51,49 @@ static SLOTS: Slots =
 static SLOT_COUNT: AtomicU64 = AtomicU64::new(0);
 static KERNEL_CR3: AtomicU64 = AtomicU64::new(0);
 
-// Real mode to long mode, position-independent: it finds its own address
-// from CS. Written out as machine code because it mixes 16-, 32- and 64-bit
-// code and must be copied below 1 MiB.
-//
-//   00  cli; cld; mov ax, cs; mov ds, ax
-//   06  xor ebx, ebx; mov bx, cs; shl ebx, 4        ebx = address of this page
-//   0f  lgdt [0xa0]
-//   15  mov eax, cr0; or eax, 1; mov cr0, eax         protected mode
-//   1f  jmp far [0xa8]                                to 0x24, 32-bit code
-//   24  mov ax, 0x10; mov ds, ax; mov ss, ax; mov es, ax
-//   2e  mov eax, cr4; or eax, 0x20; mov cr4, eax      PAE
-//   37  mov eax, [ebx + 0xb8]; mov cr3, eax           the temporary page table
-//   40  mov ecx, 0xc0000080; rdmsr; or eax, 0x900; wrmsr   long mode, NX
-//   4e  mov eax, cr0; or eax, 0x80010000; mov cr0, eax     paging
-//   59  jmp far [ebx + 0xb0]                          to 0x5f, 64-bit code
-//   5f  mov ebx, ebx; mov rax, [rbx + 0xc0]; jmp rax  into the kernel
-//   80  GDT: null, 32-bit code, data, 64-bit code
-//   a0  GDT pointer   a8  far pointer to 0x24   b0  far pointer to 0x5f
-//   b8  page table (32 bits)   c0  kernel entry (64 bits)
-const TRAMPOLINE: [u8; 0x6A] = [
-    0xFA, 0xFC, 0x8C, 0xC8, 0x8E, 0xD8, 0x66, 0x31, 0xDB, 0x8C, 0xCB, 0x66, 0xC1, 0xE3, 0x04, 0x66, 0x0F, 0x01, 0x16, 0xA0, 0x00, 0x0F,
-    0x20, 0xC0, 0x66, 0x83, 0xC8, 0x01, 0x0F, 0x22, 0xC0, 0x66, 0xFF, 0x2E, 0xA8, 0x00, 0x66, 0xB8, 0x10, 0x00, 0x8E, 0xD8, 0x8E, 0xD0,
-    0x8E, 0xC0, 0x0F, 0x20, 0xE0, 0x83, 0xC8, 0x20, 0x0F, 0x22, 0xE0, 0x8B, 0x83, 0xB8, 0x00, 0x00, 0x00, 0x0F, 0x22, 0xD8, 0xB9, 0x80,
-    0x00, 0x00, 0xC0, 0x0F, 0x32, 0x0D, 0x00, 0x09, 0x00, 0x00, 0x0F, 0x30, 0x0F, 0x20, 0xC0, 0x0D, 0x00, 0x00, 0x01, 0x80, 0x0F, 0x22,
-    0xC0, 0xFF, 0xAB, 0xB0, 0x00, 0x00, 0x00, 0x89, 0xDB, 0x48, 0x8B, 0x83, 0xC0, 0x00, 0x00, 0x00, 0xFF, 0xE0,
-];
+// A STARTUP IPI enters at CS:0 with CS based at the low page. Use that
+// base for all data until the far jump. Set PE and PG together with PAE
+// and EFER.LME already armed. The only code descriptor is long mode.
+// There is no stack and all APs share this read-only instruction stream.
+// The .org directives bound the two blocks and fix their copied offsets.
+global_asm!(
+    r#"
+.pushsection .rodata.ap_start, "a"
+.global ap_start
+ap_start:
+    .code16
+    cli
+    cld
+    mov ax, cs
+    mov ds, ax
+    lgdt [0xa0]
+    mov eax, cr4
+    or eax, 0x20
+    mov cr4, eax
+    mov eax, [0xb8]
+    mov cr3, eax
+    mov ecx, 0xc0000080
+    rdmsr
+    or eax, 0x900
+    wrmsr
+    mov eax, cr0
+    or eax, 0x80010001
+    mov cr0, eax
+    # Far jump through the page's absolute offset and kernel selector.
+    .byte 0x66, 0xff, 0x2e
+    .short 0xb0
+    .org 0x50
+    .code64
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    jmp qword ptr [rip + .Lap_entry_ptr]
+    .org 0xc0
+.Lap_entry_ptr:
+.popsection
+"#
+);
 
 global_asm!(
     r#"
@@ -129,6 +146,7 @@ ap_entry:
 );
 
 unsafe extern "C" {
+    static ap_start: [u8; 0xC0];
     static ap_entry: u8;
 }
 
@@ -295,15 +313,15 @@ pub fn prepare(bi: &BootInfo, phys: &Phys, regions: &mut RegionTable, kernel_roo
 
         let p = phys.ptr(low);
         core::ptr::write_bytes(p, 0, PAGE as usize);
-        core::ptr::copy_nonoverlapping(TRAMPOLINE.as_ptr(), p, TRAMPOLINE.len());
-        let gdt: [u64; 4] = [0, 0x00CF_9A00_0000_FFFF, 0x00CF_9200_0000_FFFF, 0x00AF_9A00_0000_FFFF];
-        p.add(0x80).cast::<[u64; 4]>().write_unaligned(gdt);
-        p.add(0xA0).cast::<u16>().write_unaligned(31);
+        core::ptr::copy_nonoverlapping(ap_start.as_ptr(), p, ap_start.len());
+        // Match the kernel's selectors. Set accessed bits up front so
+        // concurrent APs do not have to modify the shared descriptors.
+        let gdt: [u64; 3] = [0, 0x00AF_9B00_0000_FFFF, 0x00CF_9300_0000_FFFF];
+        p.add(0x80).cast::<[u64; 3]>().write_unaligned(gdt);
+        p.add(0xA0).cast::<u16>().write_unaligned((core::mem::size_of_val(&gdt) - 1) as u16);
         p.add(0xA2).cast::<u32>().write_unaligned(low as u32 + 0x80);
-        p.add(0xA8).cast::<u32>().write_unaligned(low as u32 + 0x24);
-        p.add(0xAC).cast::<u16>().write_unaligned(0x08);
-        p.add(0xB0).cast::<u32>().write_unaligned(low as u32 + 0x5F);
-        p.add(0xB4).cast::<u16>().write_unaligned(0x18);
+        p.add(0xB0).cast::<u32>().write_unaligned(low as u32 + 0x50);
+        p.add(0xB4).cast::<u16>().write_unaligned(0x08);
         p.add(0xB8).cast::<u32>().write_unaligned(pml4 as u32);
         p.add(0xC0).cast::<u64>().write_unaligned(&raw const ap_entry as u64);
         START_PAGE.store(low, Ordering::Release);
@@ -351,7 +369,7 @@ pub fn start(tsc_hz: u64) {
 /// second with none arriving ends it (on hardware each takes well under a
 /// millisecond; an emulated machine of many processors takes longer, but
 /// steadily), unless one is still having its counter judged, which ends
-/// of itself (`kernel_core::x86::UNJUDGED_FOR`).
+/// of itself (`kernel_core::amd64::UNJUDGED_FOR`).
 pub fn wait(expected: usize, tsc_hz: u64) -> usize {
     let mut last = (ADMISSION.arrived(), rdtsc());
     while ADMISSION.arrived() + TSC_REJECTED.load(Ordering::Relaxed) + 1 < expected {
@@ -408,7 +426,7 @@ fn tsc_agrees() -> bool {
         // processor (the same model); writing it moves this counter only.
         unsafe { wrmsr(MSR_TSC_ADJUST, BSP_ADJUST.load(Ordering::Relaxed)) };
     }
-    kernel_core::x86::counters_agree(ordered_tsc, || BSP_TSC.load(Ordering::Acquire), TSC_HZ.load(Ordering::Relaxed))
+    kernel_core::amd64::counters_agree(ordered_tsc, || BSP_TSC.load(Ordering::Acquire), TSC_HZ.load(Ordering::Relaxed))
 }
 /// Processors whose counters could not be verified before the deadline.
 static TSC_REJECTED: AtomicUsize = AtomicUsize::new(0);

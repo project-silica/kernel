@@ -60,7 +60,7 @@ pub struct PerCpu {
     pub pcid_gen: Cell<u64>,
     pub pcid_next: Cell<u64>,
     /// How long this processor takes to come out of an idle wait once its
-    /// timer fires, in nanoseconds (a running average; see `X86::idle`).
+    /// timer fires, in nanoseconds (a running average; see `AMD64::idle`).
     pub wake_ns: Cell<u64>,
     /// How long this processor watches for work before it halts.
     pub watch: kernel_core::sched::Watch,
@@ -200,7 +200,7 @@ pub unsafe fn wrmsr(msr: u32, v: u64) {
 
 pub fn cpuid(leaf: u32, sub: u32) -> [u32; 4] {
     let (a, b, c, d): (u32, u32, u32, u32);
-    // SAFETY: CPUID is available on every x86_64 processor; rbx is saved
+    // SAFETY: CPUID is available on every amd64 processor; rbx is saved
     // around it because the compiler reserves it.
     unsafe {
         asm!("mov {t:r}, rbx", "cpuid", "xchg {t:r}, rbx", t = out(reg) b, inout("eax") leaf => a, inout("ecx") sub => c, out("edx") d, options(nomem, nostack, preserves_flags))
@@ -439,7 +439,7 @@ extern "rust-preserve-none" fn trap_user(vector: u64, err: u64) -> ! {
             let cr2: u64;
             // SAFETY: reading CR2 in ring 0 has no side effect.
             unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags)) }
-            // The x86 error code's present (bit 0), write (bit 1) and fetch (bit 4)
+            // The amd64 error code's present (bit 0), write (bit 1) and fetch (bit 4)
             // bits mapped directly to the ABI's FAULT_PRESENT/WRITE/FETCH bits (0, 1, 2).
             const _: () = assert!(silica_abi::FAULT_PRESENT == 1 && silica_abi::FAULT_WRITE == 2 && silica_abi::FAULT_FETCH == 4);
             let access = (err & 3) | ((err >> 2) & 4);

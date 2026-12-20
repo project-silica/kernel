@@ -590,7 +590,7 @@ pub struct SratCpu {
     pub id: u32,
     /// Proximity (NUMA) domain identifier.
     pub domain: u32,
-    /// True for ARM64 GICC affinity (type 3); false for x86 LAPIC/x2APIC.
+    /// True for ARM64 GICC affinity (type 3); false for amd64 LAPIC/x2APIC.
     pub is_gicc: bool,
 }
 

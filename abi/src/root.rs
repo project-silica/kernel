@@ -15,7 +15,7 @@ pub const SLOT_THREAD: u64 = 1;
 pub const SLOT_CAPSPACE: u64 = 2;
 /// Slot of the root AddressSpace capability.
 pub const SLOT_ASPACE: u64 = 3;
-/// Slot of the Hw capability for every I/O port (x86_64; empty elsewhere).
+/// Slot of the Hw capability for every I/O port (amd64; empty elsewhere).
 pub const SLOT_PORTS: u64 = 4;
 /// Slot of the Hw capability for every interrupt line.
 pub const SLOT_IRQS: u64 = 5;
@@ -69,7 +69,7 @@ pub const KLOG_DATA: usize = KLOG_SIZE - KLOG_HEADER;
 /// `RootInfo::entropy_sources`: the firmware's random number protocol.
 pub const ENTROPY_FIRMWARE: u64 = 1;
 /// `RootInfo::entropy_sources`: the processor's own generator (RDSEED or
-/// RDRAND on x86, RNDRRS or RNDR on Arm).
+/// RDRAND on amd64, RNDRRS or RNDR on Arm).
 pub const ENTROPY_CPU: u64 = 2;
 /// Most Untyped descriptors in a [`RootInfo`].
 pub const MAX_UNTYPED: usize = 1000;
@@ -191,7 +191,7 @@ pub struct RootInfo {
     ///
     /// - **aarch64:** `[ID_AA64ISAR0_EL1, ID_AA64ISAR1_EL1, ID_AA64PFR0_EL1, ID_AA64PFR1_EL1]`
     ///   masked to user-visible architectural ISA nibbles and intersected per-nibble.
-    /// - **x86_64:** OS-gated CPUID feature words:
+    /// - **amd64:** OS-gated CPUID feature words:
     ///   `[0] = (leaf 1 ECX) | (leaf 1 EDX << 32)`,
     ///   `[1] = (leaf 7.0 EBX) | (leaf 7.0 ECX << 32)` (AVX-512 gated by XCR0, PKU/OSPKE by CR4.PKE, CET_SS by CR4.CET),
     ///   `[2] = (leaf 7.0 EDX) | (leaf 7.1 EAX << 32)` (CET_IBT gated by CR4.CET, AVX-512_BF16 by XCR0),

@@ -1,9 +1,9 @@
-//! What Silica requires of an x86_64 processor, decided from CPUID alone,
+//! What Silica requires of an amd64 processor, decided from CPUID alone,
 //! so the loader (before it sets EFER.NXE and builds tables with the NX
 //! bit) and the kernel (on every processor) refuse the same machines with
 //! the same message, and the decision is tested on the host.
 //!
-//! The baseline is x86-64-v3 (Haswell, Excavator and later: every x86_64
+//! The baseline is AMD64 v3 (Haswell, Excavator and later: every amd64
 //! processor made since 2015): the user programs are built for it, so a
 //! processor without it would boot and then fault on the first AVX2
 //! instruction of the root task, explaining nothing. Above it the kernel
@@ -42,24 +42,24 @@ pub fn check(cpuid: impl Fn(u32, u32) -> Leaf) -> Verdict {
         (ecx1(21), "x2APIC"),
         (ecx1(26), "XSAVE"),
         (f1[3] & 1 << 4 != 0, "a TSC"),
-        // x86-64-v2
+        // AMD64 v2
         (f1[3] & 1 << 8 != 0, "CMPXCHG8B"),
-        (ecx1(0), "SSE3 (x86-64-v2)"),
-        (ecx1(9), "SSSE3 (x86-64-v2)"),
-        (ecx1(13), "CMPXCHG16B (x86-64-v2)"),
-        (ecx1(19), "SSE4.1 (x86-64-v2)"),
-        (ecx1(20), "SSE4.2 (x86-64-v2)"),
-        (ecx1(23), "POPCNT (x86-64-v2)"),
-        (e1[2] & 1 != 0, "LAHF in long mode (x86-64-v2)"),
-        // x86-64-v3
-        (ecx1(28), "AVX (x86-64-v3)"),
-        (f7[1] & 1 << 5 != 0, "AVX2 (x86-64-v3)"),
-        (f7[1] & 1 << 3 != 0, "BMI1 (x86-64-v3)"),
-        (f7[1] & 1 << 8 != 0, "BMI2 (x86-64-v3)"),
-        (ecx1(12), "FMA (x86-64-v3)"),
-        (ecx1(29), "F16C (x86-64-v3)"),
-        (ecx1(22), "MOVBE (x86-64-v3)"),
-        (e1[2] & 1 << 5 != 0, "LZCNT (x86-64-v3)"),
+        (ecx1(0), "SSE3 (AMD64 v2)"),
+        (ecx1(9), "SSSE3 (AMD64 v2)"),
+        (ecx1(13), "CMPXCHG16B (AMD64 v2)"),
+        (ecx1(19), "SSE4.1 (AMD64 v2)"),
+        (ecx1(20), "SSE4.2 (AMD64 v2)"),
+        (ecx1(23), "POPCNT (AMD64 v2)"),
+        (e1[2] & 1 != 0, "LAHF in long mode (AMD64 v2)"),
+        // AMD64 v3
+        (ecx1(28), "AVX (AMD64 v3)"),
+        (f7[1] & 1 << 5 != 0, "AVX2 (AMD64 v3)"),
+        (f7[1] & 1 << 3 != 0, "BMI1 (AMD64 v3)"),
+        (f7[1] & 1 << 8 != 0, "BMI2 (AMD64 v3)"),
+        (ecx1(12), "FMA (AMD64 v3)"),
+        (ecx1(29), "F16C (AMD64 v3)"),
+        (ecx1(22), "MOVBE (AMD64 v3)"),
+        (e1[2] & 1 << 5 != 0, "LZCNT (AMD64 v3)"),
     ];
     let mut missing = required.iter().find(|(has, _)| !has).map(|(_, name)| *name);
     let invariant = e7[3] & 1 << 8 != 0;
@@ -517,7 +517,7 @@ pub fn mwait_info(cpuid: impl Fn(u32, u32) -> Leaf) -> Option<u32> {
     Some(deep_hint)
 }
 
-/// Sanitized, OS-gated x86_64 CPUID feature block for `RootInfo::cpu_features`.
+/// Sanitized, OS-gated amd64 CPUID feature block for `RootInfo::cpu_features`.
 ///
 /// Gates AVX-512 bits on `xcr0` having opmask + ZMM_Hi256 + Hi16_ZMM (`0xE0`),
 /// PKU/OSPKE on `cr4_pke`, and CET_SS/CET_IBT on `cr4_cet`, so user code never
