@@ -473,7 +473,7 @@ impl<H: Hal> Kernel<H> {
                 self.move_watch(line, to as usize);
             }
         }
-        self.go_local();
+        self.go_local(None);
     }
 
     /// Line `line` fired for notification `n`, whose lock the caller holds.
@@ -722,7 +722,7 @@ impl<H: Hal> Kernel<H> {
             self.go_global();
             if me.cur.get() != t || th.state.get() != crate::thread::RUNNABLE {
                 me.dirty.set(true);
-                self.go_local();
+                self.go_local(None);
                 return;
             }
         }
@@ -740,8 +740,7 @@ impl<H: Hal> Kernel<H> {
             _ => self.fault_unheard(t, kind, addr, code),
         }
         if global {
-            self.spent_global(me, t);
-            self.go_local();
+            self.go_local(Some(t));
         }
     }
 }

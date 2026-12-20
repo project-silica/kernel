@@ -945,6 +945,49 @@ fn a_flood_beside_idle_processors_pays_the_whole_time_it_holds_every_lock() {
     );
 }
 
+/// A caller unmaps a frame while another processor runs in the same
+/// address space. Only the wait for that processor advances the clock.
+/// All processor locks are still held during that wait.
+#[test]
+fn a_remote_shootdown_spends_the_unmapping_contexts_share() {
+    use kernel_core::smp::{GLOBAL_BURST_NS, GLOBAL_SHARE};
+    use kernel_core::thread::THROTTLED;
+    use silica_abi::{SCHED_DEFAULT_WEIGHT, SCHED_FAIR};
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
+    let (ut, _) = m.big_untyped();
+    m.spawn(ut, FREE + 20);
+    m.move_to(FREE + 20, 1);
+    m.settle(1);
+    m.on(0);
+    m.retype(ut, T::SchedContext, 0, FREE, 1);
+    m.ok(S::SchedConfigure, [FREE, SCHED_FAIR, SCHED_DEFAULT_WEIGHT, 0, 0, SLOT_SCHED]);
+    let caller = m.spawn(ut, FREE + 2);
+    m.ok(S::ThreadControl, [FREE + 2, 2, FREE, 0, 0, 0]);
+    m.retype(ut, T::Frame, 12, FREE + 4, 1);
+    m.ok(S::Map, [SLOT_ASPACE, FREE + 4, 0x3000_0000, 3, 0, 0]);
+    m.retype(ut, T::Endpoint, 0, FREE + 5, 2);
+    let delay = 2 * GLOBAL_BURST_NS;
+    let before = m.k.hal.waited.borrow().len();
+    m.k.hal.shootdown_wait_ns.set(delay);
+    let r = m.sys_as(caller, S::Unmap, [FREE + 4, 0, 0, 0, 0, 0]);
+    m.k.hal.shootdown_wait_ns.set(0);
+    assert!(!r.blocked && r.status == 0);
+    assert_eq!(m.k.hal.waited.borrow()[before..], [1]);
+    let delete = [FREE + 5, 0, 0, 0, 0, 0];
+    let r = m.sys_as(caller, S::CapDelete, delete);
+    assert!(r.blocked && m.k.thread_view(caller).state == THROTTLED, "the shootdown wait was free");
+    assert!(m.cap(FREE + 5).is_some());
+    // A different context on the same CPU can make progress immediately.
+    m.ok(S::CapDelete, [FREE + 6, 0, 0, 0, 0, 0]);
+    m.k.hal.now.set(m.k.hal.now.get() + delay * 1000 * 2 / GLOBAL_SHARE + 1);
+    m.tick();
+    assert_eq!(m.k.thread_view(caller).state, RUNNABLE);
+    let r = m.sys_as(caller, S::CapDelete, delete);
+    assert!(!r.blocked && r.status == 0);
+    assert!(m.cap(FREE + 5).is_none());
+    m.k.check_runqueues().unwrap();
+}
+
 /// One entry that held every lock for long (another processor slow to let
 /// go of its own: a virtual processor the host was not running) leaves its
 /// context owing many times its burst. The context waits until what it

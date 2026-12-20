@@ -555,7 +555,7 @@ impl<H: Hal> Kernel<H> {
             self.go_global();
             if me.cur.get() != t || self.thread(t).state.get() != RUNNABLE {
                 me.dirty.set(true);
-                self.go_local();
+                self.go_local(None);
                 return;
             }
         }
@@ -566,8 +566,7 @@ impl<H: Hal> Kernel<H> {
             Err(e) => r[H::SYS].set(e as u64),
         }
         if self.global.get() {
-            self.spent_global(me, t);
-            self.go_local();
+            self.go_local(Some(t));
         }
         self.leave_pair();
     }
@@ -660,7 +659,7 @@ impl<H: Hal> Kernel<H> {
             self.go_global();
             if me.cur.get() != t || self.thread(t).state.get() != RUNNABLE {
                 me.dirty.set(true);
-                self.go_local();
+                self.go_local(None);
                 return Ok(Exit::Blocked);
             }
             let (_, asp) = self.ccap(t, a[0], ObjectType::AddressSpace, Rights::WRITE)?;
@@ -973,7 +972,7 @@ impl<H: Hal> Kernel<H> {
                             self.go_global();
                             if me.cur.get() != t || self.thread(t).state.get() != RUNNABLE {
                                 me.dirty.set(true);
-                                self.go_local();
+                                self.go_local(None);
                                 return Ok(Exit::Blocked);
                             }
                             let s = self.cslot(t, a[0])?;
