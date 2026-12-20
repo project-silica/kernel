@@ -12,8 +12,10 @@ use kernel_core::{ExitStatus, Kernel};
 /// `exit=semihosting`: a test harness (QEMU with semihosting) listens for
 /// the status. On hardware without a debugger the call is an exception.
 static LISTENS: AtomicBool = AtomicBool::new(false);
-/// `panic=secondary`: processor 1 panics as it arrives (`smp::ap_main`).
+/// `panic=secondary`: processor 1 panics with its peers present.
 pub static SECONDARY: AtomicBool = AtomicBool::new(false);
+/// Boot has observed every admitted processor's online publication.
+pub static ALL_ONLINE: AtomicBool = AtomicBool::new(false);
 
 /// Take the test's words from the command line, before anything can fail.
 pub fn words(cmdline: Cmdline<'_>) {
