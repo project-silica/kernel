@@ -25,7 +25,7 @@ pub type Paddr = u64;
 /// Tests, the exhaustive check and the proofs run on a host and give a
 /// buffer of their own.
 pub struct Phys {
-    #[cfg(not(target_os = "none"))]
+    #[cfg(not(all(target_os = "silica", target_env = "kernel")))]
     base: *mut u8,
 }
 
@@ -36,7 +36,7 @@ impl Phys {
     /// For every physical address `p` the kernel is given in a boot region,
     /// `PHYS_MAP_BASE + p` must be valid for reads and writes for as long
     /// as this value lives, and nothing else may use that memory.
-    #[cfg(target_os = "none")]
+    #[cfg(all(target_os = "silica", target_env = "kernel"))]
     pub const unsafe fn direct_map() -> Phys {
         Phys {}
     }
@@ -45,20 +45,20 @@ impl Phys {
     /// For every physical address `p` the kernel is given in a boot region,
     /// `base + p` must be valid for reads and writes for as long as this
     /// value lives, and nothing else may use that memory.
-    #[cfg(not(target_os = "none"))]
+    #[cfg(not(all(target_os = "silica", target_env = "kernel")))]
     pub const unsafe fn new(base: *mut u8) -> Phys {
         Phys { base }
     }
 
     /// The address of physical byte `p`.
-    #[cfg(target_os = "none")]
+    #[cfg(all(target_os = "silica", target_env = "kernel"))]
     #[inline(always)]
     pub fn ptr(&self, p: Paddr) -> *mut u8 {
         (crate::boot::PHYS_MAP_BASE as usize).wrapping_add(p as usize) as *mut u8
     }
 
     /// The address of physical byte `p`.
-    #[cfg(not(target_os = "none"))]
+    #[cfg(not(all(target_os = "silica", target_env = "kernel")))]
     #[inline(always)]
     pub fn ptr(&self, p: Paddr) -> *mut u8 {
         self.base.wrapping_add(p as usize)

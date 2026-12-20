@@ -10,7 +10,10 @@
   "linker": "rust-lld",
   "linker-flavor": "gnu-lld",
   "llvm-abiname": "lp64d",
-  "llvm-target": "riscv64",
+  "llvm-target": "riscv64-projectsilica-silica",
+  "vendor": "projectsilica",
+  "os": "silica",
+  "env": "kernel",
   "max-atomic-width": 64,
   "metadata": {
     "description": "Silica kernel, riscv64",
