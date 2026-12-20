@@ -74,7 +74,7 @@ static RING: kernel_core::log::TxRing<16384> = kernel_core::log::TxRing::new();
 
 /// When the bytes still waiting must be looked at again (monotonic
 /// nanoseconds; `u64::MAX`: nothing waits). Every processor arms its timer
-/// no later than this (`X86::set_timer`), so the console drains on a busy
+/// no later than this (`AMD64::set_timer`), so the console drains on a busy
 /// machine as on an idle one, and costs nothing when it is empty.
 static DUE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 

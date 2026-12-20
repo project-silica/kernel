@@ -4,11 +4,21 @@ use std::process::Command;
 
 #[test]
 fn freestanding_profiles() {
-    for arch in ["x86_64", "aarch64", "riscv64"] {
-        let spec = format!("../targets/{arch}-silica.json");
+    let mut profiles =
+        std::collections::BTreeSet::from(["amd64-silica", "amd64-silica-user", "aarch64-silica", "aarch64-silica-user", "riscv64-silica"]);
+    for entry in std::fs::read_dir("../targets").unwrap() {
+        let spec = entry.unwrap().path();
+        if spec.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let name = spec.file_stem().unwrap().to_str().unwrap();
+        assert!(profiles.remove(name), "unregistered profile {name}");
+        let (arch, profile) = name.split_once('-').unwrap();
         let print = |what: &str| {
             let result = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-                .args(["-Zunstable-options", "--target", &spec, "--print", what])
+                .args(["-Zunstable-options", "--target"])
+                .arg(&spec)
+                .args(["--print", what])
                 .output()
                 .unwrap();
             assert!(result.status.success(), "{arch}: {}", String::from_utf8_lossy(&result.stderr));
@@ -18,7 +28,7 @@ fn freestanding_profiles() {
         for fact in [
             "target_vendor=\"projectsilica\"",
             "target_os=\"silica\"",
-            "target_env=\"kernel\"",
+            if profile == "silica" { "target_env=\"kernel\"" } else { "target_env=\"\"" },
             "panic=\"abort\"",
             "target_pointer_width=\"64\"",
         ] {
@@ -27,9 +37,10 @@ fn freestanding_profiles() {
         assert!(!cfg.lines().any(|line| line.starts_with("target_family=")));
         let json = print("target-spec-json");
         assert!(json.contains(&format!("\"llvm-target\": \"{arch}-projectsilica-silica\"")));
-        if arch != "riscv64" {
+        if profile == "silica" && arch != "riscv64" {
             assert!(json.contains("\"disable-redzone\": true"));
             assert!(json.contains("\"rustc-abi\": \"softfloat\""));
         }
     }
+    assert!(profiles.is_empty(), "missing profiles {profiles:?}");
 }

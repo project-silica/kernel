@@ -32,7 +32,7 @@ pub fn console_write(bytes: &[u8]) {
 }
 
 /// Tell the test harness the result through semihosting (QEMU started with
-/// user-mode semihosting), with the encoding of x86's debug-exit device.
+/// user-mode semihosting), with the encoding of amd64's debug-exit device.
 pub fn exit_harness(ok: bool) {
     let block = [0x2_0026u64, if ok { 0x10 << 1 | 1 } else { 0x11 << 1 | 1 }];
     // SAFETY: the semihosting exit call reads the two-word block and ends

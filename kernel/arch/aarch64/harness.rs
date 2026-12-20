@@ -32,7 +32,7 @@ pub fn listens() -> bool {
 pub fn exit(status: ExitStatus) {
     if listens() {
         // Semihosting SYS_EXIT_EXTENDED, ADP_Stopped_ApplicationExit, with the
-        // status encoded as x86's debug-exit device reports it.
+        // status encoded as amd64's debug-exit device reports it.
         let block = [0x2_0026u64, (status.code() as u64) << 1 | 1];
         // SAFETY: the call reads the two-word block and ends the emulation.
         unsafe { asm!("hlt #0xf000", in("w0") 0x20u32, in("x1") block.as_ptr(), options(nostack)) }

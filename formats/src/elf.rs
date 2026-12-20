@@ -16,8 +16,8 @@ pub enum ElfError {
     BadSegment,
 }
 
-/// `e_machine` for x86_64.
-pub const EM_X86_64: u16 = 62;
+/// `e_machine` for amd64.
+pub const EM_AMD64: u16 = 62;
 /// `e_machine` for aarch64.
 pub const EM_AARCH64: u16 = 183;
 /// `e_machine` for RISC-V.
@@ -28,8 +28,10 @@ pub const EM_NATIVE: u16 = if cfg!(target_arch = "aarch64") {
     EM_AARCH64
 } else if cfg!(target_arch = "riscv64") {
     EM_RISCV
+} else if cfg!(target_arch = "x86_64") {
+    EM_AMD64
 } else {
-    EM_X86_64
+    panic!("unsupported Silica machine")
 };
 
 /// Segment may be executed.
@@ -105,7 +107,7 @@ impl<'a> Elf<'a> {
             return Err(ElfError::Truncated);
         }
         let relative = match machine {
-            EM_X86_64 => 8,
+            EM_AMD64 => 8,
             EM_AARCH64 => 1027,
             EM_RISCV => 3,
             _ => 0, // none: a position-independent image cannot be relocated
@@ -296,7 +298,7 @@ impl<'a> Elf<'a> {
             let info = u64_at(t, i * 24 + 8).ok_or(ElfError::Truncated)?;
             let addend = u64_at(t, i * 24 + 16).ok_or(ElfError::Truncated)?;
             // Only the image's own architecture's number: the same number
-            // means another relocation elsewhere (3 is R_X86_64_PC32).
+            // means another relocation elsewhere (3 is R_AMD64_PC32).
             if info & 0xFFFF_FFFF == self.relative as u64 { Ok((at, addend)) } else { Err(ElfError::BadSegment) }
         })
     }

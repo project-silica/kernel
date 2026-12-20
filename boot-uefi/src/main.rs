@@ -1,4 +1,4 @@
-//! Silica UEFI loader for x86_64 and aarch64 (component B01).
+//! Silica UEFI loader for amd64 and aarch64 (component B01).
 //!
 //! Reads `SILICA\KERNEL.ELF`, and when present `SILICA\RAMDISK.IMG` and
 //! `SILICA\CMDLINE.TXT`, from the volume it was started from; places the
@@ -17,7 +17,7 @@ mod efi;
 mod slots;
 mod trust;
 
-#[cfg_attr(target_arch = "x86_64", path = "arch/x86_64.rs")]
+#[cfg_attr(target_arch = "x86_64", path = "arch/amd64.rs")]
 #[cfg_attr(target_arch = "aarch64", path = "arch/aarch64.rs")]
 mod arch;
 
@@ -34,7 +34,7 @@ const HUGE: u64 = 2 << 20;
 /// A test image's loader (the `harness` feature) was told a test harness
 /// listens for the exit status: the command line says how (`exit=semihosting`
 /// on aarch64, see `arch/aarch64.rs`; `exit=port`, QEMU's debug-exit device,
-/// on x86_64). A loader built for a machine has neither word nor call.
+/// on amd64). A loader built for a machine has neither word nor call.
 #[cfg(feature = "harness")]
 static HARNESS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -78,7 +78,7 @@ fn harness(_cmdline: &[u8]) {
 }
 
 /// Refused once the command line said whether a harness hears the status
-/// (the loader is built for plain x86-64 and Armv8.0, so reading what
+/// (the loader is built for plain AMD64 and Armv8.0, so reading what
 /// boots first is safe on any processor of either).
 fn refuse_unsupported() {
     if let Some(what) = arch::unsupported() {

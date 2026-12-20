@@ -62,7 +62,7 @@ pub trait Hal {
     const USER_TOP: u64;
     /// Whether a program's address-space root also maps the kernel, so that
     /// a processor runs the kernel through whichever root it has loaded
-    /// (x86_64: the upper half of every root is a copy of the kernel's,
+    /// (amd64: the upper half of every root is a copy of the kernel's,
     /// [`Hal::init_root`]), in user mode or not: idle, or waiting for its
     /// lock. Then a root's memory is reused only after every processor that
     /// has it loaded has left it (`Kernel::evict`). Where the kernel has a
@@ -75,7 +75,7 @@ pub trait Hal {
     /// permission changes.
     const BROADCAST_TLB: bool = false;
     /// Architecture identifier written to [`silica_abi::ThreadRegsBuf::arch`].
-    const ARCH_ID: u32 = silica_abi::ARCH_X86_64;
+    const ARCH_ID: u32 = silica_abi::ARCH_AMD64;
     /// Frame index holding the thread's TLS base (`FS_BASE` / `TPIDR_EL0`).
     const TLS_REG: usize = 0;
 
@@ -126,7 +126,7 @@ pub trait Hal {
     fn has_1g(&self) -> bool {
         false
     }
-    /// Whether the hardware has x86_64 User Memory Protection Keys (`CR4.PKE`).
+    /// Whether the hardware has amd64 User Memory Protection Keys (`CR4.PKE`).
     fn has_pke(&self) -> bool {
         false
     }
@@ -359,7 +359,7 @@ pub trait Hal {
         let _ = (line, cpu);
         false
     }
-    /// Port I/O (x86_64). `width` is 1, 2 or 4.
+    /// Port I/O (amd64). `width` is 1, 2 or 4.
     fn port_io(&self, port: u16, width: u8, write: bool, value: u32) -> u32;
     /// Write to the kernel's console.
     fn console(&self, bytes: &[u8]);

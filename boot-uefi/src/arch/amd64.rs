@@ -1,4 +1,4 @@
-//! What the loader does differently on x86_64: the serial port and the
+//! What the loader does differently on amd64: the serial port and the
 //! emulator's exit device are I/O ports, the counter is the TSC, and one
 //! page-table root holds the kernel half and the loader's identity alias.
 
@@ -6,9 +6,9 @@ use crate::efi;
 use core::arch::asm;
 
 /// ELF machine of the kernel image.
-pub const MACHINE: u16 = kernel_core::elf::EM_X86_64;
+pub const MACHINE: u16 = kernel_core::elf::EM_AMD64;
 /// The loader's message for a kernel image of another architecture.
-pub const NOT_OURS: &str = "SILICA\\KERNEL.ELF is not an x86_64 ELF image";
+pub const NOT_OURS: &str = "SILICA\\KERNEL.ELF is not an amd64 ELF image";
 /// One root for both halves: the low alias shares it with the kernel's.
 pub const SPLIT_ROOTS: bool = false;
 /// The physical-memory map covers everything below the top of memory: the
@@ -138,7 +138,7 @@ pub fn page(phys: u64, write: bool, exec: bool) -> u64 {
     phys | P | G | A | if write { W | D } else { 0 } | if exec { 0 } else { NX }
 }
 
-/// Code written to memory is executed as written: nothing to do on x86.
+/// Code written to memory is executed as written: nothing to do on amd64.
 pub fn sync_code(_start: u64, _len: u64) {}
 
 /// Enable NX (the tables use it), switch to the new tables, which map this
@@ -169,10 +169,10 @@ pub unsafe fn handover(root: u64, _low_root: u64, entry: u64, info: u64) -> ! {
 }
 
 /// The first feature Silica requires that this processor lacks
-/// (`kernel_core::x86`), checked before EFER.NXE is set and before tables
+/// (`kernel_core::amd64`), checked before EFER.NXE is set and before tables
 /// with the NX bit are built: without NX either faults with nothing said.
 pub fn unsupported() -> Option<&'static str> {
-    kernel_core::x86::check(|leaf, sub| {
+    kernel_core::amd64::check(|leaf, sub| {
         // SAFETY: CPUID only reads identification registers.
         #[allow(unused_unsafe)]
         let r = unsafe { core::arch::x86_64::__cpuid_count(leaf, sub) };

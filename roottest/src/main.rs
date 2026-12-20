@@ -12,7 +12,7 @@
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
-#[cfg_attr(target_arch = "x86_64", path = "arch/x86_64.rs")]
+#[cfg_attr(target_arch = "x86_64", path = "arch/amd64.rs")]
 #[cfg_attr(target_arch = "aarch64", path = "arch/aarch64.rs")]
 mod arch;
 
@@ -1222,7 +1222,7 @@ fn t_smp_shootdown() -> T {
     need_cpus(2)?;
     // Part 1: verify a >16-page unmap (`tlb_reset` + `forget_root`, where the other
     // processor re-enters `switch_thread` with `from == to`) does not clobber a
-    // thread's live thread pointer (`FS_BASE` on x86_64).
+    // thread's live thread pointer (`FS_BASE` on amd64).
     let big = new(ObjectType::Frame, 17);
     let big_at = region(1 << 17);
     map(ASPACE, big, big_at, RW).map_err(|_| "map big")?;
@@ -2374,7 +2374,7 @@ const TESTS: &[(&str, fn() -> T)] = &[
     ("smp_stress", t_smp_stress),
     ("smp_revoke", t_smp_revoke),
     ("smp_timeouts", t_smp_timeouts),
-    // A time judged under emulation is the emulator's: x86_64 runs on KVM.
+    // A time judged under emulation is the emulator's: amd64 runs on KVM.
     #[cfg(target_arch = "x86_64")]
     ("smp_global_flood", t_smp_global_flood),
     #[cfg(target_arch = "x86_64")]

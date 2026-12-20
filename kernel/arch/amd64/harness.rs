@@ -4,7 +4,7 @@
 //! `panic=park`). A kernel built for a machine is built without this file:
 //! no word on its command line reaches any of it.
 
-use super::{Cmdline, X86, serial};
+use super::{AMD64, Cmdline, serial};
 use core::sync::atomic::{AtomicBool, Ordering};
 use kernel_core::{ExitStatus, Kernel};
 
@@ -37,7 +37,7 @@ pub fn exit(status: u64) {
 /// `panic=null`: reach a thread object through the null address, which must
 /// fault (physical page 0 is never mapped for the kernel), so the test sees
 /// a kernel exception with a backtrace through that function.
-pub fn deliberate(cmdline: &[u8], k: &'static Kernel<X86>) {
+pub fn deliberate(cmdline: &[u8], k: &'static Kernel<AMD64>) {
     match Cmdline(cmdline).get("panic") {
         Some(b"test") => deliberate_panic(),
         Some(b"null") => deliberate_null_access(k),
@@ -46,7 +46,7 @@ pub fn deliberate(cmdline: &[u8], k: &'static Kernel<X86>) {
 }
 
 #[inline(never)]
-fn deliberate_null_access(k: &'static Kernel<X86>) -> ! {
+fn deliberate_null_access(k: &'static Kernel<AMD64>) -> ! {
     let v = core::hint::black_box(k.regs(core::hint::black_box(0)))[0].get();
     panic!("physical page 0 is mapped: read {v:#x} through a null object address");
 }

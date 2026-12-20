@@ -6,12 +6,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("Silica requires a 64-bit target");
+
 pub mod root;
 
 /// Kernel operations. Every operation is its own syscall: there is no
 /// multiplexed "invoke", so this list is the kernel's whole surface.
 ///
-/// Register convention (x86_64 names; other architectures map the same
+/// Register convention (amd64 names; other architectures map the same
 /// roles): number in `rax`, arguments `a0..a5` in `rdi rsi rdx r10 r8 r9`.
 /// On return `rax` holds an [`Error`] code (0 is success) and results come
 /// back in the argument registers as documented per call.
@@ -202,11 +205,11 @@ pub enum Syscall {
     /// status (0: success), `a2` 0 to turn the machine off, 1 to reset it.
     /// The status is for a test image: its kernel, told on its command line
     /// that a test harness listens (`exit=port`, QEMU's debug-exit device,
-    /// on x86_64; `exit=semihosting` on aarch64), tells the harness the
+    /// on amd64; `exit=semihosting` on aarch64), tells the harness the
     /// status instead. A kernel built for a machine has neither word and
-    /// ignores the status. Turning off is ACPI S5 on x86_64 (the FADT's
+    /// ignores the status. Turning off is ACPI S5 on amd64 (the FADT's
     /// control registers and the DSDT's `\_S5` values) and PSCI SYSTEM_OFF
-    /// on aarch64; resetting is the FADT's reset register on x86_64 and PSCI
+    /// on aarch64; resetting is the FADT's reset register on amd64 and PSCI
     /// SYSTEM_RESET on aarch64. Returns `Unsupported` where the firmware
     /// describes no way to do it. Nothing is stopped or flushed first: that
     /// is the caller's business (the shutdown service's).
@@ -380,7 +383,7 @@ pub const IRQ_ACTIVE_LOW: u64 = 2;
 /// `IrqBind` flag: a message-signalled interrupt (MSI, MSI-X).
 pub const IRQ_MSI: u64 = 4;
 /// `Map` flag (bit 8 of `a3`): map a device `Frame` write-combining (PAT
-/// entry 1 on x86_64, Normal Non-Cacheable on aarch64) instead of uncached,
+/// entry 1 on amd64, Normal Non-Cacheable on aarch64) instead of uncached,
 /// for linear framebuffers. Refused with `BadArg` on normal RAM, device IO
 /// spaces (`ASPACE_IO`), or executable mappings.
 pub const MAP_WRITE_COMBINE: u64 = 1 << 8;
@@ -389,7 +392,7 @@ pub const MAP_WRITE_COMBINE: u64 = 1 << 8;
 /// Refused with `Unsupported` when hardware lacks BTI or `BadArg` on non-exec/IO mappings.
 pub const MAP_GUARDED: u64 = 1 << 9;
 /// Bit shift of the 4-bit Memory Protection Key (`0..=15`) in `Map` / `Protect`
-/// flags (`a3` bits `15:12`, x86_64 `CR4.PKE` / `WRPKRU`). Refused with
+/// flags (`a3` bits `15:12`, amd64 `CR4.PKE` / `WRPKRU`). Refused with
 /// `Unsupported` when non-zero and hardware lacks PKE, or `BadArg` on IO spaces.
 pub const MAP_PKEY_SHIFT: u32 = 12;
 /// Mask of the 4-bit Memory Protection Key field in `Map` / `Protect` flags (`a3`).
@@ -765,7 +768,7 @@ pub const IPC_CAP_MINT: u64 = 3;
 /// fault endpoint as a call. Words: 0 instruction pointer, 1 fault address,
 /// 2 for a [`Fault::Page`] the access ([`FAULT_PRESENT`], [`FAULT_WRITE`],
 /// [`FAULT_FETCH`]; the same on every architecture), for other faults the
-/// architecture's own detail (x86_64: vector in word 1, error code here;
+/// architecture's own detail (amd64: vector in word 1, error code here;
 /// aarch64: the exception syndrome here, word 1 zero for a synchronous
 /// exception without a valid address, 0x2F for a contained SError),
 /// 3 stack pointer. Replying resumes the thread
@@ -820,7 +823,7 @@ pub const REGS_VERSION: u32 = 1;
 /// [`ThreadRegsBuf::flags`] bit: `fpu[..fpu_size]` contains valid FPU/SIMD state.
 pub const REGS_HAS_FPU: u32 = 1;
 /// [`ThreadRegsBuf::arch`] values.
-pub const ARCH_X86_64: u32 = 1;
+pub const ARCH_AMD64: u32 = 1;
 pub const ARCH_AARCH64: u32 = 2;
 pub const ARCH_RISCV64: u32 = 3;
 
@@ -848,12 +851,12 @@ pub struct ThreadRegsBuf {
     pub fault_addr: u64,
     /// Last fault access bits / syndrome.
     pub fault_code: u64,
-    /// Thread pointer (`FS_BASE` on x86_64, `TPIDR_EL0` on aarch64, `tp` on riscv64).
+    /// Thread pointer (`FS_BASE` on amd64, `TPIDR_EL0` on aarch64, `tp` on riscv64).
     pub tls_base: u64,
     /// Saved architectural general-purpose + IP/SP/FLAGS registers in the
     /// architecture's `Thread::regs` layout.
     pub regs: [u64; THREAD_REGS_WORDS],
-    /// Extended FPU/SIMD state (`XSAVE` on x86_64, `q0..q31` on aarch64).
+    /// Extended FPU/SIMD state (`XSAVE` on amd64, `q0..q31` on aarch64).
     pub fpu: [u8; THREAD_FPU_BYTES],
 }
 

@@ -1,10 +1,10 @@
-//! The processor features Silica requires (`kernel_core::x86::check`),
+//! The processor features Silica requires (`kernel_core::amd64::check`),
 //! decided from CPUID tables of processors it must refuse and accept.
 
-use kernel_core::x86::{Leaf, check};
+use kernel_core::amd64::{Leaf, check};
 use std::collections::HashMap;
 
-/// A processor as CPUID describes it: the x86-64-v3 baseline with NX, an
+/// A processor as CPUID describes it: the AMD64 v3 baseline with NX, an
 /// invariant TSC, x2APIC and XSAVE (a Haswell, say), less what `off` names
 /// as (leaf, register, bit), plus what `on` adds.
 fn cpu(off: &[(u32, usize, u32)], on: &[(u32, usize, u32)]) -> impl Fn(u32, u32) -> Leaf {
@@ -34,7 +34,7 @@ fn the_baseline_processor_is_accepted() {
 #[test]
 fn comparing_counters_requires_a_fresh_sample_and_a_bounded_interval() {
     use core::cell::Cell;
-    use kernel_core::x86::counters_agree;
+    use kernel_core::amd64::counters_agree;
     let check = |offset: i64, stalled: u64| {
         let ticks = Cell::new(0u64);
         counters_agree(
@@ -61,7 +61,7 @@ fn comparing_counters_requires_a_fresh_sample_and_a_bounded_interval() {
 #[test]
 fn windows_too_long_to_judge_do_not_refuse_a_processor() {
     use core::cell::Cell;
-    use kernel_core::x86::counters_agree;
+    use kernel_core::amd64::counters_agree;
     let hz = 100_000u64;
     // In step with the boot processor throughout; for its first `crowded`
     // ticks each read of its counter comes 10 ticks after the last (it is
@@ -84,15 +84,15 @@ fn windows_too_long_to_judge_do_not_refuse_a_processor() {
 
 #[test]
 fn a_processor_without_avx_avx2_or_nx_is_refused_by_name() {
-    assert_eq!(check(cpu(&[(1, 2, 28)], &[])).missing, Some("AVX (x86-64-v3)"));
-    assert_eq!(check(cpu(&[(7, 1, 5)], &[])).missing, Some("AVX2 (x86-64-v3)"));
+    assert_eq!(check(cpu(&[(1, 2, 28)], &[])).missing, Some("AVX (AMD64 v3)"));
+    assert_eq!(check(cpu(&[(7, 1, 5)], &[])).missing, Some("AVX2 (AMD64 v3)"));
     assert_eq!(check(cpu(&[(0x8000_0001, 3, 20)], &[])).missing, Some("NX (no-execute pages)"));
     assert_eq!(check(cpu(&[(1, 2, 21)], &[])).missing, Some("x2APIC"));
-    assert_eq!(check(cpu(&[(0x8000_0001, 2, 5)], &[])).missing, Some("LZCNT (x86-64-v3)"));
+    assert_eq!(check(cpu(&[(0x8000_0001, 2, 5)], &[])).missing, Some("LZCNT (AMD64 v3)"));
     // A processor whose CPUID stops before leaf 7 has no AVX2.
     let old = cpu(&[], &[]);
     let short = move |l: u32, s: u32| if l == 0 { [1, 0, 0, 0] } else { old(l, s) };
-    assert_eq!(check(short).missing, Some("AVX2 (x86-64-v3)"));
+    assert_eq!(check(short).missing, Some("AVX2 (AMD64 v3)"));
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn a_tsc_that_is_not_invariant_is_refused_on_bare_metal_and_trusted_under_a_hype
 
 #[test]
 fn an_iommu_unit_that_cannot_be_driven_confines_nothing() {
-    use kernel_core::x86::{UnitUse as U, unit_use};
+    use kernel_core::amd64::{UnitUse as U, unit_use};
     let limit = 1 << 40;
     assert_eq!(unit_use(0xFED9_0000, 0, limit, 0, 32), U::Drive);
     assert_eq!(unit_use(0xFED9_0800, 0, limit, 0, 32), U::Undriven, "registers not page-aligned");
@@ -125,7 +125,7 @@ fn an_iommu_unit_that_cannot_be_driven_confines_nothing() {
 /// 2026-11-27: every device of segment 0 was taken to be translated).
 #[test]
 fn only_a_device_a_driven_unit_covers_is_confined() {
-    use kernel_core::x86::{MAX_PATH, Scope, covered};
+    use kernel_core::amd64::{MAX_PATH, Scope, covered};
     let scope = |sub: bool, bus: u8, path: &[(u8, u8)]| {
         let mut s = Scope { sub, start_bus: bus, len: path.len() as u8, ..Default::default() };
         s.path[..path.len()].copy_from_slice(path);
@@ -168,7 +168,7 @@ fn only_a_device_a_driven_unit_covers_is_confined() {
 /// manager's scan requires.
 #[test]
 fn a_path_through_an_unnumbered_bridge_reaches_nothing() {
-    use kernel_core::x86::{Scope, covered};
+    use kernel_core::amd64::{Scope, covered};
     let scope = |sub: bool, path: &[(u8, u8)]| {
         let mut s = Scope { sub, start_bus: 0, len: path.len() as u8, ..Default::default() };
         s.path[..path.len()].copy_from_slice(path);
@@ -199,7 +199,7 @@ fn a_path_through_an_unnumbered_bridge_reaches_nothing() {
 /// where its buses lie inside the kernel's physical map.
 #[test]
 fn configuration_space_is_found_from_bus_zero_s_address() {
-    use kernel_core::x86::{ecam_address, ecam_window_fits};
+    use kernel_core::amd64::{ecam_address, ecam_window_fits};
     let windows = [(0xE000_0000u64, 0x10u8, 0x1Fu8), (0xF000_0000, 0x80, 0x80)];
     assert_eq!(ecam_address(&windows, 0x10, 0), Some(0xE000_0000 + (0x10 << 20)));
     assert_eq!(ecam_address(&windows, 0x1F, 0xFF), Some(0xE000_0000 + (0x1F << 20 | 0xFF << 12)));
@@ -218,7 +218,7 @@ fn configuration_space_is_found_from_bus_zero_s_address() {
 
 #[test]
 fn fault_msi_uses_extended_dest_id_with_eime() {
-    use kernel_core::x86::fault_msi;
+    use kernel_core::amd64::fault_msi;
     assert_eq!(fault_msi(0, false, 0xF1), Some((0xF1, 0xFEE0_0000, 0)));
     assert_eq!(fault_msi(0xFE, false, 0xF1), Some((0xF1, 0xFEEF_E000, 0)));
     assert_eq!(fault_msi(0xFF, false, 0xF1), None);
@@ -234,7 +234,7 @@ fn fault_msi_uses_extended_dest_id_with_eime() {
 /// ports. Every segment-0 endpoint is covered while segment 1 remains excluded.
 #[test]
 fn tiger_lake_dual_drhd_covers_igpu_and_pch_devices() {
-    use kernel_core::x86::{MAX_PATH, Scope, covered};
+    use kernel_core::amd64::{MAX_PATH, Scope, covered};
     let mut path = [(0u8, 0u8); MAX_PATH];
     path[0] = (2, 0); // 00:02.0 iGPU
     let igpu = Scope { sub: false, start_bus: 0, path, len: 1 };
@@ -254,7 +254,7 @@ fn tiger_lake_dual_drhd_covers_igpu_and_pch_devices() {
 
 #[test]
 fn resolve_scope_sid_walks_single_and_multi_hop_bridges() {
-    use kernel_core::x86::resolve_scope_sid;
+    use kernel_core::amd64::resolve_scope_sid;
     let bridge = |bus: u8, devfn: u8| match (bus, devfn) {
         (0, 0xE0) => Some((1, 4)), // 00:1c.0 -> secondary bus 1, sub 4
         (1, 0x00) => Some((2, 3)), // 01:00.0 -> secondary bus 2, sub 3
@@ -275,7 +275,7 @@ fn resolve_scope_sid_walks_single_and_multi_hop_bridges() {
 
 #[test]
 fn llc_shift_reads_amd_topoext_and_intel_leaf_4() {
-    use kernel_core::x86::llc_shift;
+    use kernel_core::amd64::llc_shift;
     // Intel: leaf 4 reports L1 (sharing 2), L2 (sharing 2), L3 (sharing 16 -> shift 4).
     let intel = |leaf: u32, sub: u32| match (leaf, sub) {
         (0, 0) => [0x16, 0, 0, 0],
@@ -303,7 +303,7 @@ fn llc_shift_reads_amd_topoext_and_intel_leaf_4() {
 
 #[test]
 fn tiger_lake_multi_unit_dmar_keeps_interrupt_remapping_when_igpu_lacks_ir() {
-    use kernel_core::x86::ir_policy_enabled;
+    use kernel_core::amd64::ir_policy_enabled;
     // Tiger Lake: DRHD #0 (iGPU, !include_all, !ioapic, IR=false) +
     // DRHD #1 (PCIe + I/O APIC, include_all=true, ioapic=true, IR=true).
     assert!(ir_policy_enabled(&[(false, false, false), (true, true, true)]));
@@ -317,7 +317,7 @@ fn tiger_lake_multi_unit_dmar_keeps_interrupt_remapping_when_igpu_lacks_ir() {
 
 #[test]
 fn rmrr_slpt_pages_bounds_table_allocation() {
-    use kernel_core::x86::rmrr_slpt_pages;
+    use kernel_core::amd64::rmrr_slpt_pages;
     // 64 MiB 2 MiB-aligned range with 4-level + 2 MiB superpages: 1 PML4 + 1 PDPT + 1 PD = 3 pages.
     assert_eq!(rmrr_slpt_pages(&[(0x7A00_0000, 0x7E00_0000)], true, true), 3);
     // Same range with 3-level + 2 MiB superpages: 1 PDPT + 1 PD = 2 pages.
@@ -330,7 +330,7 @@ fn rmrr_slpt_pages_bounds_table_allocation() {
 
 #[test]
 fn bounded_fault_drain_stops_storming_device() {
-    use kernel_core::x86::{MAX_FAULT_PASSES, drain_faults_bounded};
+    use kernel_core::amd64::{MAX_FAULT_PASSES, drain_faults_bounded};
     // Normal single fault: cleared on pass 0, pass 1 sees none -> returns true.
     let mut pending = 1u32;
     let mut visits = 0usize;
@@ -358,7 +358,7 @@ fn bounded_fault_drain_stops_storming_device() {
 
 #[test]
 fn tiger_lake_dual_drhd_unit_remaps_distinguishes_igpu_from_pcie() {
-    use kernel_core::x86::{MAX_PATH, Scope, UnitIr, ir_policy_enabled, unit_remaps};
+    use kernel_core::amd64::{MAX_PATH, Scope, UnitIr, ir_policy_enabled, unit_remaps};
     let mut path = [(0u8, 0u8); MAX_PATH];
     path[0] = (2, 0); // 00:02.0 iGPU
     let scopes = [Scope { sub: false, start_bus: 0, path, len: 1 }];
@@ -402,7 +402,7 @@ fn tiger_lake_dual_drhd_unit_remaps_distinguishes_igpu_from_pcie() {
 
 #[test]
 fn rmrr_budget_overflow_fails_closed() {
-    use kernel_core::x86::{RmrrBudget, RmrrBudgetError, plan_rmrr_pages};
+    use kernel_core::amd64::{RmrrBudget, RmrrBudgetError, plan_rmrr_pages};
     let budget = RmrrBudget { max_entries: 4, max_devs: 2, max_pages: 10 };
     let mut sids = [0u16; 2];
 
@@ -431,7 +431,7 @@ fn rmrr_budget_overflow_fails_closed() {
 
 #[test]
 fn wave2_topology_and_mwait_cpuid_helpers() {
-    use kernel_core::x86::{core_kind, mwait_info, smt_shift};
+    use kernel_core::amd64::{core_kind, mwait_info, smt_shift};
     use silica_abi::root::{CPU_KIND_EFFICIENCY, CPU_KIND_STANDARD};
 
     // Intel 0x1F SMT shift = 1 (2 threads/core), hybrid E-core (0x20), MWAIT C1..C6.
@@ -491,7 +491,7 @@ fn wave2_topology_and_mwait_cpuid_helpers() {
 
 #[test]
 fn wave3_vtd_page_selective_iotlb_and_multi_segment() {
-    use kernel_core::x86::{UnitIr, covered_seg, unit_remaps, vtd_iotlb_desc};
+    use kernel_core::amd64::{UnitIr, covered_seg, unit_remaps, vtd_iotlb_desc};
 
     // 4 KiB page-selective IOTLB descriptor: Type=2, G=3, DR=1, DW=1, DID=7, AM=0.
     let d4k = vtd_iotlb_desc(7, 0x0012_3456, 12, 9);
@@ -525,8 +525,8 @@ fn wave3_vtd_page_selective_iotlb_and_multi_segment() {
 }
 
 #[test]
-fn wave3_x86_cpu_features_gates_avx512_pku_and_cet_by_os_state() {
-    use kernel_core::x86::cpu_features;
+fn wave3_amd64_cpu_features_gates_avx512_pku_and_cet_by_os_state() {
+    use kernel_core::amd64::cpu_features;
     let rich_cpu = |leaf: u32, sub: u32| -> [u32; 4] {
         match (leaf, sub) {
             (0, 0) => [7, 0, 0, 0],

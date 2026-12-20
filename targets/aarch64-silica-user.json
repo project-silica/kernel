@@ -6,7 +6,8 @@
   "frame-pointer": "always",
   "linker": "rust-lld",
   "linker-flavor": "gnu-lld",
-  "llvm-target": "aarch64-unknown-none",
+  "llvm-target": "aarch64-projectsilica-silica",
+  "vendor": "projectsilica",
   "max-atomic-width": 128,
   "metadata": {
     "description": "Silica programs, aarch64",

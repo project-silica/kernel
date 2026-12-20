@@ -24,7 +24,7 @@
 //!   be in use; before it reuses memory it brings every processor that
 //!   might still be running on that memory in user mode into the kernel
 //!   ([`Hal::kick`] with `wait`). An address-space root is the exception
-//!   where a root maps the kernel too ([`Hal::KERNEL_IN_ROOT`], x86_64): a
+//!   where a root maps the kernel too ([`Hal::KERNEL_IN_ROOT`], amd64): a
 //!   processor runs the kernel through the root it has loaded, also while
 //!   idle or waiting for its lock, so each one on a root being destroyed is
 //!   asked to leave it and answers while it waits ([`crate::lock::Leave`],
@@ -129,7 +129,7 @@ const _: () = assert!(MAX_CPUS.is_power_of_two());
 /// A thread object is page aligned and its first `size_of::<Thread>()`
 /// bytes (registers, embedded capability slots, scheduling links) are
 /// written on every kernel entry; per-processor state is read and written
-/// on every entry too. On x86 a load whose address matches an earlier
+/// on every entry too. On amd64 a load whose address matches an earlier
 /// store's in its low 12 bits waits for that store ("4K aliasing"): when a
 /// processor's state sat at the page offsets of the register frame, every
 /// system call on that one processor stalled (measured: one processor of

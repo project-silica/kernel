@@ -59,7 +59,7 @@ pub struct TestHal {
     pub left: Cell<u64>,
     /// The address-space root each simulated processor has loaded (0: the
     /// kernel's own), as CR3 would hold it. This HAL keeps the kernel in
-    /// every root, as x86_64 does, so no root may be built in memory a
+    /// every root, as amd64 does, so no root may be built in memory a
     /// processor still has loaded (`init_root` checks).
     pub roots: [Cell<Paddr>; TEST_CPUS],
     /// How many times a processor answered a request to leave a root.
@@ -115,7 +115,7 @@ impl Hal for TestHal {
     const SYSCALL_LEN: u64 = 2;
     const USER_TOP: u64 = 0x7FFF_FFFF_F000;
     const KERNEL_IN_ROOT: bool = true;
-    const ARCH_ID: u32 = silica_abi::ARCH_X86_64;
+    const ARCH_ID: u32 = silica_abi::ARCH_AMD64;
     const TLS_REG: usize = 12;
 
     fn sanitize_flags(flags: u64) -> u64 {

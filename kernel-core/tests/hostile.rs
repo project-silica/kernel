@@ -1687,7 +1687,7 @@ fn a_fault_that_does_not_recur_is_sent_when_its_context_has_no_share_left() {
     while m.k.current() != x {
         m.sys(S::Yield, [0; 6]);
     }
-    // A breakpoint (x86 vector 3: a trap, its instruction pointer past it).
+    // A breakpoint (amd64 vector 3: a trap, its instruction pointer past it).
     m.fault(Fault::Exception, 3, 0);
     assert_eq!(m.k.thread_view(x).state, SENDING, "a breakpoint was held back, to be lost when the share came back");
 }
@@ -2550,7 +2550,7 @@ fn wave2_smt_isolated_aspace_excludes_sibling_cpu() {
     assert!(!m.k.smt_blocked_for(m.k.cpu_state_of(1), iso), "same isolated address space may co-schedule on SMT sibling");
 }
 
-/// Wave 3 trust-boundary attack test: x86_64 PKRU protection keys (`MAP_PKEY_*`)
+/// Wave 3 trust-boundary attack test: amd64 PKRU protection keys (`MAP_PKEY_*`)
 /// and AArch64 BTI guarded pages (`MAP_GUARDED`) must fail closed when unsupported
 /// or misused, and enforce capability-rights ceilings atomically in `Map` / `Protect`.
 #[test]

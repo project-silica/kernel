@@ -11,7 +11,7 @@
 //! and nothing in it runs.
 //!
 //! The checksum is CRC32C (Castagnoli), which the processors Silica runs on
-//! compute in hardware (SSE4.2 on x86-64-v3; Arm's CRC32 instructions): a
+//! compute in hardware (SSE4.2 on AMD64 v3; Arm's CRC32 instructions): a
 //! boot archive of a few megabytes is checked in well under a millisecond.
 //! It finds damage, not tampering: an archive's authenticity is the loader's
 //! business with the rest of the boot chain (signed boot, not yet built).

@@ -1,4 +1,4 @@
-//! x86_64: the `syscall` instruction, the timestamp counter and process entry.
+//! amd64: the `syscall` instruction, the timestamp counter and process entry.
 
 use core::arch::asm;
 
@@ -65,7 +65,7 @@ core::arch::global_asm!(
 // The thread block (`crate::block`): the thread pointer is the FS base,
 // which the kernel keeps for each thread and the thread sets itself
 // (WRFSBASE, which the kernel enables on every processor that has it, as
-// every one the user target's x86-64-v3 names does). Its word 0 is the
+// every one the user target's AMD64 v3 names does). Its word 0 is the
 // pointer itself, as the ELF TLS ABI has it (variant II: thread-local data
 // ends there), and the block's words follow it.
 
