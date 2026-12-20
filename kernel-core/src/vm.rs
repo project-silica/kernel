@@ -1171,7 +1171,7 @@ impl<H: Hal> Kernel<H> {
             }
         }
         if global {
-            self.go_local();
+            self.go_local(None);
         }
     }
 

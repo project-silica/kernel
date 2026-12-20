@@ -823,11 +823,15 @@ impl<H: Hal> Kernel<H> {
         self.cpus.iter(self.ncpu()).map(|c| c.pairs.get()).sum()
     }
 
-    /// Back to holding only this processor's lock.
-    pub(crate) fn go_local(&self) {
-        // What this entry unmapped, told to the others before they can
-        // run on it again.
+    /// Back to holding only this processor's lock. A system call or fault
+    /// pays until all remote invalidations have completed while we still
+    /// hold every lock. Interrupts and abandoned entries have no caller,
+    /// and a batch of timeouts charges each waiter separately.
+    pub(crate) fn go_local(&self, charge: Option<Paddr>) {
         self.shoot_pending();
+        if let Some(t) = charge {
+            self.spent_global(self.me(), t);
+        }
         let cpu = self.hal.cpu();
         self.global.set(false);
         crate::lock::go_local(cpu, self.cpus.iter(self.ncpu()).map(|c| &c.lock));

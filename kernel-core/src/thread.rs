@@ -663,7 +663,7 @@ impl<H: Hal> Kernel<H> {
             self.wake(t, Err(Error::Timeout));
         }
         if global {
-            self.go_local();
+            self.go_local(None);
         }
         if now >= me.preempt_at.get() {
             me.resched.set(true);

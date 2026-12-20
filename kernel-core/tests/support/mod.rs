@@ -70,6 +70,8 @@ pub struct TestHal {
     pub kicks: RefCell<Vec<(usize, bool)>>,
     /// Processors waited on via parallel 2-pass `wait_in_kernel`.
     pub waited: RefCell<Vec<usize>>,
+    /// Simulated time spent waiting for one remote shootdown acknowledgement.
+    pub shootdown_wait_ns: Cell<u64>,
     pub resets: Cell<u64>,
     pub forgets: Cell<u64>,
     /// What the kernel asked of the interrupt controller, in order.
@@ -292,6 +294,7 @@ impl Hal for TestHal {
     }
     fn wait_in_kernel(&self, cpu: usize) {
         self.waited.borrow_mut().push(cpu);
+        self.now.set(self.now.get() + self.shootdown_wait_ns.get());
     }
     fn wait_left(&self, cpu: usize, request: &kernel_core::lock::Leave) {
         // The simulated processor is not running: it answers as it would
@@ -582,6 +585,7 @@ impl Machine {
             cpu: Cell::new(0),
             kicks: RefCell::new(Vec::new()),
             waited: RefCell::new(Vec::new()),
+            shootdown_wait_ns: Cell::new(0),
             resets: Cell::new(0),
             forgets: Cell::new(0),
             irq_log: RefCell::new(Vec::new()),
