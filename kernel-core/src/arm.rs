@@ -1,6 +1,38 @@
 //! What the aarch64 kernel decides from a processor's syndrome, as pure
 //! functions the host can test.
 
+use silica_abi::{FAULT_FETCH, FAULT_PRESENT, FAULT_WRITE, Fault};
+
+/// Fault kind, address and detail for a synchronous exception from EL0.
+/// Read FAR_EL1 only if this exception defines its value.
+#[inline]
+pub fn user_fault(esr: u64, read_far: impl FnOnce() -> u64) -> (Fault, u64, u64) {
+    let class = esr >> 26 & 0x3F;
+    match class {
+        // ISS.FnV invalidates FAR_EL1 on external aborts and watchpoints.
+        // Preserve the syndrome. A pager must never map a guessed address.
+        0x20 | 0x24 | 0x34 if esr & (1 << 10) != 0 => (Fault::Exception, 0, esr),
+        // Instruction abort (0x20) or data abort (0x24) from EL0. Fault
+        // status 0x0C-0x0F is a permission fault: something is mapped.
+        0x20 | 0x24 => {
+            let far = read_far();
+            let status = esr & 0x3F;
+            let access = if (0x0C..=0x0F).contains(&status) { FAULT_PRESENT } else { 0 }
+                | if class == 0x24 && esr >> 6 & 1 != 0 { FAULT_WRITE } else { 0 }
+                | if class == 0x20 { FAULT_FETCH } else { 0 };
+            (Fault::Page, far, access)
+        }
+        // Undefined instruction, illegal execution state, a trapped system
+        // register access: an instruction EL0 may not run. FAR_EL1 is
+        // architecturally UNKNOWN here and must not be disclosed.
+        0x00 | 0x0E | 0x18 => (Fault::Instruction, 0, esr),
+        // PC alignment fault (0x22) and watchpoint (0x34) update FAR_EL1;
+        // other exceptions (BRK, SP alignment, FP, etc.) leave FAR_EL1 stale.
+        0x22 | 0x34 => (Fault::Exception, read_far(), esr),
+        _ => (Fault::Exception, 0, esr),
+    }
+}
+
 /// What an SError taken from a program means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SError {

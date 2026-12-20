@@ -54,15 +54,22 @@ pub unsafe fn deliberate(what: u64) {
             6 => asm!("mrs {}, sctlr_el1", out(reg) _),
             7 => asm!("mrs {}, ttbr1_el1", out(reg) _),
             8 => asm!("hvc #0"),
+            9 => asm!("brk #0x51"),
             _ => {}
         }
     }
 }
 
 /// Whether a fault message is what a privileged instruction gives here: an
-/// instruction EL0 may not run.
-pub fn privileged_fault(kind: u64, _m: &Message) -> bool {
-    kind == Fault::Instruction as u64
+/// instruction EL0 may not run, with no stale fault address.
+pub fn privileged_fault(kind: u64, m: &Message) -> bool {
+    kind == Fault::Instruction as u64 && m.words[1] == 0
+}
+
+/// Whether a fault message is what `brk #0x51` gives here: an exception with
+/// no stale fault address and the `BRK` syndrome in word 2.
+pub fn breakpoint_fault(kind: u64, m: &Message) -> bool {
+    kind == Fault::Exception as u64 && m.words[1] == 0 && m.words[2] == 0xf200_0051
 }
 
 /// A return instruction (`ret`).

@@ -47,6 +47,7 @@ pub unsafe fn deliberate(what: u64) {
             6 => asm!("hlt"),
             7 => asm!("mov rax, cr3", out("rax") _),
             8 => asm!("in al, dx", in("dx") 0x3F8u16, out("al") _),
+            9 => asm!("int3"),
             _ => {}
         }
     }
@@ -55,6 +56,12 @@ pub unsafe fn deliberate(what: u64) {
 /// Whether a fault message is what a privileged instruction gives here: a
 /// general-protection exception (vector 13).
 pub fn privileged_fault(kind: u64, m: &Message) -> bool {
+    kind == Fault::Exception as u64 && m.words[1] == 13
+}
+
+/// Whether a fault message is what `int3` gives here: a general-protection
+/// exception (vector 13, because ring 3 may not invoke gate 3).
+pub fn breakpoint_fault(kind: u64, m: &Message) -> bool {
     kind == Fault::Exception as u64 && m.words[1] == 13
 }
 

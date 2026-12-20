@@ -161,7 +161,7 @@ extern "C" fn do_fault(arg: u64) -> ! {
     unsafe {
         match arg & 0xFFFF_FFFF {
             1 => core::ptr::write_volatile(0x10 as *mut u8, 1),
-            2 | 3 | 6 | 7 | 8 => arch::deliberate(arg & 0xFFFF_FFFF),
+            2 | 3 | 6 | 7 | 8 | 9 => arch::deliberate(arg & 0xFFFF_FFFF),
             4 => {
                 core::ptr::read_volatile(0xFFFF_8000_0010_0000 as *const u8);
             }
@@ -206,11 +206,27 @@ fn t_fault_page() -> T {
 }
 
 fn t_fault_instruction() -> T {
+    // Prime the CPU's fault address register with a known page fault first so
+    // an undefined instruction would expose a stale address if the kernel
+    // forwarded it.
+    let _ = fault_of(1)?;
     let m = fault_of(2)?;
-    (kind(&m) == Fault::Instruction as u64).then_some(()).ok_or("an undefined instruction was not reported as an instruction fault")
+    if kind(&m) != Fault::Instruction as u64 {
+        return Err("an undefined instruction was not reported as an instruction fault");
+    }
+    if m.words[1] != 0 {
+        return Err("an undefined instruction disclosed a stale fault address");
+    }
+    let _ = fault_of(1)?;
+    let bp = fault_of(9)?;
+    if !arch::breakpoint_fault(kind(&bp), &bp) {
+        return Err("a breakpoint exception was misreported or disclosed a stale fault address");
+    }
+    Ok(())
 }
 
 fn t_fault_privileged() -> T {
+    let _ = fault_of(1)?;
     for what in [3, 6, 7, 8] {
         let m = fault_of(what)?;
         if !arch::privileged_fault(kind(&m), &m) {

@@ -766,7 +766,9 @@ pub const IPC_CAP_MINT: u64 = 3;
 /// 2 for a [`Fault::Page`] the access ([`FAULT_PRESENT`], [`FAULT_WRITE`],
 /// [`FAULT_FETCH`]; the same on every architecture), for other faults the
 /// architecture's own detail (x86_64: vector in word 1, error code here;
-/// aarch64: the exception syndrome here), 3 stack pointer. Replying resumes the thread
+/// aarch64: the exception syndrome here, word 1 zero for a synchronous
+/// exception without a valid address, 0x2F for a contained SError),
+/// 3 stack pointer. Replying resumes the thread
 /// when reply word 0 is [`FAULT_RESUME`], [`FAULT_MAP`] or [`FAULT_CONTINUE`]; otherwise it stays
 /// suspended.
 pub const FAULT_LABEL: u64 = 0xFFFF_0000_0000;
