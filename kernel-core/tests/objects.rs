@@ -1072,19 +1072,22 @@ fn calls_between_threads_of_one_processor_take_only_that_processors_lock() {
 }
 
 #[test]
-fn unmapping_brings_a_processor_running_in_that_address_space_into_the_kernel() {
+fn unmapping_has_a_processor_running_in_that_address_space_forget_the_page() {
     let (m, _t) = two_processors();
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::Frame, 12, FREE + 5, 1);
     m.ok(S::Map, [SLOT_ASPACE, FREE + 5, 0x3000_0000, 3, 0, 0]);
-    let (kicks, waited, flushes) = (m.k.hal.kicks.borrow().len(), m.k.hal.waited.borrow().len(), m.k.hal.flushes.get());
+    m.on(1);
+    assert_ne!(m.touch(0x3000_0000), 0);
+    m.on(0);
+    let (globals, kicks, flushes) = (m.k.global_entries(), m.k.hal.kicks.borrow().len(), m.k.hal.flushes.get());
     m.ok(S::Unmap, [FREE + 5, 0, 0, 0, 0, 0]);
-    assert_eq!(m.k.hal.kicks.borrow()[kicks..], [(1, false)], "processor 1 kicked in parallel pass 1");
-    assert_eq!(m.k.hal.waited.borrow()[waited..], [1], "processor 1 waited on in pass 2");
-    assert_eq!(m.k.hal.resets.get(), 0);
-    m.settle(1);
-    assert_eq!(m.k.hal.resets.get(), 0, "1-page shootdown flushes selectively without a full TLB reset");
+    assert_eq!(*m.k.hal.interrupts.borrow(), [1], "processor 1 is interrupted, and has answered when the call returns");
+    assert_eq!(m.stale(), None);
     assert_eq!(m.k.hal.flushes.get(), flushes + 2, "both processors flush the unmapped page");
+    assert_eq!((m.k.global_entries(), m.k.hal.kicks.borrow().len()), (globals, kicks), "no other lock was taken");
+    m.settle(1);
+    assert_eq!(m.k.hal.resets.get(), 0, "it goes on with its root loaded");
     // An address space never bound to another processor unmaps locally without
     // taking every lock, kicking, or forgetting; one bound to a thread on
     // processor 1 that is not currently loaded there needs no interrupt, only
@@ -1102,9 +1105,9 @@ fn unmapping_brings_a_processor_running_in_that_address_space_into_the_kernel() 
     m.move_to(FREE + 7, 1);
     m.ok(S::ThreadConfigure, [FREE + 7, SLOT_CAPSPACE, FREE + 6, 0, 0, 0]);
     m.ok(S::Map, [FREE + 6, FREE + 5, 0x3000_0000, 3, 0, 0]);
-    let (kicks, forgets) = (m.k.hal.kicks.borrow().len(), m.k.hal.forgets.get());
+    let forgets = m.k.hal.forgets.get();
     m.ok(S::Unmap, [FREE + 5, 0, 0, 0, 0, 0]);
-    assert_eq!(m.k.hal.kicks.borrow().len(), kicks);
+    assert_eq!(*m.k.hal.interrupts.borrow(), [1], "nobody was interrupted for the second space");
     assert_eq!(m.k.hal.forgets.get(), forgets + 1);
 }
 
@@ -1622,12 +1625,16 @@ fn selective_tlb_shootdown_flushes_range_without_full_reset() {
     m.tick();
     assert_eq!(m.k.hal.resets.get(), resets0, "1-page shootdown must not do a full TLB reset");
     assert!(m.k.hal.flushes.get() >= flushes0 + 2, "both CPUs must flush the 1-page range");
-    // Unmap the 2 MiB (> 16 pages) frame on CPU 0 -> CPU 1 falls back to full TLB reset.
+    // Unmap the 2 MiB (> 16 pages) frame on CPU 0 -> CPU 1 drops all of the
+    // root, which stays loaded.
+    m.touch(0x4000_0000);
+    m.touch(0x40_0000);
     m.on(0);
     m.ok(S::Unmap, [FREE + 11, 0, 0, 0, 0, 0]);
+    assert!(m.k.hal.tlb.borrow().keys().all(|k| k.0 != 1), "everything it cached of the root is dropped");
     m.on(1);
     m.tick();
-    assert_eq!(m.k.hal.resets.get(), resets0 + 1, "large >16-page shootdown must do a full TLB reset");
+    assert_eq!(m.k.hal.resets.get(), resets0);
 }
 
 /// An address space made for devices: frames mapped in it are what the

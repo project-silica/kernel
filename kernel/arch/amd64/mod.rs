@@ -20,7 +20,7 @@ mod smp;
 use core::arch::asm;
 use core::cell::Cell;
 use core::fmt::Write;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 use cpu::percpu;
 use cpu::{cpuid, rdmsr, rdtsc, wrmsr};
 use kernel_core::boot::{BOOT_MAGIC, BOOT_VERSION, BootInfo, Cmdline, PHYS_MAP_BASE, Region, RegionTable};
@@ -77,6 +77,9 @@ pub(super) const PTE_ADDR: u64 = 0x000F_FFFF_FFFF_F000;
 const TIMER_VECTOR: u64 = 0x20;
 /// Another processor wants this one in the kernel.
 const KICK_VECTOR: u64 = 0xF1;
+/// Another processor waits for this one to forget translations
+/// (`Hal::interrupt`): it has an entry of its own (`cpu.rs`, `forget_entry`).
+pub const FORGET_VECTOR: u64 = 0xF4;
 const SPURIOUS_VECTOR: u64 = 0xFF;
 const MSR_APIC_BASE: u32 = 0x1B;
 const MSR_TSC_DEADLINE: u32 = 0x6E0;
@@ -473,7 +476,7 @@ impl Hal for AMD64 {
     // returns, saves no registers; a call here saved six again: profile.sh
     // --kvm --bench ctx put 47% of the switch in this function's own frame).
     #[inline(always)]
-    fn switch_thread(&self, phys: &Phys, from: Paddr, to: Paddr, root: Paddr) {
+    fn switch_thread(&self, phys: &Phys, from: Paddr, to: Paddr, root: Paddr, other: bool) {
         // When `from == to` (e.g. after `forget_root` / `tlb_reset` while the
         // same thread stays loaded on this processor), the thread's FPU state,
         // `FS_BASE`, `GS_BASE`, and `PerCpu::regs` are already live in hardware;
@@ -579,10 +582,8 @@ impl Hal for AMD64 {
                 cpu::set_regs(to_regs.as_ptr() as u64);
             }
         }
-        let want = if root == 0 { self.kernel_root.get() } else { root };
-        if cpu::read_cr3() & PTE_ADDR != want {
-            // SAFETY: `want` is either `self.kernel_root` or a live user aspace root.
-            unsafe { cpu::write_cr3(self.cr3_for(phys, want)) };
+        if other {
+            self.load_root(phys, root);
         }
     }
 
@@ -598,9 +599,7 @@ impl Hal for AMD64 {
         if cr3 & PTE_ADDR != root {
             if self.invpcid.get() {
                 let me = percpu();
-                // SAFETY: `root` is a live AddressSpace root whose header page
-                // holds this processor's PCID slot at offset 2048 + index * 8.
-                let slot = unsafe { *kernel().phys.ptr(root - 4096 + 2048 + me.index as u64 * 8).cast::<u64>() };
+                let slot = self.pcid_of(&kernel().phys, root, me.index).load(Ordering::Relaxed);
                 if slot >> 12 == me.pcid_gen.get() {
                     let pcid = slot & 0xFFF;
                     if pcid != 0 {
@@ -633,6 +632,16 @@ impl Hal for AMD64 {
             // SAFETY: INVLPG only drops a cached translation.
             unsafe { asm!("invlpg [{}]", in(reg) page, options(nostack, preserves_flags)) }
         }
+    }
+
+    fn tlb_flush_every_root(&self) {
+        // A new generation makes every address space's identifier on this
+        // processor stale, so each starts clean when next loaded, and the
+        // loaded one is loaded again.
+        let me = percpu();
+        me.pcid_gen.set(me.pcid_gen.get() + 1);
+        me.pcid_next.set(1);
+        self.reload(&kernel().phys, cpu::read_cr3() & PTE_ADDR);
     }
 
     fn now(&self) -> u64 {
@@ -914,6 +923,17 @@ impl Hal for AMD64 {
         }
     }
 
+    fn interrupt(&self, cpu: usize) {
+        let Some(them) = cpu::percpu_of(cpu) else { return };
+        // SAFETY: the x2APIC interrupt command register, as in `kick`.
+        // Writing it waits for no earlier store: the fences make those
+        // visible first (Intel SDM vol. 3, 11.12.3).
+        unsafe {
+            asm!("mfence", "lfence", options(nostack, preserves_flags));
+            wrmsr(0x830, (them.apic_id as u64) << 32 | FORGET_VECTOR);
+        }
+    }
+
     fn wait_in_kernel(&self, cpu: usize) {
         let Some(them) = cpu::percpu_of(cpu) else { return };
         if !them.online.load(Ordering::Acquire) {
@@ -956,9 +976,7 @@ impl Hal for AMD64 {
 
     fn tlb_forget(&self, root: Paddr, cpu: usize) {
         if self.pcid.get() {
-            // SAFETY: that processor's word in the header page of a live
-            // address space (see `cr3_for`); the caller holds its lock.
-            unsafe { *kernel().phys.ptr(root - 4096 + 2048 + cpu as u64 * 8).cast::<u64>() = 0 }
+            self.pcid_of(&kernel().phys, root, cpu).store(0, Ordering::Relaxed);
         }
     }
 
@@ -1292,6 +1310,54 @@ impl AMD64 {
         }
     }
 
+    /// Processor `cpu`'s identifier for the address space of `root`, with
+    /// the generation it is of (0: none): that processor alone gives it
+    /// one, and any may take it away (`Hal::tlb_forget`).
+    #[inline(always)]
+    fn pcid_of<'a>(&self, phys: &'a Phys, root: Paddr, cpu: usize) -> &'a AtomicU64 {
+        // SAFETY: `root` is the root table of a live AddressSpace object,
+        // whose header page precedes it; kernel-core uses only its first
+        // half, and the second holds one word per processor, used only here.
+        unsafe { AtomicU64::from_ptr(phys.ptr(root - 4096 + 2048 + cpu as u64 * 8).cast()) }
+    }
+
+    /// Load address-space root `root` (0: the kernel's own).
+    #[inline(always)]
+    fn load_root(&self, phys: &Phys, root: Paddr) {
+        if root == 0 || !self.pcid.get() {
+            // SAFETY: the kernel's root, or a live address space's; without
+            // identifiers nothing cached is kept.
+            unsafe { cpu::write_cr3(if root == 0 { self.cr3_for(phys, self.kernel_root.get()) } else { root }) }
+            return;
+        }
+        let me = percpu();
+        let word = self.pcid_of(phys, root, me.index);
+        let slot = word.load(Ordering::Relaxed);
+        if slot >> 12 != me.pcid_gen.get() {
+            self.reload(phys, root);
+            return;
+        }
+        // SAFETY: a live address space's root, with the translations kept
+        // under the identifier it has here.
+        unsafe { cpu::write_cr3(root | (slot & 0xFFF) | 1 << 63) }
+        // Another processor may have had this one forget them since the
+        // identifier was looked up (`tlb_forget`), not having seen it coming.
+        // The load orders this look after what announced it
+        // (`Cpu::loaded_root`), so one of the two sees the other.
+        if word.load(Ordering::Relaxed) == 0 {
+            self.reload(phys, root);
+        }
+    }
+
+    /// Load `root`, giving it an identifier that names nothing cached if it
+    /// has none now.
+    #[cold]
+    #[inline(never)]
+    fn reload(&self, phys: &Phys, root: Paddr) {
+        // SAFETY: a live address space's root, or the kernel's.
+        unsafe { cpu::write_cr3(self.cr3_for(phys, root)) }
+    }
+
     /// The CR3 value that loads `root`. With process-context identifiers a
     /// switch keeps the translations cached for the address space: each has
     /// an identifier per processor for that processor's current generation,
@@ -1309,12 +1375,10 @@ impl AMD64 {
         }
         let me = percpu();
         let generation = me.pcid_gen.get();
-        // SAFETY: `root` is the root table of a live AddressSpace object,
-        // whose header page precedes it; kernel-core uses only its first
-        // bytes, and the second half holds one word per processor.
-        let slot = unsafe { &mut *phys.ptr(root - 4096 + 2048 + me.index as u64 * 8).cast::<u64>() };
-        if *slot >> 12 == generation {
-            return root | (*slot & 0xFFF) | 1 << 63;
+        let word = self.pcid_of(phys, root, me.index);
+        let slot = word.load(Ordering::Relaxed);
+        if slot >> 12 == generation {
+            return root | (slot & 0xFFF) | 1 << 63;
         }
         let id = me.pcid_next.get();
         if id == 4095 {
@@ -1323,7 +1387,7 @@ impl AMD64 {
         } else {
             me.pcid_next.set(id + 1);
         }
-        *slot = generation << 12 | id;
+        word.store(generation << 12 | id, Ordering::Relaxed);
         root | id
     }
 }
@@ -1415,6 +1479,13 @@ pub fn irq(vector: u64, locked: bool) {
         }
     }
     // SAFETY: writing 0 to the x2APIC EOI register ends the interrupt in service.
+    unsafe { wrmsr(MSR_X2APIC_EOI, 0) }
+}
+
+/// The interrupt of `FORGET_VECTOR`, from user mode or the idle wait.
+pub extern "C" fn forget() {
+    kernel().interrupted();
+    // SAFETY: as at the end of `irq`.
     unsafe { wrmsr(MSR_X2APIC_EOI, 0) }
 }
 

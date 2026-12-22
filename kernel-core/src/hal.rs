@@ -235,8 +235,12 @@ pub trait Hal {
     fn init_thread(&self, phys: &Phys, thread: Paddr);
     /// Make `to` the thread this processor returns to: save `from`'s extended
     /// state (when not 0), load `to`'s, and switch to address-space root
-    /// `root` (0: kernel mappings only).
-    fn switch_thread(&self, phys: &Phys, from: Paddr, to: Paddr, root: Paddr);
+    /// `root` (0: kernel mappings only) if it has another loaded (`other`).
+    /// Without [`Hal::BROADCAST_TLB`],
+    /// translations it keeps from the last time it had `root` loaded are
+    /// used only if, looked at once `root` is loaded, no other processor
+    /// had this one forget them ([`Hal::tlb_forget`]).
+    fn switch_thread(&self, phys: &Phys, from: Paddr, to: Paddr, root: Paddr, other: bool);
     /// This processor is switching between address spaces of which one, at
     /// least, is isolated against speculative execution (`ASPACE_ISOLATED`;
     /// `entering`: the one it switches to is): nothing the previous one
@@ -250,13 +254,19 @@ pub trait Hal {
     /// Leave address-space root `root` if this processor has it loaded,
     /// for the kernel's mappings only (what `switch_thread` loads for root 0).
     fn leave_aspace(&self, root: Paddr);
-    /// Drop cached translations for `[vaddr, vaddr + len)` in `root`.
+    /// On this processor, drop cached translations for `[vaddr, vaddr + len)`
+    /// in `root`, loaded or not. Without a lock, and out of the idle wait's
+    /// interrupts as well: it touches only what this processor cached.
     fn tlb_flush(&self, root: Paddr, vaddr: u64, len: u64);
     /// Broadcast TLB invalidation across all processors for `[vaddr, vaddr + len)`
     /// in `root` when [`Hal::BROADCAST_TLB`] is true.
     fn tlb_flush_all(&self, root: Paddr, vaddr: u64, len: u64) {
         self.tlb_flush(root, vaddr, len);
     }
+
+    /// [`Hal::tlb_flush`] of everything in every program's root, keeping the
+    /// loaded one loaded.
+    fn tlb_flush_every_root(&self);
 
     /// Index of the processor running this code.
     fn cpu(&self) -> usize;
@@ -279,8 +289,12 @@ pub trait Hal {
     /// kernel, has saved its thread's registers, and will take its lock
     /// (which the caller holds) before doing anything else.
     fn kick(&self, cpu: usize, wait: bool);
+    /// Interrupt processor `cpu`, whatever it does and whoever holds its
+    /// lock: it calls [`crate::kernel::Kernel::interrupted`] as soon as it
+    /// takes interrupts, and sees all this processor wrote before.
+    fn interrupt(&self, cpu: usize);
     /// Wait for processor `cpu`, previously kicked with `wait = false`, to
-    /// leave user mode (used by parallel 2-pass TLB shootdowns).
+    /// leave user mode (of several, all kicked before any is waited for).
     fn wait_in_kernel(&self, cpu: usize) {
         self.kick(cpu, true);
     }
@@ -293,8 +307,9 @@ pub trait Hal {
     /// kernel-only address space. Another processor changed or destroyed
     /// mappings this one may have cached.
     fn tlb_reset(&self);
-    /// Processor `cpu` (whose lock the caller holds) does not have `root`
-    /// loaded: make its next load of `root` start with nothing cached.
+    /// Processor `cpu` does not have `root` loaded: make its next load of
+    /// `root` start with nothing cached. It may be loading it right now
+    /// ([`Hal::switch_thread`]).
     fn tlb_forget(&self, root: Paddr, cpu: usize);
 
     /// Monotonic nanoseconds since boot.

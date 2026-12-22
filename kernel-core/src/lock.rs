@@ -124,6 +124,113 @@ impl Default for Leave {
     }
 }
 
+/// What other processors ask one processor to forget: translations of one
+/// range of one address-space root it has loaded.
+///
+/// Whoever removed or tightened mappings posts the range ([`Shoot::ask`]),
+/// interrupts the processor and waits for its answer. It holds its own lock
+/// and the address space's, not the asked processor's, so the asked one goes
+/// on with whatever it does: it answers from the interrupt, or, being in the
+/// kernel with interrupts off, on every turn of a wait for a lock
+/// (`Kernel::lock_wait_turn`) and of its own wait for others' answers, so no
+/// two processors wait for each other. In the kernel without waiting it is
+/// soon back in user mode, where the interrupt is taken before the asker has
+/// its answer. Only the answer counts, never where the processor was seen,
+/// except idle: an idle processor runs no user code before it has looked
+/// here again (`Kernel::idle_over`), and is left asleep.
+///
+/// Several askers share the one request: ranges of one root are joined, and
+/// anything else becomes everything.
+#[repr(align(64))]
+pub struct Shoot {
+    /// Held for a few loads and stores, and by nobody who waits.
+    lock: Lock,
+    root: Word,
+    lo: Word,
+    hi: Word,
+    /// How many requests were posted, and how many of them are done with.
+    asked: AtomicU64,
+    answered: AtomicU64,
+}
+
+/// A request taken to be carried out ([`Shoot::take`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shot {
+    /// The root, or 0: every root.
+    pub root: u64,
+    pub lo: u64,
+    /// `u64::MAX`: all there is of the root.
+    pub hi: u64,
+    ticket: u64,
+}
+
+impl Shoot {
+    ctor! {
+        /// Nothing asked.
+        pub fn new() -> Shoot {
+            Shoot { lock: Lock::new(), root: Word::new(), lo: Word::new(), hi: Word::new(), asked: AtomicU64::new(0), answered: AtomicU64::new(0) }
+        }
+    }
+    /// Ask for `[lo, hi)` of `root` (not 0; `hi` `u64::MAX`: all of it) to be
+    /// forgotten; ranges are joined up to `most` bytes. Returns whether the
+    /// processor must be interrupted: not when an earlier request still
+    /// waits to be taken, whose interrupt is on its way.
+    pub fn ask(&self, root: u64, lo: u64, hi: u64, most: u64) -> bool {
+        self.lock.lock();
+        self.asked.store(self.asked.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        let first = self.hi.get() == 0;
+        let (mut r, mut l, mut h) = (root, lo, hi);
+        if !first {
+            (l, h) = (self.lo.get().min(lo), self.hi.get().max(hi));
+            if self.root.get() != root {
+                (r, h) = (0, u64::MAX);
+            }
+        }
+        if h - l > most {
+            (l, h) = (0, u64::MAX);
+        }
+        self.root.set(r);
+        self.lo.set(l);
+        self.hi.set(h);
+        self.lock.unlock();
+        first
+    }
+    /// The ticket of the last request posted: read by an asker after its
+    /// own, it is that one's or a later one's.
+    pub fn last(&self) -> u64 {
+        self.asked.load(Ordering::Relaxed)
+    }
+    /// Whether anything is asked and not taken. For the asked processor.
+    #[inline(always)]
+    pub fn pending(&self) -> bool {
+        self.hi.get() != 0
+    }
+    /// The asked processor takes what is asked of it, then drops those
+    /// translations and says so ([`Shoot::answer`]).
+    pub fn take(&self) -> Option<Shot> {
+        self.lock.lock();
+        let shot = Shot { root: self.root.get(), lo: self.lo.get(), hi: self.hi.get(), ticket: self.asked.load(Ordering::Relaxed) };
+        self.hi.set(0);
+        self.lock.unlock();
+        (shot.hi != 0).then_some(shot)
+    }
+    /// What `shot` asked is done: no access through those translations comes
+    /// after this for whoever sees it.
+    pub fn answer(&self, shot: Shot) {
+        self.answered.store(shot.ticket, Ordering::Release);
+    }
+    /// Whether the request with this ticket is done.
+    pub fn answered(&self, ticket: u64) -> bool {
+        self.answered.load(Ordering::Acquire) >= ticket
+    }
+}
+
+impl Default for Shoot {
+    fn default() -> Shoot {
+        Shoot::new()
+    }
+}
+
 /// From holding every lock in `all` back to holding only number `mine`.
 pub fn go_local<'a>(mine: usize, all: impl Iterator<Item = &'a Lock>) {
     for (i, l) in all.enumerate() {

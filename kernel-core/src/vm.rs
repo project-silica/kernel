@@ -13,9 +13,10 @@
 
 use crate::cap::{FLAG_CACHED, FLAG_DEVICE, FLAG_KEPT, GROW_ASPACE, GROW_CSPACE, MAPPED, META_NOTICE, META_WATCHED, REAP_STEP};
 use crate::hal::{Cache, Hal};
-use crate::kernel::Kernel;
+use crate::kernel::{Exit, Kernel};
 use crate::mem::{KObj, Paddr};
 use core::cell::Cell;
+use core::sync::atomic::{Ordering, fence};
 use silica_abi::{Error, GIGA_BITS, LARGE_BITS, ObjectType, PAGE_BITS, Rights};
 
 /// Temporary claim bit in a Frame slot's `badge` while `Map` holds a
@@ -63,12 +64,16 @@ pub struct AsHeader {
     pub(crate) dead: Cell<u64>,
     /// Processor affinity of threads ever configured/bound to this space:
     /// `0` = none yet, `cpu + 1` = only `cpu`, `u64::MAX` = more than one CPU.
-    /// Updated only under `go_global()` so local `Unmap`/`Protect` can prove
-    /// no other CPU caches or runs in this space.
+    /// Updated only under `go_global()`, so `Unmap` and `Protect`, holding
+    /// their processor's lock, can prove no other CPU caches or runs in
+    /// this space. (`cpus` in one word, for the common case.)
     pub(crate) only_cpu: Cell<u64>,
-    /// Per-address-space lock replacing global `Kernel::structure` for `Map`,
-    /// single-CPU `Unmap`, and `Protect`.
+    /// Held to change the space's mappings: `Map`, `Unmap` and `Protect`,
+    /// until every processor has forgotten what they removed.
     pub(crate) lock: crate::lock::Lock,
+    /// The processors its threads may have run on, a bit each: those asked
+    /// to forget its mappings (`Kernel::shoot_down`). Updated as `only_cpu`.
+    pub(crate) cpus: [Cell<u64>; crate::smp::MAX_CPUS.div_ceil(64)],
     /// List of mapped frames larger than 4 KiB (`bits > PAGE_BITS`).
     pub(crate) large_maps: Cell<Paddr>,
     /// Linked list of [`GrowAsChunk`] frames donated via `Syscall::Grow`,
@@ -95,6 +100,13 @@ impl KObj for AsHeader {}
 /// takes the oldest one's place (that call starts over), so only so many
 /// holders of the space's write right at once can hold one another back.
 pub(crate) const SWEEPS: usize = 16;
+
+/// Mappings a range's unmap removes before it tells the other processors.
+const UNMAP_BATCH: usize = 64;
+
+/// The most bytes a processor asked to forget mappings drops page by page:
+/// of more it drops all of the root.
+const FORGET_MOST: u64 = 16 * PAGE;
 
 /// An unmap of a range that stopped part way (`unmap_range`): the ticket
 /// of the thread making it (`Thread::sweep_ticket`; 0: unused), its range,
@@ -130,6 +142,42 @@ fn va_bucket(va: u64) -> usize {
 #[inline(always)]
 fn map_head(h: &AsHeader, vaddr: u64, bits: u8) -> &Cell<Paddr> {
     if bits == PAGE_BITS { &h.maps[va_bucket(vaddr)] } else { &h.large_maps }
+}
+
+/// A set of processors.
+#[derive(Clone, Copy)]
+struct Cpus([u64; crate::smp::MAX_CPUS.div_ceil(64)]);
+
+impl Cpus {
+    fn of(words: &[Cell<u64>; crate::smp::MAX_CPUS.div_ceil(64)]) -> Cpus {
+        Cpus(core::array::from_fn(|w| words[w].get()))
+    }
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|w| *w == 0)
+    }
+    fn has(&self, i: usize) -> bool {
+        self.0[i / 64] & 1 << (i % 64) != 0
+    }
+    fn remove(&mut self, i: usize) {
+        self.0[i / 64] &= !(1 << (i % 64));
+    }
+    fn each(&self, mut f: impl FnMut(usize)) {
+        for (w, &word) in self.0.iter().enumerate() {
+            let mut m = word;
+            while m != 0 {
+                f(w * 64 + m.trailing_zeros() as usize);
+                m &= m - 1;
+            }
+        }
+    }
+    fn retain(&mut self, mut keep: impl FnMut(usize) -> bool) {
+        let all = *self;
+        all.each(|i| {
+            if !keep(i) {
+                self.remove(i);
+            }
+        });
+    }
 }
 
 impl<H: Hal> Kernel<H> {
@@ -333,17 +381,12 @@ impl<H: Hal> Kernel<H> {
     /// or boot).
     pub(crate) fn aspace_used_on(&self, a: Paddr, cpu: usize, sc: Paddr) {
         let h = self.aspace(a);
-        if sc != 0 && self.sched(sc).is_multi_cpu() {
-            h.only_cpu.set(u64::MAX);
-            return;
-        }
-        let tag = cpu as u64 + 1;
-        let cur = h.only_cpu.get();
-        if cur == 0 {
-            h.only_cpu.set(tag);
-        } else if cur != tag {
-            h.only_cpu.set(u64::MAX);
-        }
+        let mask = if sc != 0 { self.sched(sc).cpu_mask.get() } else { 0 };
+        let word = &h.cpus[cpu / 64];
+        word.set(word.get() | 1 << (cpu % 64));
+        h.cpus[0].set(h.cpus[0].get() | mask);
+        let used: u32 = h.cpus.iter().map(|w| w.get().count_ones()).sum();
+        h.only_cpu.set(if used == 1 { cpu as u64 + 1 } else { u64::MAX });
     }
 
     #[cold]
@@ -409,23 +452,34 @@ impl<H: Hal> Kernel<H> {
         if raw_badge & MAPPING_BUSY != 0 {
             return Err(Error::Mapped);
         }
-        let slot = self.slot(fs);
-        let was_addr = slot.frame_aspace();
-        let was = self.aspace(was_addr);
-        if was.dead.get() == 0 {
+        if self.aspace(self.slot(fs).frame_aspace()).dead.get() == 0 {
             return Err(Error::Mapped);
         }
+        self.forget_dead(fs, shared);
+        Ok(())
+    }
+
+    /// Make frame slot `fs`, still listed in a destroyed address space,
+    /// unmapped. Several processors may do so at once for frames of one
+    /// space (`shared`: this one does not hold every lock), mapping them
+    /// anew or unmapping them, so its list is changed under one lock.
+    #[cold]
+    #[inline(never)]
+    fn forget_dead(&self, fs: Paddr, shared: bool) {
         if shared {
             let me = self.me();
             self.structure.lock_while(|began| self.lock_wait_turn(me, &self.structure, began));
-            if slot.badge.get() & MAPPED != 0 && self.aspace(slot.frame_aspace()).dead.get() != 0 {
+        }
+        let slot = self.slot(fs);
+        if slot.badge.load_acquire() & MAPPED != 0 {
+            let was = self.aspace(slot.frame_aspace());
+            if was.dead.get() != 0 {
                 self.forget_mapping(was, fs);
             }
-            self.structure.unlock();
-        } else {
-            self.forget_mapping(was, fs);
         }
-        Ok(())
+        if shared {
+            self.structure.unlock();
+        }
     }
 
     /// Fast path for normal 4 KiB user RAM mappings (`!IO && !WC`), keeping the
@@ -701,54 +755,117 @@ impl<H: Hal> Kernel<H> {
         self.phys.word(p).set(0);
     }
 
-    /// Unmap a single frame slot `fs`, running under `AsHeader::lock` when
-    /// invoked from a local SMP entry (avoiding `go_global()` for private or
-    /// device address spaces). Returns `false` only if `fs` is mapped in a
-    /// multi-CPU space that requires remote shootdown under `go_global()`.
-    pub(crate) fn unmap_slot_with_lock(&self, fs: Paddr) -> bool {
-        if self.ncpu() == 1 || self.global.get() {
+    /// `Unmap` of the frame in slot `fs`, for thread `t`: holding the lock
+    /// of the address space it is mapped in.
+    pub(crate) fn unmap_frame(&self, t: Paddr, fs: Paddr) -> Exit {
+        if self.ncpu() == 1 {
             self.unmap_slot(fs);
-            return true;
+            return Exit::Done;
         }
         let slot = self.slot(fs);
-        let b = slot.badge.load_acquire();
-        if b & MAPPED == 0 {
-            return true;
+        if slot.badge.load_acquire() & MAPPED == 0 {
+            return Exit::Done;
         }
         let a = slot.frame_aspace();
         let h = self.aspace(a);
-        let me = self.me();
-        h.lock.lock_while(|began| self.lock_wait_turn(me, &h.lock, began));
-        let done = self.unmap_slot_local(fs, a);
+        if h.dead.get() != 0 {
+            self.forget_dead(fs, true);
+            return Exit::Done;
+        }
+        self.lock_aspace(h);
+        let exit = self.unmap_frame_locked(t, fs, a, h);
         h.lock.unlock();
-        done
+        exit
     }
 
-    fn unmap_slot_local(&self, fs: Paddr, locked_a: Paddr) -> bool {
+    #[inline(always)]
+    fn unmap_frame_locked(&self, t: Paddr, fs: Paddr, a: Paddr, h: &AsHeader) -> Exit {
         let slot = self.slot(fs);
-        let Some(cap) = slot.cap() else { return true };
-        if slot.badge.load_acquire() & MAPPED == 0 {
-            return true;
+        let badge = slot.badge.load_acquire();
+        // Another processor may have unmapped it since, and mapped it
+        // somewhere else: then the call is made again.
+        if badge & MAPPED == 0 || slot.frame_aspace() != a {
+            return Exit::Preempted;
         }
-        let (a, vaddr) = (slot.frame_aspace(), slot.frame_vaddr());
-        if a != locked_a {
-            return false;
-        }
-        let h = self.aspace(a);
-        if h.dead.get() != 0 {
-            self.forget_mapping(h, fs);
-            return true;
-        }
+        let (vaddr, bits) = (slot.frame_vaddr(), slot.cap().map_or(PAGE_BITS, |c| c.bits));
         if h.io.get() != 0 {
-            self.unmap_slot_io(fs, a, vaddr, cap.bits);
-            return true;
+            self.unmap_slot_io(fs, a, vaddr, bits);
+            return Exit::Done;
         }
+        let elsewhere = self.used_elsewhere(h);
+        if elsewhere && self.must_wait_to_ask(t) {
+            return Exit::Blocked;
+        }
+        self.clear_frame(a, h, vaddr, bits);
+        self.forget_everywhere(a, vaddr, vaddr + (1 << bits), elsewhere);
+        self.unlink_mapping(h, fs, vaddr, bits);
+        Exit::Done
+    }
+
+    /// Whether thread `t`, about to remove or tighten mappings of an address
+    /// space used on other processors, must wait for its context's share of
+    /// the time spent stopping them ([`Kernel::throttled`]).
+    fn must_wait_to_ask(&self, t: Paddr) -> bool {
+        !H::BROADCAST_TLB && self.throttled(self.me(), t)
+    }
+
+    /// Whether a processor other than this one may have used address space
+    /// `h` (none has one for devices).
+    #[inline(always)]
+    fn used_elsewhere(&self, h: &AsHeader) -> bool {
         let only = h.only_cpu.get();
-        if only != 0 && only != self.hal.cpu() as u64 + 1 {
-            return false;
+        only != 0 && only != self.hal.cpu() as u64 + 1
+    }
+
+    /// Remove the mappings of `frames`, slots mapped in address space `a`,
+    /// whose lock is held: the entries first, then every processor forgets
+    /// them, and only then is a frame let go of (another processor may map
+    /// it elsewhere from that moment).
+    fn unmap_batch(&self, a: Paddr, h: &AsHeader, frames: &[Paddr]) {
+        let of = |fs: Paddr| {
+            let slot = self.slot(fs);
+            (slot.frame_vaddr(), slot.cap().map_or(PAGE_BITS, |c| c.bits))
+        };
+        if h.io.get() != 0 {
+            for &fs in frames {
+                let (vaddr, bits) = of(fs);
+                self.unmap_slot_io(fs, a, vaddr, bits);
+            }
+            return;
         }
-        let (level, step) = self.leaf(cap.bits, false);
-        let size = 1u64 << cap.bits;
+        let (mut lo, mut hi) = (u64::MAX, 0);
+        for &fs in frames {
+            let (vaddr, bits) = of(fs);
+            self.clear_frame(a, h, vaddr, bits);
+            (lo, hi) = (lo.min(vaddr), hi.max(vaddr + (1 << bits)));
+        }
+        if hi != 0 {
+            self.forget_everywhere(a, lo, hi, self.used_elsewhere(h));
+        }
+        for &fs in frames {
+            let (vaddr, bits) = of(fs);
+            self.unlink_mapping(h, fs, vaddr, bits);
+        }
+    }
+
+    /// Mappings of address space `a` in `[lo, hi)` were removed or tightened
+    /// holding its lock: no processor uses them after this, nor one of the
+    /// others that may have used it (`elsewhere`, [`Kernel::used_elsewhere`]).
+    #[inline(always)]
+    fn forget_everywhere(&self, a: Paddr, lo: u64, hi: u64, elsewhere: bool) {
+        if elsewhere {
+            self.shoot_down(a + PAGE, lo, hi, true);
+        } else {
+            self.hal.tlb_flush(a + PAGE, lo, hi - lo);
+        }
+    }
+
+    /// Clear the entries that map a frame of `2^bits` bytes at `vaddr` of
+    /// address space `a`, giving back the tables that empties.
+    #[inline(always)]
+    fn clear_frame(&self, a: Paddr, h: &AsHeader, vaddr: u64, bits: u8) {
+        let (level, step) = self.leaf(bits, false);
+        let size = 1u64 << bits;
         let n = size / step;
         let mut last = 0;
         for i in 0..n {
@@ -769,12 +886,11 @@ impl<H: Hal> Kernel<H> {
         if !still_used {
             self.prune(a, vaddr, vaddr + size, level, false);
         }
-        self.hal.tlb_flush(a + PAGE, vaddr, size);
-        self.unlink_mapping(h, fs, vaddr, cap.bits);
-        true
     }
 
-    /// Remove the mapping made through the frame capability in slot `fs`.
+    /// Remove the mapping made through the frame capability in slot `fs`,
+    /// holding every lock: the other processors are told once, before this
+    /// entry lets go of them ([`Kernel::shoot_later`]).
     pub(crate) fn unmap_slot(&self, fs: Paddr) {
         let slot = self.slot(fs);
         let Some(cap) = slot.cap() else { return };
@@ -787,38 +903,8 @@ impl<H: Hal> Kernel<H> {
             self.unmap_slot_io(fs, a, vaddr, cap.bits);
             return;
         }
-        let (level, step) = self.leaf(cap.bits, false);
+        self.clear_frame(a, h, vaddr, cap.bits);
         let size = 1u64 << cap.bits;
-        let still_used = if size == step {
-            let (p, at) = self.walk_to(a, vaddr, level);
-            debug_assert_eq!(at, level);
-            self.clear_entry(h, p, level);
-            let in_table = p & (PAGE - 1);
-            let table = p - in_table;
-            let live = |q: Paddr| self.phys.word(q).get() != 0;
-            (in_table != PAGE - 8 && live(p + 8)) || (in_table != 0 && live(p - 8)) || !self.page_zero(table)
-        } else {
-            let n = size / step;
-            let mut last = 0;
-            for i in 0..n {
-                let (p, at) = self.walk_to(a, vaddr + i * step, level);
-                debug_assert_eq!(at, level);
-                self.clear_entry(h, p, level);
-                last = p;
-            }
-            let in_table = last & (PAGE - 1);
-            if (n - 1) * 8 <= in_table {
-                let table = last - in_table;
-                let first = last - (n - 1) * 8;
-                let live = |p: Paddr| self.phys.word(p).get() != 0;
-                (in_table != PAGE - 8 && live(last + 8)) || (first != table && live(first - 8)) || !self.page_zero(table)
-            } else {
-                false
-            }
-        };
-        if !still_used {
-            self.prune(a, vaddr, vaddr + size, level, false);
-        }
         self.hal.tlb_flush(a + PAGE, vaddr, size);
         self.shoot_later(a + PAGE, vaddr, size);
         self.unlink_mapping(h, fs, vaddr, cap.bits);
@@ -827,20 +913,21 @@ impl<H: Hal> Kernel<H> {
     /// Atomically update PTE permissions for `[vaddr, vaddr + len)` in user
     /// address space `a` without unmapping (`Syscall::Protect`).
     ///
-    /// Returns `Ok(true)` when completed, or `Ok(false)` when a multi-CPU
-    /// non-broadcast architecture requires `go_global()` for permission
-    /// tightening (caller promotes to `go_global()` and retries).
+    /// Made by thread `t`, holding the space's lock. When it returns `Done`
+    /// no processor uses a right this took away.
     #[cold]
     #[inline(never)]
-    pub(crate) fn protect_with_lock(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn protect(
         &self,
+        t: Paddr,
         a: Paddr,
         vaddr: u64,
         len: u64,
         new_rights: Rights,
         pkey: u8,
         guarded: bool,
-    ) -> Result<bool, Error> {
+    ) -> Result<Exit, Error> {
         // Validate rights: NONE (PROT_NONE), READ, READ|WRITE, or READ|EXEC (W^X).
         if new_rights.0 & !Rights::ALL.0 != 0
             || new_rights.has(Rights(Rights::WRITE.0 | Rights::EXEC.0))
@@ -880,31 +967,17 @@ impl<H: Hal> Kernel<H> {
         if h.io.get() != 0 {
             return Err(Error::WrongType);
         }
-        let shared = self.ncpu() > 1 && !self.global.get();
-        if shared {
-            let me = self.me();
-            h.lock.lock_while(|began| self.lock_wait_turn(me, &h.lock, began));
-        } else {
-            self.shoot_pending();
+        if self.ncpu() == 1 {
+            return self.protect_locked(t, a, vaddr, vaddr + len, new_rights, pkey, guarded);
         }
-        let r = self.protect_locked(a, vaddr, vaddr + len, new_rights, pkey, guarded, shared);
-        if shared {
-            h.lock.unlock();
-        }
+        self.lock_aspace(h);
+        let r = self.protect_locked(t, a, vaddr, vaddr + len, new_rights, pkey, guarded);
+        h.lock.unlock();
         r
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn protect_locked(
-        &self,
-        a: Paddr,
-        start: u64,
-        end: u64,
-        new_rights: Rights,
-        pkey: u8,
-        guarded: bool,
-        shared: bool,
-    ) -> Result<bool, Error> {
+    fn protect_locked(&self, t: Paddr, a: Paddr, start: u64, end: u64, new_rights: Rights, pkey: u8, guarded: bool) -> Result<Exit, Error> {
         let h = self.aspace(a);
         // Pass 1: validate every page is mapped, frame capability rights subsume
         // `new_rights`, and enough table pages exist for any partial large-leaf splits.
@@ -955,13 +1028,11 @@ impl<H: Hal> Kernel<H> {
         if needed_tables > Self::available_tables(h) {
             return Err(Error::NoMemory);
         }
-        // On non-broadcast multi-CPU spaces, permission tightening (or splitting)
-        // needs remote shootdown; promote cleanly to `go_global()` (which uses
-        // parallel 2-pass `shoot_down()`).
-        let only = h.only_cpu.get();
-        let multi_cpu = only != 0 && only != self.hal.cpu() as u64 + 1;
-        if shared && multi_cpu && !H::BROADCAST_TLB && (tightened || needed_tables > 0) {
-            return Ok(false);
+        // Tightening, or splitting a leaf, is for every processor to hear of.
+        let tell = tightened || needed_tables > 0;
+        let elsewhere = self.used_elsewhere(h);
+        if tell && elsewhere && self.must_wait_to_ask(t) {
+            return Ok(Exit::Blocked);
         }
         // Pass 2: atomically update PTEs (splitting partial large leaves first).
         va = start;
@@ -988,18 +1059,10 @@ impl<H: Hal> Kernel<H> {
             }
             va = leaf_end;
         }
-        let len = end - start;
-        if tightened || needed_tables > 0 {
-            if H::BROADCAST_TLB && multi_cpu {
-                self.hal.tlb_flush_all(a + PAGE, start, len);
-            } else {
-                self.hal.tlb_flush(a + PAGE, start, len);
-                if self.global.get() && multi_cpu {
-                    self.shoot_later(a + PAGE, start, len);
-                }
-            }
+        if tell {
+            self.forget_everywhere(a, start, end, elsewhere);
         }
-        Ok(true)
+        Ok(Exit::Done)
     }
 
     /// Split a level-`at` (`1`: 2 MiB, `2`: 1 GiB) leaf PTE at `p` into 512
@@ -1025,7 +1088,7 @@ impl<H: Hal> Kernel<H> {
             let entry = H::pte_with_attrs(H::pte_leaf_max(pa + i * child_step, rights, max_rights, child_level, cache), pkey, guarded);
             self.phys.word(table + i * 8).set(entry);
         }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        fence(Ordering::Release);
         self.phys.word(p).set(H::pte_table(table));
     }
 
@@ -1183,17 +1246,49 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// Remove every mapping of address space `a` that overlaps `start` to
-    /// `end`, each whole, whoever holds its frame; returns how many.
+    /// `Unmap` of a range for thread `t`: remove every mapping of address
+    /// space `a` that overlaps `start` to `end`, each whole, whoever holds
+    /// its frame, and give the caller how many. Holds the space's lock.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unmap_range(&self, t: Paddr, a: Paddr, start: u64, end: u64) -> Exit {
+        let h = self.aspace(a);
+        let shared = self.ncpu() > 1;
+        if shared {
+            self.lock_aspace(h);
+        }
+        let exit = if self.used_elsewhere(h) && self.must_wait_to_ask(t) {
+            Exit::Blocked
+        } else {
+            match self.unmap_overlaps(t, a, start, end) {
+                Some(n) => {
+                    self.thread(t).regs[H::ARG[0]].set(n);
+                    Exit::Done
+                }
+                // Made again where it stopped.
+                None => Exit::Preempted,
+            }
+        };
+        if shared {
+            h.lock.unlock();
+        }
+        exit
+    }
+
+    /// The work of [`Kernel::unmap_range`]: how many mappings went, or
+    /// `None` when it stopped part way.
     ///
     /// Page-table-directed (`SPEC.md` §5.1): walks the 4-level page table
     /// across `[start, end)`, skipping unmapped subtrees in O(1) at the
     /// highest empty level and looking up each present leaf's frame slot in
     /// its 2 MiB VA bucket (`AsHeader::maps`) or `large_maps` without ever
-    /// scanning unrelated mappings. Every [`REAP_STEP`] steps it checks
-    /// [`Kernel::must_pause`] and saves its VA cursor in [`Sweep`].
-    #[cold]
-    pub(crate) fn unmap_range(&self, t: Paddr, a: Paddr, start: u64, end: u64) -> Option<u64> {
+    /// scanning unrelated mappings. The other processors are told of a batch
+    /// of mappings at a time. It stops, saving its VA cursor in [`Sweep`],
+    /// when that used up its context's share of such time, and every
+    /// [`REAP_STEP`] steps if an interrupt is pending or a processor waited
+    /// for a lock since it last looked (this space's lock, or this
+    /// processor's).
+    fn unmap_overlaps(&self, t: Paddr, a: Paddr, start: u64, end: u64) -> Option<u64> {
         let h = self.aspace(a);
         let th = self.thread(t);
         let ticket = th.sweep_ticket.replace(0);
@@ -1225,7 +1320,7 @@ impl<H: Hal> Kernel<H> {
             {
                 let fva = self.slot(fs).frame_vaddr();
                 if fva < end && fend > start {
-                    self.unmap_slot(fs);
+                    self.unmap_batch(a, h, &[fs]);
                     return Some(1);
                 }
             }
@@ -1238,7 +1333,10 @@ impl<H: Hal> Kernel<H> {
         if va < first_va {
             va = first_va;
         }
+        let mut batch = [0; UNMAP_BATCH];
+        let mut k = 0;
         let mut steps = 0u64;
+        let mut waited = None;
         while va < limit {
             let (p, at) = self.walk_to(a, va, 0);
             let val = self.phys.word(p).get();
@@ -1247,19 +1345,30 @@ impl<H: Hal> Kernel<H> {
                 let Some(next) = (va & !(span - 1)).checked_add(span) else { break };
                 va = next;
             } else if let Some((fs, fend)) = self.find_mapped_slot(h, va) {
-                self.unmap_slot(fs);
+                batch[k] = fs;
+                k += 1;
                 n += 1;
                 va = fend.max(va.saturating_add(span));
+                if k == UNMAP_BATCH {
+                    self.unmap_batch(a, h, &batch);
+                    k = 0;
+                }
             } else {
                 let Some(next) = va.checked_add(span) else { break };
                 va = next;
             }
             steps += 1;
-            if va < limit && steps.is_multiple_of(REAP_STEP) && self.must_pause() {
+            if va < limit
+                && (k == 0 && self.owes_share(t)
+                    || steps.is_multiple_of(REAP_STEP)
+                        && (self.hal.irq_pending() || self.turns_waited() != *waited.get_or_insert_with(|| self.turns_waited())))
+            {
+                self.unmap_batch(a, h, &batch[..k]);
                 self.keep_sweep(h, th, start, end, va, n);
                 return None;
             }
         }
+        self.unmap_batch(a, h, &batch[..k]);
         Some(n)
     }
 
@@ -1267,8 +1376,8 @@ impl<H: Hal> Kernel<H> {
     /// address `at`, `n` unmapped so far. In a free place of the space's,
     /// else the oldest one's (that call starts over).
     fn keep_sweep(&self, h: &AsHeader, th: &crate::thread::Thread, start: u64, end: u64, at: u64, n: u64) {
-        let ticket = self.sweep_tickets.get() + 1;
-        self.sweep_tickets.set(ticket);
+        // (Calls in different spaces run at once.)
+        let ticket = self.sweep_tickets.fetch_add(1, Ordering::Relaxed) + 1;
         let w = match h.sweeps.iter().find(|w| w.ticket.get() == 0) {
             Some(w) => {
                 h.nsweeps.set(h.nsweeps.get() + 1);
@@ -1504,7 +1613,8 @@ impl<H: Hal> Kernel<H> {
     /// waiting for its lock, which this entry holds), so each such processor
     /// is asked to leave it, kicked (out of user mode, out of a halt, out of
     /// its watch: into waiting for its lock), and answers there; this waits
-    /// for every answer. Elsewhere the shoot-down is enough.
+    /// for every answer. Elsewhere it is enough that it is out of user mode:
+    /// it drops the root when it has its lock (`Cpu::flush`).
     fn evict(&self, root: Paddr) {
         // This covers anything left to tell of that root (`shoot_later`).
         if self.me().shoot.get() == root {
@@ -1512,16 +1622,16 @@ impl<H: Hal> Kernel<H> {
             self.me().shoot_lo.set(0);
             self.me().shoot_hi.set(0);
         }
-        if !H::KERNEL_IN_ROOT || self.ncpu() == 1 {
-            self.shoot_down(root, 0, u64::MAX);
+        if self.ncpu() == 1 {
             return;
         }
         for (i, cpu) in self.others() {
             if cpu.runs_on(root) {
-                cpu.flush_hi.set(u64::MAX);
                 cpu.flush.set(true);
                 cpu.dirty.set(true);
-                cpu.leave.ask(root);
+                if H::KERNEL_IN_ROOT {
+                    cpu.leave.ask(root);
+                }
                 self.hal.kick(i, false);
             } else {
                 self.hal.tlb_forget(root, i);
@@ -1530,8 +1640,12 @@ impl<H: Hal> Kernel<H> {
         // All asked before any is waited for: they leave at once.
         for (i, cpu) in self.others() {
             if cpu.runs_on(root) {
-                self.hal.wait_left(i, &cpu.leave);
-                cpu.forget_root();
+                if H::KERNEL_IN_ROOT {
+                    self.hal.wait_left(i, &cpu.leave);
+                    cpu.forget_root();
+                } else {
+                    self.hal.wait_in_kernel(i);
+                }
             }
         }
     }
@@ -1547,7 +1661,7 @@ impl<H: Hal> Kernel<H> {
             if hi != u64::MAX {
                 let lo = me.shoot_lo.get().min(vaddr);
                 let nh = hi.max(end);
-                if nh.saturating_sub(lo) <= 16 * PAGE {
+                if nh.saturating_sub(lo) <= FORGET_MOST {
                     me.shoot_lo.set(lo);
                     me.shoot_hi.set(nh);
                 } else {
@@ -1557,11 +1671,11 @@ impl<H: Hal> Kernel<H> {
             return;
         }
         if was != 0 {
-            self.shoot_down(was, me.shoot_lo.get(), me.shoot_hi.get());
+            self.shoot_down(was, me.shoot_lo.get(), me.shoot_hi.get(), false);
         }
         me.shoot.set(root);
         me.shoot_lo.set(vaddr);
-        me.shoot_hi.set(if size <= 16 * PAGE { end } else { u64::MAX });
+        me.shoot_hi.set(if size <= FORGET_MOST { end } else { u64::MAX });
     }
 
     /// Tell the other processors of what this global entry unmapped
@@ -1572,7 +1686,7 @@ impl<H: Hal> Kernel<H> {
         let r = me.shoot.replace(0);
         if r != 0 {
             let (lo, hi) = (me.shoot_lo.replace(0), me.shoot_hi.replace(0));
-            self.shoot_down(r, lo, hi);
+            self.shoot_down(r, lo, hi, false);
         }
         if me.reload.replace(false) {
             self.reload_others();
@@ -1592,47 +1706,77 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// Mappings `[lo, hi)` of address space `root` were removed or tightened:
-    /// no other processor may go on using a cached translation. Uses a 2-pass
-    /// parallel fanout (Pass 1 sends all IPIs with `wait = false`; Pass 2 waits
-    /// for every kicked CPU to enter the kernel) instead of sequential O(N) waits.
-    fn shoot_down(&self, root: Paddr, lo: u64, hi: u64) {
+    /// Mappings `[lo, hi)` (`hi` `u64::MAX`: any) of address space `root`
+    /// were removed or tightened: when this returns, no other processor uses
+    /// a translation it cached of them. Holding the space's lock or every
+    /// lock, but none that the others need to answer. One that has the root
+    /// loaded is asked ([`Shoot`]), interrupted and waited for, unless it
+    /// idles; for one that has not, its next load of the root starts with
+    /// nothing cached. This one drops its own meanwhile, unless it has
+    /// (`here`: a call that holds only the space's lock, and pays for the
+    /// time it interrupts others here, however often it does; one holding
+    /// every lock pays for all of it, [`Kernel::spent_global`]).
+    #[cold]
+    #[inline(never)]
+    fn shoot_down(&self, root: Paddr, lo: u64, hi: u64, here: bool) {
         if self.ncpu() == 1 {
             return;
         }
-        let selective = hi != u64::MAX && hi > lo && hi.saturating_sub(lo) <= 16 * PAGE;
-        let mut kicked = [0u64; 4];
-        for (i, cpu) in self.others() {
-            if cpu.runs_on(root) {
-                if selective && (!cpu.flush.get() || (cpu.flush_root.get() == root && cpu.flush_hi.get() != u64::MAX)) {
-                    let (nlo, nhi) = if cpu.flush.get() { (cpu.flush_lo.get().min(lo), cpu.flush_hi.get().max(hi)) } else { (lo, hi) };
-                    if nhi.saturating_sub(nlo) <= 16 * PAGE {
-                        cpu.flush_root.set(root);
-                        cpu.flush_lo.set(nlo);
-                        cpu.flush_hi.set(nhi);
-                    } else {
-                        cpu.flush_hi.set(u64::MAX);
-                        cpu.dirty.set(true);
-                    }
-                } else {
-                    cpu.flush_hi.set(u64::MAX);
-                    cpu.dirty.set(true);
-                }
-                cpu.flush.set(true);
-                self.hal.kick(i, false);
-                kicked[i / 64] |= 1u64 << (i & 63);
-            } else {
-                self.hal.tlb_forget(root, i);
-            }
+        if H::BROADCAST_TLB {
+            self.hal.tlb_flush_all(root, lo, hi - lo);
+            return;
         }
-        // Pass 2: wait in parallel for every kicked processor to leave user mode.
-        for (w, &mask) in kicked.iter().enumerate() {
-            let mut m = mask;
-            while m != 0 {
-                let bit = m.trailing_zeros() as usize;
-                self.hal.wait_in_kernel(w * 64 + bit);
-                m &= m - 1;
+        let me = self.hal.cpu();
+        let mut on = Cpus::of(&self.aspace(root - PAGE).cpus);
+        on.remove(me);
+        // The entries are cleared before anyone is looked at: one that
+        // loads the root after its look loads it without them.
+        fence(Ordering::SeqCst);
+        let mut off = on;
+        off.retain(|i| !self.cpus.get(i).runs_on(root));
+        if !off.is_empty() {
+            off.each(|i| self.hal.tlb_forget(root, i));
+            // One that was just loading the root either finds it forgotten,
+            // and loads it afresh (`Hal::switch_thread`), or is seen here.
+            fence(Ordering::SeqCst);
+            on.retain(|i| !off.has(i) || self.cpus.get(i).runs_on(root));
+        }
+        let mut first = on;
+        first.retain(|i| self.cpus.get(i).asked.ask(root, lo, hi, FORGET_MOST));
+        // An idle one looks at what it was asked before it runs a program
+        // (`Kernel::idle_over`).
+        on.retain(|i| !self.cpus.get(i).idle.load(Ordering::Acquire));
+        if here {
+            // Until now this has held nobody up: what it is charged for
+            // begins here.
+            self.me().global_from.set(self.hal.now());
+        }
+        let mut asked = false;
+        on.each(|i| {
+            asked = true;
+            if first.has(i) {
+                self.hal.interrupt(i);
             }
+        });
+        if here {
+            self.hal.tlb_flush(root, lo, hi - lo);
+        }
+        on.each(|i| self.await_answer(i));
+        if here && asked {
+            self.spent_asking(self.me());
+        }
+    }
+
+    /// Wait until processor `i` has forgotten what it was asked to, or
+    /// idles. It may be waiting for this one's answer, so that is given.
+    fn await_answer(&self, i: usize) {
+        let (me, cpu) = (self.me(), self.cpus.get(i));
+        let ticket = cpu.asked.last();
+        let mut stall = crate::smp::Stall::new();
+        while !cpu.asked.answered(ticket) && !cpu.idle.load(Ordering::Acquire) {
+            self.answer_shoot(me);
+            stall.turn(self.hal.now(), i, "forgotten a mapping when asked");
+            crate::sync::spin();
         }
     }
 

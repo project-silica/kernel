@@ -79,9 +79,11 @@ impl Hal for ProofHal {
     }
     fn init_root(&self, _: &Phys, _: Paddr) {}
     fn init_thread(&self, _: &Phys, _: Paddr) {}
-    fn switch_thread(&self, _: &Phys, _: Paddr, _: Paddr, _: Paddr) {}
+    fn switch_thread(&self, _: &Phys, _: Paddr, _: Paddr, _: Paddr, _: bool) {}
     fn leave_aspace(&self, _: Paddr) {}
     fn tlb_flush(&self, _: Paddr, _: u64, _: u64) {}
+    fn tlb_flush_every_root(&self) {}
+    fn interrupt(&self, _: usize) {}
     fn cpu(&self) -> usize {
         0
     }

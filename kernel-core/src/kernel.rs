@@ -45,7 +45,7 @@ pub struct Kernel<H: Hal> {
     pub(crate) ident_key: [Cell<u64>; 2],
     /// The last ticket given to an Unmap of a range that stopped part way
     /// (`vm::Sweep`): every one different, so none is taken for another.
-    pub(crate) sweep_tickets: Cell<u64>,
+    pub(crate) sweep_tickets: core::sync::atomic::AtomicU64,
     /// Objects waiting to be emptied (only used holding every lock).
     pub(crate) reap: Cell<u64>,
     /// The CapSpace being emptied, part done (0: none; `cap::drain_reap`).
@@ -92,7 +92,7 @@ impl<H: Hal> Kernel<H> {
             cdt_lock: crate::lock::Lock::new(),
             globals: Cell::new(0),
             ident_key: [Cell::new(0), Cell::new(0)],
-            sweep_tickets: Cell::new(0),
+            sweep_tickets: core::sync::atomic::AtomicU64::new(0),
             reap: Cell::new(0),
             reaping: Cell::new(0),
             irqs: [const { (Cell::new(0), Cell::new(0)) }; silica_abi::IRQ_LINES as usize],
@@ -290,13 +290,18 @@ impl<H: Hal> Kernel<H> {
             None => true, // BadCap, reported without touching anything
         };
         match s {
-            // `Map` and `Protect` take only `AsHeader::lock` (with `Protect`
-            // promoting to `go_global()` only on multi-CPU non-broadcast
-            // permission tightening). `IrqAck` reads the line's binding and
-            // unmasks under the interrupt controller's lock.
-            Syscall::Yield | Syscall::PortIo | Syscall::Map | Syscall::Protect | Syscall::Console | Syscall::PowerOff | Syscall::IrqAck => {
-                true
-            }
+            // `Map`, `Unmap` and `Protect` take only `AsHeader::lock`, and
+            // ask the processors running in the space to forget what they
+            // removed (`Kernel::shoot_down`). `IrqAck` reads the line's
+            // binding and unmasks under the interrupt controller's lock.
+            Syscall::Yield
+            | Syscall::PortIo
+            | Syscall::Map
+            | Syscall::Unmap
+            | Syscall::Protect
+            | Syscall::Console
+            | Syscall::PowerOff
+            | Syscall::IrqAck => true,
             // Non-destructive capability creation runs under `Kernel::cdt_lock`
             // without stopping unrelated processors when no reap is pending.
             Syscall::CapCopy | Syscall::Retype => !self.reap_pending(),
@@ -306,12 +311,6 @@ impl<H: Hal> Kernel<H> {
                 Some(cap) if cap.ty == ObjectType::Thread => h.has(self.thread(cap.obj).cpu.get()),
                 _ => true,
             },
-            // Single-frame Unmap runs locally under `AsHeader::lock` first
-            // and promotes to `go_global()` only if the frame is mapped in an
-            // address space used on another processor.
-            Syscall::Unmap => {
-                !matches!(self.cslot(t, a[0]).ok().and_then(|s| self.slot(s).cap()), Some(cap) if cap.ty == ObjectType::AddressSpace)
-            }
             // Read-only `Inspect` of CapSpace slots (`a[2] == 0`) reads only
             // atomic `Word`s and excludes mutations by holding `me.lock`.
             Syscall::Inspect => match self.cslot(t, a[0]).ok().and_then(|s| self.slot(s).cap()) {
@@ -651,22 +650,7 @@ impl<H: Hal> Kernel<H> {
         let rights = Rights((a[3] & Rights::ALL.0 as u64) as u8);
         let pkey = ((a[3] & silica_abi::MAP_PKEY_MASK) >> silica_abi::MAP_PKEY_SHIFT) as u8;
         let guarded = a[3] & silica_abi::MAP_GUARDED != 0;
-        if !self.protect_with_lock(asp.obj, a[1], a[2], rights, pkey, guarded)? {
-            let me = self.me();
-            if self.throttled(me, t) {
-                return Ok(Exit::Blocked);
-            }
-            self.go_global();
-            if me.cur.get() != t || self.thread(t).state.get() != RUNNABLE {
-                me.dirty.set(true);
-                self.go_local(None);
-                return Ok(Exit::Blocked);
-            }
-            let (_, asp) = self.ccap(t, a[0], ObjectType::AddressSpace, Rights::WRITE)?;
-            let done = self.protect_with_lock(asp.obj, a[1], a[2], rights, pkey, guarded)?;
-            debug_assert!(done);
-        }
-        Ok(Exit::Done)
+        self.protect(t, asp.obj, a[1], a[2], rights, pkey, guarded)
     }
 
     #[cold]
@@ -963,41 +947,16 @@ impl<H: Hal> Kernel<H> {
                 let s = self.cslot(t, a[0])?;
                 let cap = self.slot(s).cap().ok_or(Error::BadCap)?;
                 match cap.ty {
-                    ObjectType::Frame => {
-                        if !self.unmap_slot_with_lock(s) {
-                            let me = self.me();
-                            if self.throttled(me, t) {
-                                return Ok(Exit::Blocked);
-                            }
-                            self.go_global();
-                            if me.cur.get() != t || self.thread(t).state.get() != RUNNABLE {
-                                me.dirty.set(true);
-                                self.go_local(None);
-                                return Ok(Exit::Blocked);
-                            }
-                            let s = self.cslot(t, a[0])?;
-                            let cap = self.slot(s).cap().ok_or(Error::BadCap)?;
-                            if cap.ty != ObjectType::Frame {
-                                return Err(Error::WrongType);
-                            }
-                            self.unmap_slot(s);
-                        }
-                    }
+                    ObjectType::Frame => Ok(self.unmap_frame(t, s)),
                     ObjectType::AddressSpace => {
-                        if self.ncpu() > 1 && !self.global.get() {
-                            return Ok(Exit::Preempted);
-                        }
                         if !cap.rights.has(Rights::WRITE) {
                             return Err(Error::NoRights);
                         }
                         let end = a[1].checked_add(a[2]).ok_or(Error::BadArg)?;
-                        // Made again where it stopped (`unmap_range`).
-                        let Some(n) = self.unmap_range(t, cap.obj, a[1], end) else { return Ok(Exit::Preempted) };
-                        self.thread(t).regs[H::ARG[0]].set(n);
+                        Ok(self.unmap_range(t, cap.obj, a[1], end))
                     }
-                    _ => return Err(Error::WrongType),
+                    _ => Err(Error::WrongType),
                 }
-                Ok(Exit::Done)
             }
             Syscall::ThreadConfigure => {
                 let (_, th) = self.ccap(t, a[0], ObjectType::Thread, Rights::WRITE)?;

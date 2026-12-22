@@ -981,7 +981,7 @@ impl Hal for Arm {
         unsafe { asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack, preserves_flags)) }
     }
 
-    fn switch_thread(&self, phys: &Phys, from: Paddr, to: Paddr, root: Paddr) {
+    fn switch_thread(&self, phys: &Phys, from: Paddr, to: Paddr, root: Paddr, other: bool) {
         if from != to {
             let k = kernel();
             let me = percpu();
@@ -1016,9 +1016,8 @@ impl Hal for Arm {
                 me.regs.set(to_regs.as_ptr() as u64);
             }
         }
-        let want = if root == 0 { self.empty_root.get() } else { root };
-        if ttbr0() != want {
-            load_ttbr0(self.ttbr0_for(phys, want));
+        if other {
+            load_ttbr0(self.ttbr0_for(phys, if root == 0 { self.empty_root.get() } else { root }));
         }
     }
 
@@ -1050,16 +1049,15 @@ impl Hal for Arm {
         }
     }
 
-    fn tlb_flush_all(&self, root: Paddr, vaddr: u64, len: u64) {
-        if ttbr0() != root {
-            // Broadcast VMALLE1IS when modifying an address space not loaded on
-            // this CPU (its per-CPU ASIDs differ across cores).
-            // SAFETY: TLB maintenance only drops cached translations.
-            unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack, preserves_flags)) }
-            return;
-        }
-        // Because each CPU allocates its own per-CPU ASID for `root`, broadcast
-        // by VA across all ASIDs (`vaae1is`) or `vmalle1is` for large ranges.
+    fn tlb_flush_every_root(&self) {
+        // SAFETY: TLB maintenance only drops cached translations.
+        unsafe { asm!("dsb ishst", "tlbi vmalle1", "dsb nsh", "isb", options(nostack, preserves_flags)) }
+    }
+
+    fn tlb_flush_all(&self, _root: Paddr, vaddr: u64, len: u64) {
+        // Because each CPU allocates its own per-CPU ASID for `root`, whether
+        // it has it loaded or not, broadcast by VA across all ASIDs
+        // (`vaae1is`) or `vmalle1is` for large ranges.
         // SAFETY: TLB maintenance only drops cached translations.
         unsafe {
             asm!("dsb ishst", options(nostack, preserves_flags));
@@ -1242,6 +1240,13 @@ impl Hal for Arm {
             }
             core::hint::spin_loop();
         }
+    }
+
+    fn interrupt(&self, cpu: usize) {
+        let Some(them) = cpu::percpu_of(cpu) else { return };
+        // SAFETY: a barrier: the interrupted processor sees what was written.
+        unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) }
+        gic::kick(them.mpidr.load(Ordering::Relaxed));
     }
 
     fn wait_in_kernel(&self, cpu: usize) {

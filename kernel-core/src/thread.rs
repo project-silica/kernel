@@ -838,15 +838,18 @@ impl<H: Hal> Kernel<H> {
         self.arm_timer();
         let cur = me.cur.get();
         let root = self.thread(cur).aspace.cap_local().map_or(0, |c| c.obj + 4096);
-        if me.loaded.get() != cur || me.loaded_root.get() != root {
+        let had = me.loaded_root.get();
+        if me.loaded.get() != cur || had != root {
             // Into or out of an address space isolated against speculation:
             // looked at, out of line, once the machine has one.
             if self.isolating.load(core::sync::atomic::Ordering::Relaxed) {
                 self.isolate(me, cur, root);
             }
-            self.hal.switch_thread(&self.phys, me.loaded.get(), cur, root);
-            me.loaded.set(cur);
+            // Said before it is loaded: whoever removes a mapping of the
+            // space from now on asks this processor (`Kernel::shoot_down`).
             me.loaded_root.set(root);
+            self.hal.switch_thread(&self.phys, me.loaded.get(), cur, root, had != root);
+            me.loaded.set(cur);
         } else if self.isolating.load(core::sync::atomic::Ordering::Relaxed) {
             self.sync_smt_isolated(me, cur, root);
         }
@@ -924,14 +927,14 @@ impl<H: Hal> Kernel<H> {
         let halted = self.hal.idle(until, Some(&words[..watched]));
         self.enter_from_idle();
         if watched == 0 {
-            me.idle.store(false, core::sync::atomic::Ordering::Relaxed);
+            self.idle_over(me);
             return;
         }
         // The devices interrupt again, and what they wrote meanwhile is
         // delivered (`watch.rs`).
         self.end_watches();
         if halted || me.dispatch_pending() || self.hal.now() >= until {
-            me.idle.store(false, core::sync::atomic::Ordering::Relaxed);
+            self.idle_over(me);
             return;
         }
         // The watch ran its length with nothing: halt, without watching again.
@@ -939,7 +942,7 @@ impl<H: Hal> Kernel<H> {
         me.lock.unlock();
         self.hal.idle(until, None);
         self.enter_from_idle();
-        me.idle.store(false, core::sync::atomic::Ordering::Relaxed);
+        self.idle_over(me);
     }
 
     /// Whether the scheduler would decide what it decided last time: the

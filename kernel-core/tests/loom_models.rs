@@ -26,10 +26,10 @@ mod sync {
 #[path = "../src/lock.rs"]
 mod lock;
 
-use lock::{Leave, Lock, Presence, Word, go_global, go_local, go_pair};
+use lock::{Leave, Lock, Presence, Shoot, Word, go_global, go_local, go_pair};
 use loom::cell::UnsafeCell;
-use loom::sync::Arc;
-use loom::sync::atomic::{AtomicBool, Ordering};
+use loom::sync::atomic::{AtomicBool, Ordering, fence};
+use loom::sync::{Arc, Notify};
 use loom::thread;
 
 struct Machine {
@@ -842,5 +842,259 @@ fn idle_work_stealing_under_pair_lock_never_double_runs_or_deadlocks() {
         assert_eq!(s.stealable0.load(Ordering::SeqCst), 0);
         let owner = s.thread_owner.with(|o| unsafe { *o });
         assert!(owner == 0 || owner == 1);
+    });
+}
+
+/// A page one processor unmaps while another uses it. The user's side of the
+/// mapping is a cached translation (`tlb`), as the hardware keeps it: it is
+/// filled from the page table entry, kept, and dropped only when the
+/// processor is told to.
+struct Unmap {
+    entry: Word,
+    page: UnsafeCell<u32>,
+    shoot: Shoot,
+    /// The asked processor's interrupt. It comes once: at the end if nothing
+    /// was asked, so that the processor's program ends.
+    irq: Notify,
+    done: Notify,
+    /// Nothing will be asked.
+    over: Word,
+    /// The root it says it has loaded, and its cached identifier for the
+    /// root (0: none, so nothing it cached before is used).
+    loaded: Word,
+    id: Word,
+}
+
+const ROOT: u64 = 0x1000;
+
+impl Unmap {
+    fn new(loaded: u64) -> Arc<Unmap> {
+        let u = Unmap {
+            entry: Word::new(),
+            page: UnsafeCell::new(0),
+            shoot: Shoot::new(),
+            irq: Notify::new(),
+            done: Notify::new(),
+            over: Word::new(),
+            loaded: Word::new(),
+            id: Word::new(),
+        };
+        u.entry.set(1);
+        u.loaded.set(loaded);
+        u.id.set(1);
+        Arc::new(u)
+    }
+    /// The unmapping processor (`Kernel::shoot_down`), then the page's reuse.
+    fn unmap_and_reuse(&self) {
+        self.entry.set(0);
+        fence(Ordering::SeqCst);
+        let mut on = self.loaded.get() == ROOT;
+        if !on {
+            self.id.set(0);
+            fence(Ordering::SeqCst);
+            on = self.loaded.get() == ROOT;
+        }
+        if on {
+            assert!(self.shoot.ask(ROOT, 0, 4096, 65536));
+            self.irq.notify();
+            let ticket = self.shoot.last();
+            // Its arrival is told by `done`, so that the wait is one step to
+            // the checker; what the asker goes by is still the answer.
+            while !self.shoot.answered(ticket) {
+                self.done.wait();
+            }
+        }
+        self.page.with_mut(|p| unsafe { *p = 7 });
+        if !on {
+            self.over.publish(1);
+            self.irq.notify();
+        }
+    }
+    /// The interrupt comes: drop what is asked and answer.
+    fn interrupt(&self, tlb: &mut bool) {
+        loop {
+            // (The checker's wait may end for nothing.)
+            self.irq.wait();
+            if let Some(shot) = self.shoot.take() {
+                assert_eq!((shot.root, shot.lo, shot.hi), (ROOT, 0, 4096));
+                *tlb = false;
+                self.shoot.answer(shot);
+                self.done.notify();
+                return;
+            }
+            if self.over.load_acquire() == 1 {
+                return;
+            }
+        }
+    }
+    /// User code reads the page if a translation lets it.
+    fn user(&self, tlb: &mut bool) {
+        *tlb |= self.entry.get() == 1;
+        if *tlb {
+            self.page.with(|p| unsafe { assert_eq!(*p, 0, "a page read after it was reused") });
+        }
+    }
+}
+
+/// Taken from a processor in user mode, the page is reused only after that
+/// processor has dropped its translation.
+#[test]
+fn an_unmapped_page_is_reused_only_after_the_other_processor_forgot_it() {
+    loom::model(|| {
+        let u = Unmap::new(ROOT);
+        let them = u.clone();
+        let t = thread::spawn(move || {
+            let mut tlb = false;
+            them.user(&mut tlb);
+            them.user(&mut tlb);
+            them.interrupt(&mut tlb);
+            // The entry it would fill the translation from again is seen
+            // cleared: what the asker wrote came before its request.
+            them.user(&mut tlb);
+        });
+        u.unmap_and_reuse();
+        t.join().unwrap();
+    });
+}
+
+/// The other processor is just loading the root, with translations it cached
+/// when it last ran there: it says what it loads before it loads it, and
+/// looks again at its identifier afterwards (`Hal::switch_thread`; loading
+/// a root orders everything before it, the fence here).
+#[test]
+fn a_processor_loading_the_root_meanwhile_does_not_keep_the_page() {
+    loom::model(|| {
+        let u = Unmap::new(0);
+        let them = u.clone();
+        let t = thread::spawn(move || {
+            them.loaded.set(ROOT);
+            // The identifier still named: its cached translations are used.
+            let mut tlb = them.id.get() != 0;
+            fence(Ordering::SeqCst);
+            tlb &= them.id.get() != 0;
+            them.user(&mut tlb);
+            them.interrupt(&mut tlb);
+        });
+        u.unmap_and_reuse();
+        t.join().unwrap();
+    });
+}
+
+/// Two processors ask each other at once, each with interrupts off until it
+/// has its answer: both finish, because each answers while it waits.
+#[test]
+fn two_processors_asking_each_other_both_get_their_answers() {
+    loom::model(|| {
+        let s = Arc::new([(Shoot::new(), Notify::new()), (Shoot::new(), Notify::new())]);
+        let run = |s: &[(Shoot, Notify); 2], me: usize| {
+            let (mine, theirs) = (&s[me], &s[1 - me]);
+            assert!(theirs.0.ask(ROOT, 0, 4096, 65536));
+            theirs.1.notify();
+            let ticket = theirs.0.last();
+            let mut served = false;
+            while !theirs.0.answered(ticket) {
+                if mine.0.pending()
+                    && let Some(shot) = mine.0.take()
+                {
+                    mine.0.answer(shot);
+                    served = true;
+                }
+                thread::yield_now();
+            }
+            // Out of the kernel, the interrupt is taken.
+            while !served {
+                mine.1.wait();
+                if let Some(shot) = mine.0.take() {
+                    mine.0.answer(shot);
+                    served = true;
+                }
+            }
+        };
+        let other = s.clone();
+        let t = thread::spawn(move || run(&other, 1));
+        run(&s, 0);
+        t.join().unwrap();
+    });
+}
+
+/// Requests of two askers for one processor are both carried out before
+/// either has its answer, with an interrupt for each that finds none waiting.
+/// The askers post one after the other here, as the mailbox's own lock makes
+/// them; what varies is when the asked processor takes what is there.
+#[test]
+fn two_requests_to_one_processor_are_both_carried_out() {
+    loom::model(|| {
+        let s = Arc::new((Shoot::new(), [Word::new(), Word::new()], Notify::new(), Notify::new()));
+        let them = s.clone();
+        let t = thread::spawn(move || {
+            let (shoot, dropped, irq, done) = &*them;
+            while dropped.iter().any(|d| d.get() == 0) {
+                irq.wait();
+                if let Some(shot) = shoot.take() {
+                    for i in (0..2).filter(|i| shot.lo <= i * 4096 && (i + 1) * 4096 <= shot.hi) {
+                        dropped[i as usize].set(1);
+                    }
+                    shoot.answer(shot);
+                    done.notify();
+                }
+            }
+        });
+        let (shoot, dropped, irq, done) = &*s;
+        let tickets = [0, 1].map(|i| {
+            if shoot.ask(ROOT, i * 4096, (i + 1) * 4096, 65536) {
+                irq.notify();
+            }
+            shoot.last()
+        });
+        for (i, ticket) in tickets.into_iter().enumerate() {
+            while !shoot.answered(ticket) {
+                done.wait();
+            }
+            assert_eq!(dropped[i].get(), 1, "answered before it was dropped");
+        }
+        t.join().unwrap();
+    });
+}
+
+/// An idle processor is asked and neither interrupted nor waited for: it
+/// says it idles no longer and then looks for requests before it runs the
+/// thread it had, so either the asker sees it awake, and has it answer, or
+/// it sees the request first. What orders the two is the mailbox's lock,
+/// which both take: only peeking (`Shoot::pending`) would not do.
+#[test]
+fn a_page_unmapped_while_its_processor_idles_is_forgotten_before_it_runs() {
+    loom::model(|| {
+        let u = Unmap::new(ROOT);
+        let idle = Arc::new(Word::new());
+        idle.set(1);
+        let (them, awake) = (u.clone(), idle.clone());
+        let t = thread::spawn(move || {
+            // Cached before it went idle.
+            let mut tlb = true;
+            awake.set(0);
+            if let Some(shot) = them.shoot.take() {
+                tlb = false;
+                them.shoot.answer(shot);
+                them.done.notify();
+            }
+            them.user(&mut tlb);
+            if them.shoot.answered(1) {
+                return;
+            }
+            // Asked since: interrupted, having been seen awake.
+            them.interrupt(&mut tlb);
+        });
+        u.entry.set(0);
+        assert!(u.shoot.ask(ROOT, 0, 4096, 65536));
+        if idle.load_acquire() == 0 {
+            u.irq.notify();
+            while !u.shoot.answered(1) {
+                u.done.wait();
+            }
+        }
+        u.page.with_mut(|p| unsafe { *p = 7 });
+        u.over.publish(1);
+        u.irq.notify();
+        t.join().unwrap();
     });
 }
