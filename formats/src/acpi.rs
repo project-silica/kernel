@@ -276,60 +276,6 @@ pub fn power(fadt: &[u8]) -> Option<Power> {
     Some(p)
 }
 
-/// Dynamically discovered ACPI platform power capabilities (FADT + optional ECDT),
-/// portable across Intel and AMD desktops, laptops, and servers with zero hardcoding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PowerCaps {
-    /// ACPI FADT `Preferred_PM_Profile` (1=Desktop, 2=Mobile, 3=Workstation, 4/8=Server/Slate).
-    pub pm_profile: u8,
-    /// FADT `LOW_POWER_S0_IDLE_CAPABLE` (bit 21): Modern Standby (S0ix) supported.
-    pub s0ix_capable: bool,
-    /// FADT `HW_REDUCED_ACPI` (bit 20).
-    pub hw_reduced: bool,
-    /// FADT `SLP_BUTTON` (bit 5 == 0 means fixed-feature sleep button present).
-    pub has_sleep_button: bool,
-    /// Embedded Controller command/status I/O port from ACPI `ECDT` (0 if absent).
-    pub ec_cmd_port: u16,
-    /// Embedded Controller data I/O port from ACPI `ECDT` (0 if absent).
-    pub ec_data_port: u16,
-}
-
-impl PowerCaps {
-    /// True when firmware identifies this machine as a mobile/laptop platform
-    /// (ACPI `Preferred_PM_Profile == 2` or `8`) or exposes an ACPI ECDT EC.
-    pub fn is_mobile(&self) -> bool {
-        self.pm_profile == 2 || self.pm_profile == 8 || (self.ec_cmd_port != 0 && self.ec_data_port != 0)
-    }
-}
-
-/// Parse platform power capabilities dynamically from ACPI FADT (`FACP`) and
-/// optional Embedded Controller Boot Resources Table (`ECDT`).
-pub fn power_caps(fadt: &[u8], ecdt: Option<&[u8]>) -> Option<PowerCaps> {
-    if fadt.len() < 116 || &fadt[..4] != b"FACP" {
-        return None;
-    }
-    let pm_profile = fadt[45];
-    let flags = u32_at(fadt, 112)?;
-    let s0ix_capable = (flags & (1 << 21)) != 0;
-    let hw_reduced = (flags & (1 << 20)) != 0;
-    let has_sleep_button = (flags & (1 << 5)) == 0;
-    let (mut ec_cmd_port, mut ec_data_port) = (0u16, 0u16);
-    if let Some(ec) = ecdt
-        && ec.len() >= 60
-        && &ec[..4] == b"ECDT"
-        && ec[36] == 1
-        && ec[48] == 1
-    {
-        let cmd = u64_at(ec, 40).unwrap_or(0);
-        let data = u64_at(ec, 52).unwrap_or(0);
-        if cmd > 0 && cmd < 0x1_0000 && data > 0 && data < 0x1_0000 {
-            ec_cmd_port = cmd as u16;
-            ec_data_port = data as u16;
-        }
-    }
-    Some(PowerCaps { pm_profile, s0ix_capable, hw_reduced, has_sleep_button, ec_cmd_port, ec_data_port })
-}
-
 /// The I/O port of the ACPI power-management timer from the FADT: `PM_TMR_BLK`
 /// (offset 76), falling back to `X_PM_TMR_BLK` (offset 208, Generic Address
 /// Structure in System I/O space) when the 32-bit field is zero.
@@ -1002,29 +948,5 @@ mod srat_tests {
         let mut mems = srat_mem(&srat);
         assert_eq!(mems.next(), Some(SratMem { base: 0x1_0000_0000, len: 0x8000_0000, domain: 1 }));
         assert_eq!(mems.next(), None);
-    }
-
-    #[test]
-    fn power_caps_parses_fadt_s0ix_and_ecdt_dynamically() {
-        let mut fadt = [0u8; 128];
-        fadt[..4].copy_from_slice(b"FACP");
-        fadt[45] = 2; // Mobile
-        let flags: u32 = (1 << 21) | (1 << 20); // S0ix + HW_REDUCED
-        fadt[112..116].copy_from_slice(&flags.to_le_bytes());
-
-        let mut ecdt = [0u8; 64];
-        ecdt[..4].copy_from_slice(b"ECDT");
-        ecdt[36] = 1; // System I/O
-        ecdt[40..48].copy_from_slice(&0x66u64.to_le_bytes());
-        ecdt[48] = 1; // System I/O
-        ecdt[52..60].copy_from_slice(&0x62u64.to_le_bytes());
-
-        let caps = power_caps(&fadt, Some(&ecdt)).unwrap();
-        assert_eq!(caps.pm_profile, 2);
-        assert!(caps.s0ix_capable);
-        assert!(caps.hw_reduced);
-        assert!(caps.has_sleep_button);
-        assert!(caps.is_mobile());
-        assert_eq!((caps.ec_cmd_port, caps.ec_data_port), (0x66, 0x62));
     }
 }
