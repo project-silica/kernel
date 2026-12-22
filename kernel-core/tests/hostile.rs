@@ -2561,6 +2561,40 @@ fn wave2_multi_cpu_work_stealing_balances_idle_cpu() {
     assert_eq!(m.k.global_entries(), before, "idle-pull work stealing must not call go_global()");
 }
 
+/// A thread given its time first and its address space second may run on
+/// every processor of that time, not only the one it is on when it gets the
+/// space: once an idle processor has taken it, an unmap by the processor it
+/// came from reaches it there.
+#[test]
+fn an_unmap_reaches_a_thread_stolen_with_the_address_space_it_got_last() {
+    const SCHED_CPU_MASK: u64 = 1u64 << 63;
+    const AT: u64 = 0x3000_0000;
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::SchedContext, 0, FREE, 1);
+    m.ok(S::SchedConfigure, [FREE, silica_abi::SCHED_FAIR, 100, 0, SCHED_CPU_MASK | 0b11, SLOT_SCHED]);
+    m.retype(ut, T::AddressSpace, 16, FREE + 1, 1);
+    m.retype(ut, T::Frame, 12, FREE + 2, 1);
+    m.ok(S::Map, [FREE + 1, FREE + 2, AT, 3, 0, 0]);
+    m.retype(ut, T::Thread, 0, FREE + 3, 1);
+    m.ok(S::ThreadControl, [FREE + 3, 2, FREE, 0, 0, 0]);
+    m.ok(S::ThreadConfigure, [FREE + 3, SLOT_CAPSPACE, FREE + 1, 0, 0, 0]);
+    m.ok(S::ThreadStart, [FREE + 3, 0x40_0000, 0, 0, 1, 0]);
+    let t = m.cap(FREE + 3).unwrap().obj;
+    m.on(1);
+    m.k.enter();
+    m.k.schedule();
+    m.k.leave();
+    assert_eq!(m.k.current(), t, "the idle processor took the thread");
+    assert_ne!(m.touch(AT), 0);
+    m.on(0);
+    m.ok(S::Unmap, [FREE + 2, 0, 0, 0, 0, 0]);
+    m.on(1);
+    m.tick();
+    assert_eq!(m.k.current(), t);
+    assert_eq!(m.touch(AT), 0, "a page is used after its unmap returned");
+}
+
 /// 3. Priority / `SchedCtx` inheritance across contended `Call`: a `SCHED_DEADLINE`
 ///    client calling a fair server queued behind a low-weight fair spinner boosts
 ///    the server so it preempts the spinner instead of suffering priority inversion.

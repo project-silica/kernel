@@ -1188,11 +1188,7 @@ impl<H: Hal> Kernel<H> {
         }
         let to = sc.cpu.get() as usize - 1;
         if let Some(ac) = self.slot(crate::thread::Thread::embedded_slots(t)[1]).cap() {
-            if sc.is_multi_cpu() {
-                self.aspace(ac.obj).only_cpu.set(u64::MAX);
-            } else {
-                self.aspace_used_on(ac.obj, to);
-            }
+            self.aspace_used_on(ac.obj, to, s);
         }
         let home = self.home(t);
         let moving = to as u64 != th.cpu.get();

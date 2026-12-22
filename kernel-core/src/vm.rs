@@ -326,9 +326,17 @@ impl<H: Hal> Kernel<H> {
         self.map_slow(a, fs, vaddr, rights, false, wc, pkey, guarded)
     }
 
-    /// Record that a thread on `cpu` uses address space `a` (under `go_global()` or boot).
-    pub(crate) fn aspace_used_on(&self, a: Paddr, cpu: usize) {
+    /// Record that a thread uses address space `a`: on its processor `cpu`,
+    /// or on any its scheduling context `sc` (0: none yet) lets an idle one
+    /// take it to (`try_steal`, which records nothing). Called wherever a
+    /// thread gets a space, a processor or a context (under `go_global()`
+    /// or boot).
+    pub(crate) fn aspace_used_on(&self, a: Paddr, cpu: usize, sc: Paddr) {
         let h = self.aspace(a);
+        if sc != 0 && self.sched(sc).is_multi_cpu() {
+            h.only_cpu.set(u64::MAX);
+            return;
+        }
         let tag = cpu as u64 + 1;
         let cur = h.only_cpu.get();
         if cur == 0 {

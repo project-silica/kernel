@@ -1056,7 +1056,7 @@ impl<H: Hal> Kernel<H> {
                             cap.badge = 0;
                         }
                         if cap.ty == ObjectType::AddressSpace {
-                            self.aspace_used_on(cap.obj, home);
+                            self.aspace_used_on(cap.obj, home, self.thread(th.obj).sc.get());
                         }
                         self.insert_sibling(src[i], slots[i], &cap);
                     }
