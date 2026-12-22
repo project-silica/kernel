@@ -4,9 +4,11 @@
 //! that lies (all zeros, a fixed pattern, a value chosen to cancel another)
 //! cannot make it weaker than the others.
 
-const IV: [u32; 8] = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19];
+/// The initial value.
+pub const IV: [u32; 8] = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19];
 
-const SIGMA: [[u8; 16]; 10] = [
+/// Which message words each round mixes in, in order.
+pub const SIGMA: [[u8; 16]; 10] = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
     [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
@@ -19,16 +21,34 @@ const SIGMA: [[u8; 16]; 10] = [
     [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
 ];
 
+/// The compression function (RFC 7693 section 3.2): take `block` into the
+/// state `h`, leaving no copy of it behind; `t` bytes with this one, which is
+/// the `last` or is not. It is all that may differ between two hashes: the
+/// state, the padding and the key are [`Hasher`]'s.
+pub trait Compress: Clone {
+    fn compress(h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool);
+}
+
+/// The compression function in safe code that asks nothing of the processor.
+#[derive(Clone)]
+pub struct Portable;
+
+/// BLAKE2s-256 as the loader and the readers of signed images use it. (A
+/// program may name another [`Compress`], `silica_accel::blake2s`; nothing in
+/// this repository may: `check-deps.sh`.)
+pub type Blake2s = Hasher<Portable>;
+
 /// An incremental BLAKE2s-256 hash, optionally keyed.
 #[derive(Clone)]
-pub struct Blake2s {
+pub struct Hasher<C: Compress> {
     h: [u32; 8],
     t: u64,
     buf: [u8; 64],
     len: usize,
+    with: core::marker::PhantomData<C>,
 }
 
-impl Blake2s {
+impl<C: Compress> Hasher<C> {
     /// An unkeyed hash.
     pub fn new() -> Self {
         Self::keyed(&[])
@@ -40,7 +60,7 @@ impl Blake2s {
         let key = &key[..key.len().min(32)];
         let mut h = IV;
         h[0] ^= 0x0101_0000 ^ ((key.len() as u32) << 8) ^ 32;
-        let mut s = Blake2s { h, t: 0, buf: [0; 64], len: 0 };
+        let mut s = Hasher { h, t: 0, buf: [0; 64], len: 0, with: core::marker::PhantomData };
         if !key.is_empty() {
             s.buf[..key.len()].copy_from_slice(key);
             s.len = 64;
@@ -55,8 +75,17 @@ impl Blake2s {
             // final flag), so a full buffer waits for more input.
             if self.len == 64 {
                 self.t += 64;
-                compress(&mut self.h, &self.buf, self.t, false);
+                C::compress(&mut self.h, &self.buf, self.t, false);
                 self.len = 0;
+            }
+            // Whole blocks with more after them are read where they are.
+            while self.len == 0
+                && let Some((block, rest)) = data.split_first_chunk::<64>()
+                && !rest.is_empty()
+            {
+                self.t += 64;
+                C::compress(&mut self.h, block, self.t, false);
+                data = rest;
             }
             let n = data.len().min(64 - self.len);
             self.buf[self.len..self.len + n].copy_from_slice(&data[..n]);
@@ -71,7 +100,7 @@ impl Blake2s {
         let mut h = self.h;
         let mut buf = self.buf;
         buf[self.len..].fill(0);
-        compress(&mut h, &buf, self.t + self.len as u64, true);
+        C::compress(&mut h, &buf, self.t + self.len as u64, true);
         let mut out = [0; 32];
         for (o, w) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
             o.copy_from_slice(&w.to_le_bytes());
@@ -92,7 +121,7 @@ impl Blake2s {
     }
 }
 
-impl Drop for Blake2s {
+impl<C: Compress> Drop for Hasher<C> {
     /// A hash of a secret (a key, a MAC, the boot's entropy) leaves nothing
     /// of it behind.
     fn drop(&mut self) {
@@ -113,52 +142,56 @@ fn zero_words(w: &mut [u32]) {
     core::hint::black_box(w);
 }
 
-impl Default for Blake2s {
+impl<C: Compress> Default for Hasher<C> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-fn compress(h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool) {
-    let mut m = [0u32; 16];
-    for (w, b) in m.iter_mut().zip(block.as_chunks::<4>().0) {
-        *w = u32::from_le_bytes(*b);
+impl Compress for Portable {
+    // (Built where it is used, as fast or as small as that crate asks.)
+    #[inline]
+    fn compress(h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool) {
+        let mut m = [0u32; 16];
+        for (w, b) in m.iter_mut().zip(block.as_chunks::<4>().0) {
+            *w = u32::from_le_bytes(*b);
+        }
+        let mut v = [0u32; 16];
+        v[..8].copy_from_slice(h);
+        v[8..].copy_from_slice(&IV);
+        v[12] ^= t as u32;
+        v[13] ^= (t >> 32) as u32;
+        if last {
+            v[14] = !v[14];
+        }
+        let g = |v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32| {
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+            v[d] = (v[d] ^ v[a]).rotate_right(16);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(12);
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+            v[d] = (v[d] ^ v[a]).rotate_right(8);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(7);
+        };
+        for s in &SIGMA {
+            g(&mut v, 0, 4, 8, 12, m[s[0] as usize], m[s[1] as usize]);
+            g(&mut v, 1, 5, 9, 13, m[s[2] as usize], m[s[3] as usize]);
+            g(&mut v, 2, 6, 10, 14, m[s[4] as usize], m[s[5] as usize]);
+            g(&mut v, 3, 7, 11, 15, m[s[6] as usize], m[s[7] as usize]);
+            g(&mut v, 0, 5, 10, 15, m[s[8] as usize], m[s[9] as usize]);
+            g(&mut v, 1, 6, 11, 12, m[s[10] as usize], m[s[11] as usize]);
+            g(&mut v, 2, 7, 8, 13, m[s[12] as usize], m[s[13] as usize]);
+            g(&mut v, 3, 4, 9, 14, m[s[14] as usize], m[s[15] as usize]);
+        }
+        for i in 0..8 {
+            h[i] ^= v[i] ^ v[i + 8];
+        }
+        // The message words and the working state are the block's, which may
+        // be a key.
+        zero_words(&mut m);
+        zero_words(&mut v);
     }
-    let mut v = [0u32; 16];
-    v[..8].copy_from_slice(h);
-    v[8..].copy_from_slice(&IV);
-    v[12] ^= t as u32;
-    v[13] ^= (t >> 32) as u32;
-    if last {
-        v[14] = !v[14];
-    }
-    let g = |v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32| {
-        v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
-        v[d] = (v[d] ^ v[a]).rotate_right(16);
-        v[c] = v[c].wrapping_add(v[d]);
-        v[b] = (v[b] ^ v[c]).rotate_right(12);
-        v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
-        v[d] = (v[d] ^ v[a]).rotate_right(8);
-        v[c] = v[c].wrapping_add(v[d]);
-        v[b] = (v[b] ^ v[c]).rotate_right(7);
-    };
-    for s in &SIGMA {
-        g(&mut v, 0, 4, 8, 12, m[s[0] as usize], m[s[1] as usize]);
-        g(&mut v, 1, 5, 9, 13, m[s[2] as usize], m[s[3] as usize]);
-        g(&mut v, 2, 6, 10, 14, m[s[4] as usize], m[s[5] as usize]);
-        g(&mut v, 3, 7, 11, 15, m[s[6] as usize], m[s[7] as usize]);
-        g(&mut v, 0, 5, 10, 15, m[s[8] as usize], m[s[9] as usize]);
-        g(&mut v, 1, 6, 11, 12, m[s[10] as usize], m[s[11] as usize]);
-        g(&mut v, 2, 7, 8, 13, m[s[12] as usize], m[s[13] as usize]);
-        g(&mut v, 3, 4, 9, 14, m[s[14] as usize], m[s[15] as usize]);
-    }
-    for i in 0..8 {
-        h[i] ^= v[i] ^ v[i + 8];
-    }
-    // The message words and the working state are the block's, which may
-    // be a key.
-    zero_words(&mut m);
-    zero_words(&mut v);
 }
 
 #[cfg(test)]
