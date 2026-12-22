@@ -101,6 +101,10 @@ pub struct TestHal {
     pub icache_syncs: Cell<u64>,
     pub has_pke: Cell<bool>,
     pub has_bti: Cell<bool>,
+    /// The translations each processor has cached, as hardware keeps them:
+    /// (processor, root, page address) to the entry it was filled from
+    /// ([`Machine::touch`]), until the kernel has that processor drop it.
+    pub tlb: RefCell<std::collections::BTreeMap<(usize, Paddr, u64), u64>>,
 }
 
 const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
@@ -265,6 +269,8 @@ impl Hal for TestHal {
             assert_ne!(loaded.get(), root, "a root is built in memory processor {c} still runs on");
         }
         phys.write_val(root + 511 * 8, &0xDEAD_0000_0000_0003u64);
+        // A new space has no identifier on any processor yet.
+        self.tlb.borrow_mut().retain(|k, _| k.1 != root);
     }
     fn init_thread(&self, phys: &Phys, thread: Paddr) {
         phys.write_val(thread + kernel_core::thread::FPU_OFFSET as u64, &0x1F80u64);
@@ -281,8 +287,10 @@ impl Hal for TestHal {
             loaded.set(0);
         }
     }
-    fn tlb_flush(&self, _root: Paddr, _vaddr: u64, _len: u64) {
+    fn tlb_flush(&self, root: Paddr, vaddr: u64, len: u64) {
         self.flushes.set(self.flushes.get() + 1);
+        let cpu = self.cpu.get();
+        self.tlb.borrow_mut().retain(|k, _| (k.0, k.1) != (cpu, root) || k.2 < vaddr || k.2 - vaddr >= len);
     }
     fn cpu(&self) -> usize {
         self.cpu.get()
@@ -312,9 +320,11 @@ impl Hal for TestHal {
     fn tlb_reset(&self) {
         self.resets.set(self.resets.get() + 1);
         self.roots[self.cpu.get()].set(0);
+        self.tlb.borrow_mut().retain(|k, _| k.0 != self.cpu.get());
     }
-    fn tlb_forget(&self, _root: Paddr, _cpu: usize) {
+    fn tlb_forget(&self, root: Paddr, cpu: usize) {
         self.forgets.set(self.forgets.get() + 1);
+        self.tlb.borrow_mut().retain(|k, _| (k.0, k.1) != (cpu, root));
     }
     fn now(&self) -> u64 {
         let now = self.now.get();
@@ -560,6 +570,34 @@ impl Machine {
         unreachable!("the last level is leaves")
     }
 
+    /// The current processor's user code uses the page at `va`: through the
+    /// translation it has cached, or one it caches now from the address
+    /// space it has loaded. Returns the entry it used (0: it faults).
+    pub fn touch(&self, va: u64) -> u64 {
+        let cpu = self.k.hal.cpu.get();
+        let root = self.k.hal.roots[cpu].get();
+        if root == 0 {
+            return 0;
+        }
+        let mut tlb = self.k.hal.tlb.borrow_mut();
+        if let Some(e) = tlb.get(&(cpu, root, va & !0xFFF)) {
+            return *e;
+        }
+        let e = self.leaf(root - 4096, va);
+        if !TestHal::pte_present(e) {
+            return 0;
+        }
+        tlb.insert((cpu, root, va & !0xFFF), e);
+        e
+    }
+
+    /// A translation some processor has cached that the address space no
+    /// longer has, or no longer so.
+    pub fn stale(&self) -> Option<(usize, Paddr, u64)> {
+        let tlb = self.k.hal.tlb.borrow();
+        tlb.iter().find(|((_, root, va), e)| self.leaf(root - 4096, *va) != **e).map(|(k, _)| *k)
+    }
+
     /// A machine with a device-memory region up to `device_top` (exposing
     /// `KIND_DEVICE` untypeds to the root task for device-frame tests).
     pub fn with_device(mib: u64, device_top: u64) -> Machine {
@@ -602,6 +640,7 @@ impl Machine {
             icache_syncs: Cell::new(0),
             has_pke: Cell::new(false),
             has_bti: Cell::new(false),
+            tlb: RefCell::new(std::collections::BTreeMap::new()),
         };
         let base = ram.ptr.wrapping_sub(RAM_BASE as usize);
         // SAFETY: every physical address the kernel is told about lies in
