@@ -19,6 +19,21 @@ pub fn raw_syscall(n: u64) -> u64 {
     r
 }
 
+/// Whether a system call returns to the segments every program runs in, with
+/// a program's privilege in both selectors: the kernel's fastest ways out of
+/// an interrupt give the processor back what it saved, and it refuses a
+/// stack selector without. `sysret` completes a selector on Intel's
+/// processors and leaves it as the kernel gave it on AMD's.
+pub fn segments_kept() -> bool {
+    let (cs, ss): (u64, u64);
+    // SAFETY: `Yield`, which has no arguments; then two registers are read.
+    unsafe {
+        asm!("syscall", "mov ecx, cs", "mov edx, ss", out("rcx") cs, out("rdx") ss,
+            inout("rax") 4u64 => _, clobber_abi("sysv64"), options(nostack));
+    }
+    (cs, ss) == (0x23, 0x1B)
+}
+
 /// Write to the console: the first serial port.
 pub fn console_write(bytes: &[u8]) {
     let ports = Cap(SLOT_PORTS);
