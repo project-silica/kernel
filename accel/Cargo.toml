@@ -1,0 +1,13 @@
+[package]
+name = "silica-accel"
+description = "Operations a processor may have instructions for, for programs. The kernel and the loader may not depend on it (tools/check-deps.sh)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+silica-formats = { path = "../formats" }
+
+[lints]
+workspace = true
