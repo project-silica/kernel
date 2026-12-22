@@ -4,10 +4,12 @@ pub use crate::arch::CRC32_NATIVE as NATIVE;
 
 /// The CRC-32 of `data`.
 pub fn crc32(data: &[u8]) -> u32 {
-    !more(!0, data)
+    !update(!0, data)
 }
 
-fn more(crc: u32, data: &[u8]) -> u32 {
+/// Continue a CRC-32 from the state `crc` over `data` (start with `!0`,
+/// finish with `!`).
+pub fn update(crc: u32, data: &[u8]) -> u32 {
     if crate::features().has(crate::Features::CRC32) {
         // SAFETY: `init` was told every processor has the feature.
         #[allow(unsafe_code)]
@@ -18,17 +20,9 @@ fn more(crc: u32, data: &[u8]) -> u32 {
     portable(crc, data)
 }
 
-/// A bit at a time and no table: what is left for a processor without
-/// the instructions, and for the few bytes that do not fill a vector.
-pub(crate) fn portable(mut crc: u32, data: &[u8]) -> u32 {
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
-        }
-    }
-    crc
-}
+/// For a processor without the instructions, and for the few bytes that
+/// do not fill a vector: the loader's own.
+pub(crate) use silica_formats::gpt::crc32_update as portable;
 
 #[cfg(test)]
 mod tests {

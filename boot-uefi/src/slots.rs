@@ -144,7 +144,7 @@ pub fn find(boot: &Boot, device: efi::Handle) -> Option<Installed> {
         free(boot, block);
         return None;
     }
-    let header = gpt::header_at(block, disk.blocks, 1);
+    let header = gpt::header_at(block, disk.blocks, 1, gpt::crc32_update);
     free(boot, block);
     let h = header.ok()??;
     let table = buffer(boot, h.entries_len() as u64 + disk.block);
@@ -155,7 +155,7 @@ pub fn find(boot: &Boot, device: efi::Handle) -> Option<Installed> {
     let mut state_at = None;
     let mut found = [(0, 0); 2];
     let mut n = 0;
-    for e in gpt::entries(&h, table).ok()? {
+    for e in gpt::entries(&h, table, gpt::crc32_update).ok()? {
         let Some(blocks) = e.blocks(&h) else { continue };
         let bytes = blocks.checked_mul(disk.block)?;
         if *e.kind == slots::STATE_GUID && state_at.is_none() && bytes >= slots::COPIES[1] + disk.block.max(slots::STATE as u64) {
