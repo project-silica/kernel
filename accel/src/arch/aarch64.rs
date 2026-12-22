@@ -97,3 +97,21 @@ mod tests {
         assert_eq!(features(&[!0xF_F000, !0, !0, !0]), Features::NONE);
     }
 }
+
+/// Every AArch64 processor has an instruction for each.
+macro_rules! float {
+    ($name:ident, $float:ident, $set:ident, $get:ident, $($op:ident $instruction:ident)*) => {
+        pub mod $name {
+            use core::arch::aarch64::*;
+            $(#[inline]
+            pub fn $op(x: $float) -> $float {
+                // SAFETY: Advanced SIMD is part of the architecture as Silica has it.
+                unsafe { $get::<0>($instruction($set(x))) }
+            })*
+        }
+    };
+}
+float!(single, f32, vdup_n_f32, vget_lane_f32,
+    floor vrndm_f32 ceil vrndp_f32 trunc vrnd_f32 round_ties_even vrndn_f32 sqrt vsqrt_f32);
+float!(double, f64, vdup_n_f64, vget_lane_f64,
+    floor vrndm_f64 ceil vrndp_f64 trunc vrnd_f64 round_ties_even vrndn_f64 sqrt vsqrt_f64);

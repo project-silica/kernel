@@ -7,6 +7,9 @@
 //! takes the processor's instructions if they are there and portable code
 //! if not, so a caller never names an architecture or a processor model.
 //!
+//! What every processor of an architecture has needs no such choice: `float`
+//! takes it when the program is built.
+//!
 //! To add an operation: a portable version here, its versions under
 //! `arch/`, and a line in the test `every_operation_has_a_known_choice`.
 #![cfg_attr(not(test), no_std)]
@@ -15,6 +18,7 @@ mod arch;
 pub mod blake2s;
 pub mod chacha20;
 pub mod crc32;
+pub mod float;
 #[allow(dead_code, reason = "an architecture may have its own")]
 mod lanes;
 pub mod poly1305;
