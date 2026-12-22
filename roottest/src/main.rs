@@ -143,6 +143,10 @@ fn t_syscall() -> T {
     if raw_syscall(9999) != 1 {
         return Err("an unknown syscall number did not return BadSyscall");
     }
+    // Often: an interrupt between the call and the look would set them right.
+    if !(0..100).all(|_| arch::segments_kept()) {
+        return Err("a system call returned to other segments than a program's");
+    }
     if call(Cap(0), MsgInfo(0), [0; 4]) != Err(Error::BadCap) {
         return Err("a call on slot 0 did not return BadCap");
     }

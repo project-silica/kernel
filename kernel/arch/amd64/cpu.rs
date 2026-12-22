@@ -95,6 +95,19 @@ pub struct Tables {
     pub percpu: PerCpu,
 }
 
+/// The selectors `syscall` and `sysret` load (MSR STAR): the kernel's code
+/// (and data after it), and what `sysret` counts the user's from, data 8
+/// and code 16 above it. That one has the user's privilege in it: `sysret`
+/// adds it to both selectors on Intel's processors, and on AMD's to the code
+/// selector alone. A program then ran with 0x18 in SS, and `iretq` refused
+/// it, in the kernel, to whatever interrupt gave back the frame the
+/// processor had saved.
+const STAR: u64 = 0x13 << 48 | 0x08 << 32;
+/// The user's selectors, as `restore_user` gives them to `iretq`.
+const USER_CS: u64 = 0x23;
+const USER_SS: u64 = 0x1B;
+const _: () = assert!((STAR >> 48) + 8 == USER_SS && (STAR >> 48) + 16 == USER_CS);
+
 impl Tables {
     pub const fn new() -> Tables {
         Tables {
@@ -350,7 +363,7 @@ pub unsafe fn init(t: *mut Tables, index: usize, apic_id: u32, stack: (u64, u64)
         wrmsr(0xC000_0101, &raw const (*t).percpu as u64); // GS base: per-CPU data
         wrmsr(0xC000_0102, 0); // the user's GS base while in the kernel
         wrmsr(0xC000_0080, rdmsr(0xC000_0080) | 1); // EFER.SCE
-        wrmsr(0xC000_0081, 0x10 << 48 | 0x08 << 32); // STAR: user and kernel selectors
+        wrmsr(0xC000_0081, STAR);
         wrmsr(0xC000_0082, &raw const syscall_entry as u64); // LSTAR
         wrmsr(0xC000_0084, 0x4_4700); // SFMASK: clear TF, IF, DF, NT, AC
     }
@@ -593,10 +606,10 @@ restore_user:
     swapgs
     sysretq
 6:
-    push 0x1B
+    push {user_ss}
     push qword ptr [rax + 136]
     push qword ptr [rax + 128]
-    push 0x23
+    push {user_cs}
     push qword ptr [rax + 120]
     mov rbx, [rax + 8]
     mov rcx, [rax + 16]
@@ -830,6 +843,8 @@ trap_stubs:
     syscall = sym syscall_rust,
     schedule = sym schedule_rust,
     verw = sym VERW_SELECTOR,
+    user_ss = const USER_SS,
+    user_cs = const USER_CS,
     lock = const core::mem::offset_of!(PerCpu, lock),
     trap_user = sym trap_user,
     trap_kernel = sym trap_kernel,

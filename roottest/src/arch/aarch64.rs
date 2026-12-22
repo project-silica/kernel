@@ -18,6 +18,11 @@ pub fn raw_syscall(n: u64) -> u64 {
     r
 }
 
+/// There are no segments: amd64's question.
+pub fn segments_kept() -> bool {
+    true
+}
+
 /// Write to the test harness's console through semihosting (SYS_WRITE0),
 /// which QEMU sends to the serial log. A system image has a console driver;
 /// this test program talks to the harness the way it reports its result.
