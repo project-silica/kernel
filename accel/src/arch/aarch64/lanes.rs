@@ -8,10 +8,98 @@
 use core::arch::aarch64::*;
 
 #[derive(Clone, Copy)]
+pub struct Bytes(uint8x16_t, uint8x16_t);
+
+pub type Half = uint8x16_t;
+
+#[derive(Clone, Copy)]
 pub struct Words(uint32x4_t, uint32x4_t);
 
 #[derive(Clone, Copy)]
 pub struct Doubles(uint64x2_t, uint64x2_t);
+
+/// `crate::lanes::Bytes` says what each does.
+impl Bytes {
+    #[inline(always)]
+    fn each(self, o: Bytes, f: impl Fn(uint8x16_t, uint8x16_t) -> uint8x16_t) -> Bytes {
+        Bytes(f(self.0, o.0), f(self.1, o.1))
+    }
+    #[inline(always)]
+    pub fn splat(b: u8) -> Bytes {
+        // SAFETY: NEON is baseline.
+        let v = unsafe { vdupq_n_u8(b) };
+        Bytes(v, v)
+    }
+    #[inline(always)]
+    pub fn half(self) -> Half {
+        self.0
+    }
+    /// # Safety
+    /// `p` is readable for 32 bytes.
+    #[inline(always)]
+    pub unsafe fn load(p: *const u8) -> Bytes {
+        // SAFETY: the caller's contract; the loads need no alignment.
+        unsafe { Bytes(vld1q_u8(p), vld1q_u8(p.add(16))) }
+    }
+    /// # Safety
+    /// `p` is a multiple of 32, and one of the bytes can be read.
+    #[inline(always)]
+    pub unsafe fn load_whole(p: *const u8) -> Bytes {
+        let (a, b);
+        // SAFETY: the page that holds one of them holds all. In assembly, as
+        // the compiler may take a load to be of one object's bytes alone.
+        unsafe {
+            core::arch::asm!("ldp {:q}, {:q}, [{}]", out(vreg) a, out(vreg) b, in(reg) p, options(nostack, preserves_flags, readonly));
+        }
+        Bytes(a, b)
+    }
+    /// # Safety
+    /// `p` is writable for 32 bytes.
+    #[inline(always)]
+    pub unsafe fn store(self, p: *mut u8) {
+        // SAFETY: the caller's contract; the stores need no alignment.
+        unsafe {
+            vst1q_u8(p, self.0);
+            vst1q_u8(p.add(16), self.1);
+        }
+    }
+    #[inline(always)]
+    pub fn or(self, o: Bytes) -> Bytes {
+        // SAFETY: NEON is baseline.
+        self.each(o, |a, b| unsafe { vorrq_u8(a, b) })
+    }
+    #[inline(always)]
+    pub fn and(self, o: Bytes) -> Bytes {
+        // SAFETY: NEON is baseline.
+        self.each(o, |a, b| unsafe { vandq_u8(a, b) })
+    }
+    #[inline(always)]
+    pub fn same(self, o: Bytes) -> Bytes {
+        // SAFETY: NEON is baseline.
+        self.each(o, |a, b| unsafe { vceqq_u8(a, b) })
+    }
+    #[inline(always)]
+    pub fn differ(self, o: Bytes) -> Bytes {
+        // SAFETY: NEON is baseline.
+        self.each(o, |a, b| unsafe { veorq_u8(a, b) })
+    }
+    #[inline(always)]
+    pub fn any(self) -> bool {
+        // SAFETY: NEON is baseline.
+        unsafe { vmaxvq_u32(vreinterpretq_u32_u8(vorrq_u8(self.0, self.1))) != 0 }
+    }
+    #[inline(always)]
+    pub fn first(self) -> usize {
+        // Four bits a lane, the first lane's lowest.
+        // SAFETY: NEON is baseline.
+        let lanes = |v| unsafe {
+            let halves = vshrn_n_u16::<4>(vreinterpretq_u16_u8(vtstq_u8(v, v)));
+            vget_lane_u64::<0>(vreinterpret_u64_u8(halves))
+        };
+        let (a, b) = (lanes(self.0), lanes(self.1));
+        (if a != 0 { a.trailing_zeros() } else { 64 + b.trailing_zeros() }) as usize / 4
+    }
+}
 
 impl Words {
     #[inline(always)]

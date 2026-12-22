@@ -6,9 +6,9 @@ use core::arch::x86_64::*;
 #[cfg(target_feature = "avx2")]
 mod lanes;
 #[cfg(not(target_feature = "avx2"))]
-pub use crate::lanes::{Doubles, Words};
+pub use crate::lanes::{Bytes, Doubles, Half, Words};
 #[cfg(target_feature = "avx2")]
-pub use lanes::{Doubles, Words};
+pub use lanes::{Bytes, Doubles, Half, Words};
 
 pub const CRC32_NATIVE: bool = true;
 pub const SHA256_NATIVE: bool = true;

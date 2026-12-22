@@ -8,10 +8,84 @@
 use core::arch::x86_64::*;
 
 #[derive(Clone, Copy)]
+pub struct Bytes(__m256i);
+
+pub type Half = __m128i;
+
+#[derive(Clone, Copy)]
 pub struct Words(__m256i);
 
 #[derive(Clone, Copy)]
 pub struct Doubles(__m256i);
+
+/// `crate::lanes::Bytes` says what each does.
+impl Bytes {
+    #[inline(always)]
+    pub fn splat(b: u8) -> Bytes {
+        // SAFETY: built only for AVX2.
+        unsafe { Bytes(_mm256_set1_epi8(b as i8)) }
+    }
+    #[inline(always)]
+    pub fn half(self) -> Half {
+        // SAFETY: built only for AVX2.
+        unsafe { _mm256_castsi256_si128(self.0) }
+    }
+    /// # Safety
+    /// `p` is readable for 32 bytes.
+    #[inline(always)]
+    pub unsafe fn load(p: *const u8) -> Bytes {
+        // SAFETY: the caller's contract; the load needs no alignment.
+        unsafe { Bytes(_mm256_loadu_si256(p.cast())) }
+    }
+    /// # Safety
+    /// `p` is a multiple of 32, and one of the bytes can be read.
+    #[inline(always)]
+    pub unsafe fn load_whole(p: *const u8) -> Bytes {
+        let v;
+        // SAFETY: the page that holds one of them holds all. In assembly, as
+        // the compiler may take a load to be of one object's bytes alone.
+        unsafe { core::arch::asm!("vmovdqa {}, [{}]", out(ymm_reg) v, in(reg) p, options(nostack, preserves_flags, readonly)) };
+        Bytes(v)
+    }
+    /// # Safety
+    /// `p` is writable for 32 bytes.
+    #[inline(always)]
+    pub unsafe fn store(self, p: *mut u8) {
+        // SAFETY: the caller's contract; the store needs no alignment.
+        unsafe { _mm256_storeu_si256(p.cast(), self.0) }
+    }
+    #[inline(always)]
+    pub fn or(self, o: Bytes) -> Bytes {
+        // SAFETY: built only for AVX2.
+        unsafe { Bytes(_mm256_or_si256(self.0, o.0)) }
+    }
+    #[inline(always)]
+    pub fn and(self, o: Bytes) -> Bytes {
+        // SAFETY: built only for AVX2.
+        unsafe { Bytes(_mm256_and_si256(self.0, o.0)) }
+    }
+    #[inline(always)]
+    pub fn same(self, o: Bytes) -> Bytes {
+        // SAFETY: built only for AVX2.
+        unsafe { Bytes(_mm256_cmpeq_epi8(self.0, o.0)) }
+    }
+    #[inline(always)]
+    pub fn differ(self, o: Bytes) -> Bytes {
+        // SAFETY: built only for AVX2.
+        unsafe { Bytes(_mm256_xor_si256(self.0, o.0)) }
+    }
+    #[inline(always)]
+    pub fn any(self) -> bool {
+        // SAFETY: built only for AVX2.
+        unsafe { _mm256_testz_si256(self.0, self.0) == 0 }
+    }
+    #[inline(always)]
+    pub fn first(self) -> usize {
+        // SAFETY: built only for AVX2.
+        let zero = unsafe { _mm256_movemask_epi8(_mm256_cmpeq_epi8(self.0, _mm256_setzero_si256())) };
+        zero.trailing_ones() as usize
+    }
+}
 
 impl Words {
     #[inline(always)]
