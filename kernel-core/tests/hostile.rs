@@ -1021,8 +1021,8 @@ fn a_future_timer_alone_does_not_cost_global_share() {
 }
 
 /// A caller unmaps a frame while another processor runs in the same
-/// address space. Only the wait for that processor advances the clock.
-/// All processor locks are still held during that wait.
+/// address space. Only the wait for that processor's answer advances the
+/// clock, and the caller pays for it.
 #[test]
 fn a_remote_shootdown_spends_the_unmapping_contexts_share() {
     use kernel_core::smp::{GLOBAL_BURST_NS, GLOBAL_SHARE};
@@ -1042,12 +1042,12 @@ fn a_remote_shootdown_spends_the_unmapping_contexts_share() {
     m.ok(S::Map, [SLOT_ASPACE, FREE + 4, 0x3000_0000, 3, 0, 0]);
     m.retype(ut, T::Endpoint, 0, FREE + 5, 2);
     let delay = 2 * GLOBAL_BURST_NS;
-    let before = m.k.hal.waited.borrow().len();
-    m.k.hal.shootdown_wait_ns.set(delay);
+    let before = m.k.hal.interrupts.borrow().len();
+    m.k.hal.answer_ns.set(delay);
     let r = m.sys_as(caller, S::Unmap, [FREE + 4, 0, 0, 0, 0, 0]);
-    m.k.hal.shootdown_wait_ns.set(0);
+    m.k.hal.answer_ns.set(0);
     assert!(!r.blocked && r.status == 0);
-    assert_eq!(m.k.hal.waited.borrow()[before..], [1]);
+    assert_eq!(m.k.hal.interrupts.borrow()[before..], [1]);
     let delete = [FREE + 5, 0, 0, 0, 0, 0];
     let r = m.sys_as(caller, S::CapDelete, delete);
     assert!(r.blocked && m.k.thread_view(caller).state == THROTTLED, "the shootdown wait was free");
@@ -2593,6 +2593,150 @@ fn an_unmap_reaches_a_thread_stolen_with_the_address_space_it_got_last() {
     m.tick();
     assert_eq!(m.k.current(), t);
     assert_eq!(m.touch(AT), 0, "a page is used after its unmap returned");
+}
+
+/// Three processors run threads of two address spaces and use their pages
+/// while frames are mapped, unmapped one at a time or by range, and
+/// protected from any of them: when a call returns no processor holds a
+/// translation it removed or a right it took away, not even for its next
+/// time in a space it does not have loaded now. No call takes every lock.
+#[test]
+fn no_processor_keeps_a_translation_a_call_removed() {
+    const AT: u64 = 0x3000_0000;
+    const PAGES: u64 = 24;
+    let m = Machine::with_cpus(HOSTILE_MIB, 3);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::AddressSpace, 16, FREE, 2);
+    m.retype(ut, T::Frame, 12, FREE + 10, 2 * PAGES);
+    // On each processor a thread in each space; the root's on the first.
+    for cpu in 0..3 {
+        for space in 0..2 {
+            let slot = FREE + 2 + cpu * 2 + space;
+            m.retype(ut, T::Thread, 0, slot, 1);
+            m.ok(S::ThreadConfigure, [slot, SLOT_CAPSPACE, FREE + space, 0, 0, 0]);
+            m.move_to(slot, cpu);
+            m.ok(S::ThreadStart, [slot, 0x40_0000, 0, 0, 1, 0]);
+        }
+    }
+    let globals = m.k.global_entries();
+    let mut rng = Rng(0x51_11_CA);
+    let (mut used, mut asked) = (0, 0);
+    for _ in 0..if cfg!(miri) { 60 } else { 4000 } {
+        // The others run a while, each in one space or the other.
+        for cpu in 1..3 {
+            m.on(cpu);
+            if rng.below(3) == 0 {
+                m.settle(cpu);
+                m.raw(S::Yield as u64, [0; 6]);
+            }
+            for _ in 0..4 {
+                used += (m.touch(AT + rng.below(PAGES) * 0x1000) != 0) as u32;
+            }
+        }
+        m.on(0);
+        let (space, page) = (rng.below(2), rng.below(PAGES));
+        let (asp, frame, va) = (FREE + space, FREE + 10 + space * PAGES + page, AT + page * 0x1000);
+        let count = (1 + rng.below(PAGES - page)) * 0x1000;
+        let before = m.k.hal.interrupts.borrow().len();
+        match rng.below(8) {
+            0 => m.sys(S::Unmap, [asp, va, count, 0, 0, 0]),
+            1 => m.sys(S::Unmap, [frame, 0, 0, 0, 0, 0]),
+            2 => m.sys(S::Protect, [asp, va, 0x1000, rng.pick(&[0, 1, 3]), 0, 0]),
+            _ => m.sys(S::Map, [asp, frame, va, 3, 0, 0]),
+        };
+        asked += m.k.hal.interrupts.borrow().len() - before;
+        assert_eq!(m.stale(), None, "(processor, root, page) may still be used so");
+    }
+    assert!(used > 0 && asked > 0, "used {used} pages, interrupted {asked} times: nothing was tried");
+    assert_eq!(m.k.global_entries(), globals, "an unmap or a protection took every lock");
+}
+
+/// An unmap in an address space several processors use interrupts those
+/// running in it now: not one in another space, whose next time in this one
+/// starts afresh, and not one that idles, which forgets the page before it
+/// runs anything.
+#[test]
+fn an_unmap_disturbs_only_processors_running_in_the_space() {
+    const AT: u64 = 0x3000_0000;
+    let m = std::rc::Rc::new(Machine::with_cpus(HOSTILE_MIB, 4));
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::AddressSpace, 16, FREE, 1);
+    m.retype(ut, T::Frame, 12, FREE + 1, 1);
+    m.ok(S::Map, [FREE, FREE + 1, AT, 3, 0, 0]);
+    m.retype(ut, T::Endpoint, 0, FREE + 2, 1);
+    for cpu in 1..4 {
+        let slot = FREE + 2 + cpu;
+        m.retype(ut, T::Thread, 0, slot, 1);
+        m.ok(S::ThreadConfigure, [slot, SLOT_CAPSPACE, FREE, 0, 0, 0]);
+        m.move_to(slot, cpu);
+        m.ok(S::ThreadStart, [slot, 0x40_0000, 0, 0, 1, 0]);
+        m.settle(cpu as usize);
+        assert_ne!(m.touch(AT), 0);
+        m.on(0);
+    }
+    // Processor 2 goes on to a thread in the root's space.
+    m.spawn(ut, FREE + 10);
+    m.move_to(FREE + 10, 2);
+    m.ok(S::ThreadControl, [FREE + 4, 0, 0, 0, 0, 0]);
+    m.settle(2);
+    m.on(0);
+    // Processor 3 idles with the space loaded, until its thread's receive
+    // times out; the unmap is made meanwhile, from inside that wait.
+    m.on(3);
+    let deadline = m.k.hal.now.get() + 1_000_000;
+    let other = m.clone();
+    *m.k.hal.in_idle.borrow_mut() = Some(Box::new(move || {
+        let m = &other;
+        m.on(0);
+        let globals = m.k.global_entries();
+        m.ok(S::Unmap, [FREE + 1, 0, 0, 0, 0, 0]);
+        assert_eq!(m.k.global_entries(), globals, "the unmap took every lock");
+        assert_eq!(m.stale().map(|k| k.0), Some(3), "only the idle processor has yet to forget the page");
+        m.on(3);
+    }));
+    assert!(m.raw(S::Recv as u64, [FREE + 2, deadline, 0, 0, 0, 0]).blocked);
+    assert!(m.k.hal.in_idle.borrow().is_none(), "it never idled");
+    assert_eq!(*m.k.hal.interrupts.borrow(), [1], "the one processor running in the space");
+    assert_eq!(m.touch(AT), 0, "a page is used after its unmap returned");
+    assert_eq!(m.stale(), None);
+}
+
+/// A range's unmap tells the processors running in the space of a batch of
+/// mappings at a time, and pays for every time it interrupts them: once its
+/// context's share is spent it waits, and later goes on where it stopped.
+#[test]
+fn a_ranges_unmap_pays_for_every_processor_it_interrupts() {
+    const AT: u64 = 0x3000_0000;
+    const PAGES: u64 = 5 * 64;
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::AddressSpace, 16, FREE, 1);
+    m.retype(ut, T::Frame, 12, FREE + 1, 1);
+    for i in 0..PAGES {
+        m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 10 + i, FREE + 1, 7, 0, 0]);
+        m.ok(S::Map, [FREE, FREE + 10 + i, AT + i * 4096, 3, 0, 0]);
+    }
+    m.retype(ut, T::Thread, 0, FREE + 2, 1);
+    m.ok(S::ThreadConfigure, [FREE + 2, SLOT_CAPSPACE, FREE, 0, 0, 0]);
+    m.move_to(FREE + 2, 1);
+    m.ok(S::ThreadStart, [FREE + 2, 0x40_0000, 0, 0, 1, 0]);
+    m.settle(1);
+    m.on(0);
+    // Each answer takes two milliseconds, and a context has five in hand.
+    m.k.hal.answer_ns.set(2_000_000);
+    let r = m.raw(S::Unmap as u64, [FREE, AT, PAGES * 4096, 0, 0, 0]);
+    let asked = m.k.hal.interrupts.borrow().len();
+    assert!(r.blocked, "it interrupted another processor {asked} times without waiting for its share");
+    assert_eq!(asked, 3, "asked on 5 ms in hand");
+    // Its share comes back with time, and the call, made again where it
+    // stopped, says how many mappings went in all.
+    m.k.hal.answer_ns.set(0);
+    m.k.hal.now.set(m.k.hal.now.get() + 1_000_000_000);
+    m.tick();
+    m.ok(S::Unmap, [FREE, AT, PAGES * 4096, 0, 0, 0]);
+    assert_eq!(m.arg(m.root, 0), PAGES);
+    let space = m.cap(FREE).unwrap().obj;
+    assert!((0..PAGES).all(|i| m.k.translate(space, AT + i * 4096).is_none()));
 }
 
 /// 3. Priority / `SchedCtx` inheritance across contended `Call`: a `SCHED_DEADLINE`

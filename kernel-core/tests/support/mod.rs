@@ -68,10 +68,16 @@ pub struct TestHal {
     pub cpu: Cell<usize>,
     /// (processor, waited) for every kick, in order.
     pub kicks: RefCell<Vec<(usize, bool)>>,
-    /// Processors waited on via parallel 2-pass `wait_in_kernel`.
+    /// Processors waited on via `wait_in_kernel`.
     pub waited: RefCell<Vec<usize>>,
-    /// Simulated time spent waiting for one remote shootdown acknowledgement.
-    pub shootdown_wait_ns: Cell<u64>,
+    /// Processors interrupted ([`Hal::interrupt`]), in order.
+    pub interrupts: RefCell<Vec<usize>>,
+    /// Simulated time one of them takes to answer.
+    pub answer_ns: Cell<u64>,
+    /// What the other processors do during the next idle wait, once.
+    pub in_idle: RefCell<Option<Box<dyn Fn()>>>,
+    /// The kernel this is the hardware of, to take interrupts with.
+    pub kernel: Cell<*const Kernel<TestHal>>,
     pub resets: Cell<u64>,
     pub forgets: Cell<u64>,
     /// What the kernel asked of the interrupt controller, in order.
@@ -275,7 +281,9 @@ impl Hal for TestHal {
     fn init_thread(&self, phys: &Phys, thread: Paddr) {
         phys.write_val(thread + kernel_core::thread::FPU_OFFSET as u64, &0x1F80u64);
     }
-    fn switch_thread(&self, _phys: &Phys, _from: Paddr, _to: Paddr, root: Paddr) {
+    fn switch_thread(&self, _phys: &Phys, _from: Paddr, _to: Paddr, root: Paddr, other: bool) {
+        // Whether it is another is what the kernel goes by alone.
+        assert_eq!(other, self.roots[self.cpu.get()].get() != root, "the kernel does not know what is loaded");
         self.switches.set(self.switches.get() + 1);
         self.last_switch.set((_from, _to));
         self.roots[self.cpu.get()].set(root);
@@ -292,6 +300,10 @@ impl Hal for TestHal {
         let cpu = self.cpu.get();
         self.tlb.borrow_mut().retain(|k, _| (k.0, k.1) != (cpu, root) || k.2 < vaddr || k.2 - vaddr >= len);
     }
+    fn tlb_flush_every_root(&self) {
+        self.flushes.set(self.flushes.get() + 1);
+        self.tlb.borrow_mut().retain(|k, _| k.0 != self.cpu.get());
+    }
     fn cpu(&self) -> usize {
         self.cpu.get()
     }
@@ -302,7 +314,17 @@ impl Hal for TestHal {
     }
     fn wait_in_kernel(&self, cpu: usize) {
         self.waited.borrow_mut().push(cpu);
-        self.now.set(self.now.get() + self.shootdown_wait_ns.get());
+    }
+    fn interrupt(&self, cpu: usize) {
+        // It takes the interrupt at once, as a processor running a program
+        // does: the kernel's own answer, made on that processor.
+        self.interrupts.borrow_mut().push(cpu);
+        self.now.set(self.now.get() + self.answer_ns.get());
+        let me = self.cpu.replace(cpu);
+        // SAFETY: the kernel this HAL is part of, kept in place by the machine
+        // (`Machine::build_with_device`), whose call this is inside.
+        unsafe { &*self.kernel.get() }.interrupted();
+        self.cpu.set(me);
     }
     fn wait_left(&self, cpu: usize, request: &kernel_core::lock::Leave) {
         // The simulated processor is not running: it answers as it would
@@ -351,6 +373,10 @@ impl Hal for TestHal {
     }
     fn idle_begin(&self) {}
     fn idle(&self, until: u64, words: Option<&[kernel_core::hal::Watched]>) -> bool {
+        let others = self.in_idle.borrow_mut().take();
+        if let Some(others) = others {
+            others();
+        }
         // A watched word already changed: the watch sees it before any
         // timer (as the architecture's watch loop does). Otherwise a watch
         // over words ends with nothing (`watch_ends` of them, then halts as
@@ -521,7 +547,7 @@ impl Machine {
 pub struct Machine {
     /// Boxed: a test may keep several machines alive at once, and a
     /// kernel is too large for a test thread's stack several times over.
-    pub k: Box<Kernel<TestHal>>,
+    pub k: std::rc::Rc<Kernel<TestHal>>,
     _ram: Ram,
     pub root: Paddr,
     /// The root CapSpace.
@@ -591,11 +617,17 @@ impl Machine {
         e
     }
 
-    /// A translation some processor has cached that the address space no
-    /// longer has, or no longer so.
+    /// A translation some processor has cached that allows what the address
+    /// space does not: a page it no longer has there, or a right it took
+    /// away. (One given since may still fault, and is then looked up again.)
     pub fn stale(&self) -> Option<(usize, Paddr, u64)> {
+        let allows_more = |cached: u64, now: u64| {
+            !TestHal::pte_present(now)
+                || TestHal::pte_addr(cached) != TestHal::pte_addr(now)
+                || !TestHal::pte_meta(now).0.has(TestHal::pte_meta(cached).0)
+        };
         let tlb = self.k.hal.tlb.borrow();
-        tlb.iter().find(|((_, root, va), e)| self.leaf(root - 4096, *va) != **e).map(|(k, _)| *k)
+        tlb.iter().find(|((_, root, va), e)| allows_more(**e, self.leaf(root - 4096, *va))).map(|(k, _)| *k)
     }
 
     /// A machine with a device-memory region up to `device_top` (exposing
@@ -623,7 +655,10 @@ impl Machine {
             cpu: Cell::new(0),
             kicks: RefCell::new(Vec::new()),
             waited: RefCell::new(Vec::new()),
-            shootdown_wait_ns: Cell::new(0),
+            interrupts: RefCell::new(Vec::new()),
+            answer_ns: Cell::new(0),
+            in_idle: RefCell::new(None),
+            kernel: Cell::new(core::ptr::null()),
             resets: Cell::new(0),
             forgets: Cell::new(0),
             irq_log: RefCell::new(Vec::new()),
@@ -646,7 +681,8 @@ impl Machine {
         // SAFETY: every physical address the kernel is told about lies in
         // [RAM_BASE, RAM_BASE + len), which `base` maps onto `ram`; `ram`
         // lives as long as the kernel and is used by nothing else.
-        let k = Kernel::new(hal, unsafe { Phys::new(base) });
+        let k = std::rc::Rc::new(Kernel::new(hal, unsafe { Phys::new(base) }));
+        k.hal.kernel.set(std::rc::Rc::as_ptr(&k));
         let regions = [
             Region { base: from, len: RAM_BASE + (mib << 20) - 0x4000 - from, kind: RegionKind::Usable as u32, reserved: 0 },
             Region { base: RAM_BASE + (mib << 20) - 0x4000, len: 0x4000, kind: RegionKind::Ramdisk as u32, reserved: 0 },
@@ -687,7 +723,7 @@ impl Machine {
         k.schedule();
         k.leave();
         assert_eq!(k.current(), root);
-        Machine { k: Box::new(k), _ram: ram, root, cs, info, mib, start_args }
+        Machine { k, _ram: ram, root, cs, info, mib, start_args }
     }
 
     pub fn info(&self) -> &RootInfo {

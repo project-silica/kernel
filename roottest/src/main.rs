@@ -1751,6 +1751,32 @@ fn bench_page_fault() {
 /// The slots `bench_page_fault` makes its frames in (0: not chosen yet).
 static FAULT_SLOTS: AtomicU64 = AtomicU64::new(0);
 
+/// Unmapping a page in an address space another processor is running in:
+/// what the caller waits until that processor has forgotten it. (Few
+/// enough at once that the share of time a context may spend stopping
+/// others, `GLOBAL_BURST_NS`, does not hold them back.)
+fn bench_unmap_shared() {
+    const N: usize = 500;
+    let (_, quiet) = memory();
+    VICTIM.store(quiet as u64, SeqCst);
+    // SAFETY: just mapped read-write.
+    unsafe { core::ptr::write_volatile(quiet as *mut u64, 1) };
+    SHARED[0].store(0, SeqCst);
+    let (reader, _) = spawn_on(1, read_for_ever, 0, Cap::NONE);
+    wait_for(&SHARED[0], 1).expect("the reader runs");
+    let (frame, at) = (new(ObjectType::Frame, 12), region(4096));
+    for i in 0..N {
+        map(ASPACE, frame, at, RW).expect("map");
+        let t = rdtsc();
+        // SAFETY: nothing uses the page.
+        unsafe { unmap(frame) }.expect("unmap");
+        samples()[i] = rdtsc() - t;
+    }
+    // SAFETY: the reader is this benchmark's own, and done with.
+    unsafe { cap_delete(reader) }.expect("delete the reader");
+    report("unmap_shared", N, 1);
+}
+
 fn bench_timer() {
     let n = new(ObjectType::Notification, 0);
     // As many as every other micro-benchmark takes (spec/TESTING.md 4.1),
@@ -2077,6 +2103,7 @@ fn bench() -> ! {
         println!("BENCH ipc_scaling {}.{:02} x", eight / one, eight * 100 / one % 100);
     }
     if CPUS.load(SeqCst) >= 2 {
+        bench_unmap_shared();
         let one = bench_pairs(1, true);
         println!("BENCH ipc_cross_pairs1 {one} ops/s");
         if CPUS.load(SeqCst) >= 8 {
@@ -2468,11 +2495,12 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
             b"notify" => bench_notify,
             b"fault" => bench_page_fault,
             b"timer" => bench_timer,
+            b"unmap" => bench_unmap_shared,
             b"pairs8" => || println!("BENCH ipc_pairs8 {} ops/s", bench_pairs(8, false)),
             b"cross1" => || println!("BENCH ipc_cross_pairs1 {} ops/s", bench_pairs(1, true)),
             _ => {
                 println!(
-                    "ERROR: roottest: no benchmark of that name (null, ipc, ctx, notify, fault, timer, pairs8, cross1; sched:<seconds>)"
+                    "ERROR: roottest: no benchmark of that name (null, ipc, ctx, notify, fault, timer, unmap, pairs8, cross1; sched:<seconds>)"
                 );
                 exit(false)
             }

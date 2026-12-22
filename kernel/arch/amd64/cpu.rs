@@ -270,7 +270,7 @@ pub fn boot_guards() -> [u64; 4] {
 pub unsafe fn init_idt() {
     let stubs = &raw const trap_stubs as u64;
     for v in 0..256u64 {
-        let h = stubs + v * 16;
+        let h = if v == super::FORGET_VECTOR { &raw const forget_entry as u64 } else { stubs + v * 16 };
         // NMI, double fault and machine check each run on a stack of its
         // own (TSS IST 1 to 3): sharing one, a machine check taken while an
         // NMI's frame was still on it (or the reverse) wrote over that frame
@@ -362,6 +362,7 @@ fn pseudo(base: u64, limit: u16) -> [u16; 5] {
 
 unsafe extern "C" {
     static trap_stubs: u8;
+    static forget_entry: u8;
     static syscall_entry: u8;
     /// Leave the kernel for the thread the scheduler picks. The caller has
     /// entered the kernel (`Kernel::enter`).
@@ -689,6 +690,48 @@ trap_common:
     add rsp, 16
     iretq
 
+// Another processor asks this one to forget translations (`FORGET_VECTOR`),
+// and waits. That takes neither this processor's lock nor its scheduler, so
+// the program goes on where it was, its registers still in place: to the
+// rest of the kernel it never left user mode. (Out of the idle wait too.)
+.global forget_entry
+.align 64
+forget_entry:
+    cld
+    test byte ptr [rsp + 8], 3
+    jz 2f
+    swapgs
+2:
+    lfence
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    call {forget}
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    test byte ptr [rsp + 8], 3
+    jz 4f
+    cmp byte ptr gs:[24], 0
+    je 3f
+    verw word ptr [rip + {verw}]
+3:
+    swapgs
+4:
+    iretq
+
 // NMI, double fault and machine check (on their own stack): from user mode
 // the ordinary entry; in the kernel they may arrive where GS is still the
 // user's (between `syscall` and its `swapgs`, or after the `swapgs` on the
@@ -790,6 +833,7 @@ trap_stubs:
     lock = const core::mem::offset_of!(PerCpu, lock),
     trap_user = sym trap_user,
     trap_kernel = sym trap_kernel,
+    forget = sym super::forget,
 );
 
 /// Let NMIs in again after one taken from user mode. The processor holds

@@ -12,13 +12,20 @@
 //!   keeps its own processor's lock and adds one lock shared by all mapping
 //!   (`Kernel::structure`); a fault resolved by a pager never stops the
 //!   other processors.
+//! - *Address space.* `Map`, `Unmap` and `Protect` change one address
+//!   space's tables and its frames' slots, holding this processor's lock
+//!   and the space's (`AsHeader::lock`). Before a removed mapping's frame is
+//!   let go of, every processor running in the space has dropped what it
+//!   cached: asked, interrupted and waited for ([`crate::lock::Shoot`],
+//!   `Kernel::shoot_down`), without its lock. Processors running anything
+//!   else are not disturbed.
 //! - *Pair.* A message between threads of two processors, or through a
 //!   queue the other one owns, takes the other processor's lock as well
 //!   (in index order) and then checks that everything the operation will
 //!   touch belongs to one of the two. Pairs of processors talking to each
 //!   other do not wait for the rest of the machine.
 //! - *Global.* An operation that changes anything else (capability slots,
-//!   mappings being removed, threads or queues of more than two processors) first takes every
+//!   threads or queues of more than two processors) first takes every
 //!   processor's lock, in index order, having let go of its own. Holding
 //!   them all it is the only code in the kernel, so nothing it changes can
 //!   be in use; before it reuses memory it brings every processor that
@@ -41,7 +48,7 @@
 
 use crate::hal::Hal;
 use crate::kernel::Kernel;
-pub use crate::lock::{Lock, Word};
+pub use crate::lock::{Lock, Shoot, Word};
 use crate::mem::Paddr;
 use core::cell::Cell;
 
@@ -193,8 +200,10 @@ pub struct Cpu {
     pub(crate) cur: Cell<Paddr>,
     /// The thread whose registers and extended state are loaded.
     pub(crate) loaded: Cell<Paddr>,
-    /// The address-space root that is loaded.
-    pub(crate) loaded_root: Cell<Paddr>,
+    /// The address-space root that is loaded: stored before the root is
+    /// loaded, and read by other processors without this one's lock
+    /// (`Kernel::shoot_down`).
+    pub(crate) loaded_root: Word,
     /// `FLAG_ISOLATED` while the last address space it ran is isolated
     /// against speculation (`ASPACE_ISOLATED`), else 0. Kept when the root
     /// is forgotten (`forget_root`): the next switch, whatever it loads,
@@ -276,11 +285,8 @@ pub struct Cpu {
     pub(crate) shoot: Cell<Paddr>,
     pub(crate) shoot_lo: Cell<u64>,
     pub(crate) shoot_hi: Cell<u64>,
-    /// Selective TLB flush target queued for this processor by a remote
-    /// shootdown (`flush_hi == u64::MAX`: full flush + root reload).
-    pub(crate) flush_root: Cell<Paddr>,
-    pub(crate) flush_lo: Cell<u64>,
-    pub(crate) flush_hi: Cell<u64>,
+    /// Translations other processors ask this one to forget.
+    pub(crate) asked: Shoot,
     /// A capability to an address space went in this global entry: every
     /// other processor looks again at what it should have loaded, told
     /// once when the entry lets go of every lock.
@@ -334,7 +340,7 @@ impl Cpu {
             lock: Lock::new(),
             cur: Cell::new(0),
             loaded: Cell::new(0),
-            loaded_root: Cell::new(0),
+            loaded_root: Word::new(),
             isolated: Cell::new(0),
             fq_first: Cell::new(0),
             fq_last: Cell::new(0),
@@ -368,9 +374,7 @@ impl Cpu {
             shoot: Cell::new(0),
             shoot_lo: Cell::new(0),
             shoot_hi: Cell::new(0),
-            flush_root: Cell::new(0),
-            flush_lo: Cell::new(0),
-            flush_hi: Cell::new(0),
+            asked: Shoot::new(),
             reload: Cell::new(false),
             stealable: Cell::new(0),
             idle: core::sync::atomic::AtomicBool::new(false),
@@ -388,7 +392,7 @@ impl Cpu {
     }
 
     /// It no longer has a root loaded that it may keep using (the root was
-    /// destroyed, or its translations flushed): the next switch loads one.
+    /// destroyed): the next switch loads one.
     /// Whether the last one was isolated is kept (`isolated`).
     pub(crate) fn forget_root(&self) {
         self.loaded_root.set(0);
@@ -503,6 +507,45 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
+    /// Forget the translations other processors ask this one to, if any
+    /// ([`Shoot`]). It touches nothing but the hardware's cache of them, so
+    /// it needs no lock.
+    #[inline(always)]
+    pub(crate) fn answer_shoot(&self, me: &Cpu) {
+        if me.asked.pending() {
+            self.answer_shoot_slow(me);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn answer_shoot_slow(&self, me: &Cpu) {
+        if let Some(shot) = me.asked.take() {
+            if shot.root == 0 {
+                self.hal.tlb_flush_every_root();
+            } else {
+                self.hal.tlb_flush(shot.root, shot.lo, shot.hi - shot.lo);
+            }
+            me.asked.answer(shot);
+        }
+    }
+
+    /// The interrupt another processor sends when it asks this one something
+    /// ([`Hal::kick`], [`Hal::interrupt`]) arrived: what needs no lock is
+    /// answered here, also out of the idle wait, which holds none.
+    pub fn interrupted(&self) {
+        self.answer_shoot(self.me());
+    }
+
+    /// This processor idles no longer: said first, then what it was asked
+    /// to forget meanwhile, for which nobody interrupted it or waited, is
+    /// forgotten before it runs any user code. The mailbox's lock orders the
+    /// two, so it is always taken here (`tests/loom_models.rs`).
+    pub(crate) fn idle_over(&self, me: &Cpu) {
+        me.idle.store(false, core::sync::atomic::Ordering::Relaxed);
+        self.answer_shoot_slow(me);
+    }
+
     /// Flush live hardware state (FPU/SIMD, `FS_BASE`/`GS_BASE`, `FPCTL`) of
     /// thread `t` if it is still `loaded` on processor `cpu_idx`, then clear
     /// `loaded`. Caller holds `cpu_idx`'s lock.
@@ -526,7 +569,8 @@ impl<H: Hal> Kernel<H> {
     /// One turn of this processor's wait for lock `l` (its own, entering
     /// the kernel, or another's, taking more locks than its own:
     /// [`crate::lock::go_global`], [`crate::lock::go_pair`]): answer what
-    /// other processors ask of it ([`Kernel::answer_leave`]), and once the
+    /// other processors ask of it ([`Kernel::answer_leave`],
+    /// [`Kernel::answer_shoot`]), and once the
     /// lock has not been seen free for [`STALL_NS`] stop the machine,
     /// naming the processor whose lock it is (`began`: the lock was just
     /// found held, [`Lock::lock_while`]).
@@ -540,6 +584,7 @@ impl<H: Hal> Kernel<H> {
     #[inline(always)]
     pub(crate) fn lock_wait_turn(&self, me: &Cpu, l: &Lock, began: bool) {
         self.answer_leave(me);
+        self.answer_shoot(me);
         // Only this processor writes it: no locked instruction.
         me.spins.store(me.spins.load(core::sync::atomic::Ordering::Relaxed).wrapping_add(1), core::sync::atomic::Ordering::Relaxed);
         let now = self.hal.now();
@@ -591,16 +636,9 @@ impl<H: Hal> Kernel<H> {
 
     fn catch_up(&self, me: &Cpu) {
         if me.flush.replace(false) {
-            let root = me.flush_root.replace(0);
-            let lo = me.flush_lo.replace(0);
-            let hi = me.flush_hi.replace(0);
-            if hi != u64::MAX && hi > lo && root != 0 && me.loaded_root.get() == root {
-                self.hal.tlb_flush(root, lo, hi - lo);
-            } else {
-                self.hal.tlb_reset();
-                me.forget_root();
-                me.dirty.set(true);
-            }
+            self.hal.tlb_reset();
+            me.forget_root();
+            me.dirty.set(true);
         }
     }
 
@@ -784,10 +822,30 @@ impl<H: Hal> Kernel<H> {
         if s == 0 || !self.others().any(|(_, c)| c.cur.get() != 0 || c.dispatch_pending()) {
             return;
         }
+        self.spend(me, s);
+    }
+
+    /// The time since [`Kernel::throttled`] let the entry through comes out
+    /// of the share of context `s`.
+    fn spend(&self, me: &Cpu, s: Paddr) {
         let held = self.hal.now().saturating_sub(me.global_from.get());
         let cost = held.min(i64::MAX as u64) as i64;
         let sc = self.sched(s);
         sc.global_budget.set(sc.global_budget.get().saturating_sub(cost));
+    }
+
+    /// The current thread's call interrupted processors running in the
+    /// address space it changed and waited for them: they lost that time to
+    /// it, so it pays as for holding their locks ([`Kernel::spent_global`]),
+    /// from the first interrupt (`Cpu::global_from`) to the last answer.
+    pub(crate) fn spent_asking(&self, me: &Cpu) {
+        self.spend(me, self.thread(me.cur.get()).sc.get());
+    }
+
+    /// Whether thread `t`'s context has spent more than its share: its next
+    /// such call waits ([`Kernel::throttled`]).
+    pub(crate) fn owes_share(&self, t: Paddr) -> bool {
+        self.sched(self.thread(t).sc.get()).global_budget.get() < 0
     }
 
     /// How many times a kernel entry has taken every lock (a statistic
