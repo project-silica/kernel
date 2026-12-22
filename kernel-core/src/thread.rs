@@ -930,7 +930,7 @@ impl<H: Hal> Kernel<H> {
         // The devices interrupt again, and what they wrote meanwhile is
         // delivered (`watch.rs`).
         self.end_watches();
-        if halted || me.fq_first.get() != 0 || me.dl_first.get() != 0 || me.direct.get() != 0 || self.hal.now() >= until {
+        if halted || me.dispatch_pending() || self.hal.now() >= until {
             me.idle.store(false, core::sync::atomic::Ordering::Relaxed);
             return;
         }

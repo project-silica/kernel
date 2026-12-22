@@ -1706,6 +1706,7 @@ extern "C" fn kmain(info: u64) -> ! {
     }
     // The other processors, started and counted (those that arrived)
     // before the root task is told how many there are.
+    let launch_start = h.now();
     let cpus = if cpus > 1 { smp::launch(cpus) } else { 1 };
     k.set_cpu_count(cpus);
     // Compute sanitized lowest-common-denominator AArch64 ISA feature block
@@ -1723,6 +1724,8 @@ extern "C" fn kmain(info: u64) -> ! {
         let p = smp::wait_online(i);
         cpu_features = kernel_core::arm::intersect_id_regs(cpu_features, p.id_regs.each_ref().map(|reg| reg.load(Ordering::Relaxed)));
     }
+    let launch_us = h.now().saturating_sub(launch_start) / 1000;
+    let _ = write!(Out, "kernel: boot: {cpus} processors started in {launch_us} us\r\n");
     #[cfg(feature = "harness")]
     harness::ALL_ONLINE.store(true, Ordering::Release);
     PAUTH_SEED[0].store(u64::from_le_bytes(bi.entropy[0..8].try_into().unwrap()), Ordering::Relaxed);

@@ -1869,12 +1869,16 @@ fn bench_pairs(pairs: usize, cross: bool) -> u64 {
 /// The flood's state: 0 waiting, 1 running, 2 stopping.
 #[cfg(target_arch = "x86_64")]
 static FLOOD: AtomicU64 = AtomicU64::new(0);
-/// Operations each flooding thread made.
+/// Keep each worker's progress on its own cache line. A worker may
+/// exhaust its global share partway through a group of five calls.
 #[cfg(target_arch = "x86_64")]
-static FLOODED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-/// Where each flooding thread maps its frame.
+#[repr(align(64))]
+struct FloodWorker {
+    at: AtomicU64,
+    completed: AtomicU64,
+}
 #[cfg(target_arch = "x86_64")]
-static FLOOD_AT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static FLOODERS: [FloodWorker; 8] = [const { FloodWorker { at: AtomicU64::new(0), completed: AtomicU64::new(0) } }; 8];
 /// The measured pairs: 0 waiting, 1 measuring, 2 stopping.
 #[cfg(target_arch = "x86_64")]
 static LAT_GO: AtomicU64 = AtomicU64::new(0);
@@ -1896,21 +1900,28 @@ static LAT_SLOW: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 extern "C" fn flood_thread(arg: u64) -> ! {
     let (i, base) = ((arg & 0xFF) as usize, (arg >> 8) & 0xFF_FFFF);
     let (src, dst, frame) = (Cap(base - 1), base, Cap(base + 1));
-    let at = FLOOD_AT[i].load(SeqCst) as usize;
+    let worker = &FLOODERS[i];
+    let at = worker.at.load(SeqCst) as usize;
     while FLOOD.load(SeqCst) == 0 {
         core::hint::spin_loop();
     }
     let mut n = 0u64;
+    let mut record = |ok: bool| {
+        if !ok {
+            worker.completed.store(u64::MAX, SeqCst);
+            finish(arg)
+        }
+        n += 1;
+        worker.completed.store(n, core::sync::atomic::Ordering::Release);
+    };
     while FLOOD.load(SeqCst) == 1 {
-        let _ = cap_derive(SPACE, dst, src, Rights::WRITE, 0);
+        record(cap_derive(SPACE, dst, src, Rights::WRITE, 0).is_ok());
         // SAFETY: a copy this thread just made, used by nothing.
-        let _ = unsafe { cap_delete(Cap(dst)) };
-        let _ = inspect_slot(SPACE, src.0);
-        let _ = map(ASPACE, frame, at, RW);
+        record(unsafe { cap_delete(Cap(dst)) }.is_ok());
+        record(matches!(inspect_slot(SPACE, src.0), Ok(Some(_))));
+        record(map(ASPACE, frame, at, RW).is_ok());
         // SAFETY: this thread's own frame, which nothing reads.
-        let _ = unsafe { unmap(frame) };
-        n += 5;
-        FLOODED[i].store(n, SeqCst);
+        record(unsafe { unmap(frame) }.is_ok());
     }
     finish(arg)
 }
@@ -1925,15 +1936,21 @@ extern "C" fn lat_client(arg: u64) -> ! {
     let (mut n, mut worst, mut slow) = (0u64, 0u64, 0u64);
     while LAT_GO.load(SeqCst) == 1 {
         let t = CLOCK.now();
-        let _ = call(ep, MsgInfo::new(1, 4), [n, 2, 3, 4]);
+        let words = [n, 2, 3, 4];
+        if call(ep, MsgInfo::new(1, 4), words).map(|m| m.words) != Ok(words) {
+            LAT_COUNT[pair].store(0, SeqCst);
+            finish(arg)
+        }
         let took = CLOCK.now() - t;
         worst = worst.max(took);
         slow += (took > 50_000) as u64;
         n += 1;
     }
-    LAT_COUNT[pair].store(n, SeqCst);
     LAT_WORST[pair].store(worst, SeqCst);
     LAT_SLOW[pair].store(slow, SeqCst);
+    // Publish the count last. The observer may delete this thread as
+    // soon as it sees the completion.
+    LAT_COUNT[pair].store(n, SeqCst);
     finish(arg)
 }
 
@@ -1941,7 +1958,7 @@ extern "C" fn lat_client(arg: u64) -> ! {
 /// of a pair with its client on `client` and its server on `server`, over
 /// 300 ms.
 #[cfg(target_arch = "x86_64")]
-fn timed_pair(client: usize, server: usize) -> (u64, u64, u64) {
+fn timed_pair(client: usize, server: usize) -> core::result::Result<(u64, u64, u64), &'static str> {
     LAT_GO.store(0, SeqCst);
     LAT_COUNT[0].store(u64::MAX, SeqCst);
     let ep = new(ObjectType::Endpoint, 0);
@@ -1964,7 +1981,10 @@ fn timed_pair(client: usize, server: usize) -> (u64, u64, u64) {
         let _ = unsafe { cap_delete(t) };
     }
     let n = LAT_COUNT[0].load(SeqCst);
-    ((n as u128 * 1_000_000_000 / took as u128) as u64, LAT_WORST[0].load(SeqCst), LAT_SLOW[0].load(SeqCst))
+    if n == u64::MAX || n == 0 || took == 0 {
+        return Err("the timed client did not report a complete set of valid replies");
+    }
+    Ok(((n as u128 * 1_000_000_000 / took as u128) as u64, LAT_WORST[0].load(SeqCst), LAT_SLOW[0].load(SeqCst)))
 }
 
 /// A hostile program on processors of its own floods the kernel with what
@@ -1980,42 +2000,50 @@ fn t_smp_global_flood() -> T {
     need_cpus(2)?;
     let cpus = CPUS.load(SeqCst) as usize;
     let (client, server, flooders): (usize, usize, &[usize]) = if cpus >= 8 { (1, 2, &[3, 4, 5, 6, 7]) } else { (0, 0, &[1]) };
-    let (rate0, worst0, slow0) = timed_pair(client, server);
+    let (rate0, worst0, slow0) = timed_pair(client, server)?;
     FLOOD.store(0, SeqCst);
     let mut threads = [Cap::NONE; 8];
     for (i, &cpu) in flooders.iter().enumerate() {
-        FLOODED[i].store(0, SeqCst);
+        FLOODERS[i].completed.store(0, SeqCst);
         let src = new(ObjectType::Endpoint, 0);
         let dst = slot();
         let frame = new(ObjectType::Frame, 12);
         if src.0 + 1 != dst || dst + 1 != frame.0 {
             return Err("the flood's slots are not consecutive");
         }
-        FLOOD_AT[i].store(region(4096) as u64, SeqCst);
+        FLOODERS[i].at.store(region(4096) as u64, SeqCst);
         threads[i] = spawn_on(cpu, flood_thread, i as u64 | dst << 8, Cap::NONE).0;
     }
     sleep_ms(20);
     let start = CLOCK.now();
     FLOOD.store(1, SeqCst);
-    let (rate1, worst1, slow1) = timed_pair(client, server);
+    let loaded = timed_pair(client, server);
     let took = CLOCK.now() - start;
     FLOOD.store(2, SeqCst);
+    let counts = FLOODERS.each_ref().map(|w| w.completed.load(SeqCst));
+    let counts = &counts[..flooders.len()];
     sleep_ms(20);
-    let ops: u64 = (0..flooders.len()).map(|i| FLOODED[i].load(SeqCst)).sum();
     for t in &threads[..flooders.len()] {
         // SAFETY: the test's own threads, finished or blocked.
         let _ = unsafe { cap_delete(*t) };
     }
+    let (rate1, worst1, slow1) = loaded?;
+    if counts.contains(&u64::MAX) {
+        return Err("a flooding thread failed a kernel operation");
+    }
+    let ops: u64 = counts.iter().sum();
+    let active = counts.iter().filter(|&&n| n != 0).count();
+    println!("smp_global_flood operations by worker: {counts:?}");
     println!(
         "smp_global_flood: {cpus} processors: alone {rate0} round trips/s, slowest {} us, {slow0} over 50 us; beside {} flooding threads ({} lock-taking operations/s): {rate1}/s ({}%), slowest {} us, {slow1} over 50 us",
         worst0 / 1000,
-        flooders.len(),
+        active,
         ops as u128 * 1_000_000_000 / took as u128,
         rate1 * 100 / rate0.max(1),
         worst1 / 1000
     );
-    if ops == 0 {
-        return Err("the flood made no operation");
+    if active != flooders.len() {
+        return Err("a flooding thread made no operation");
     }
     // Each processor may hold every lock a tenth of the machine's time
     // divided among the processors, after a burst of 5 ms (`GLOBAL_SHARE`):
@@ -2025,6 +2053,14 @@ fn t_smp_global_flood() -> T {
         return Err("a program flooding the kernel with what takes every lock took more than 30% of other processors' round trips");
     }
     Ok(())
+}
+
+/// Never substitute the same-processor test for a cross-processor run
+/// when a secondary fails to start.
+#[cfg(target_arch = "x86_64")]
+fn t_smp_global_flood8() -> T {
+    need_cpus(8)?;
+    t_smp_global_flood()
 }
 
 fn bench() -> ! {
@@ -2378,7 +2414,7 @@ const TESTS: &[(&str, fn() -> T)] = &[
     #[cfg(target_arch = "x86_64")]
     ("smp_global_flood", t_smp_global_flood),
     #[cfg(target_arch = "x86_64")]
-    ("smp_global_flood8", t_smp_global_flood),
+    ("smp_global_flood8", t_smp_global_flood8),
 ];
 
 /// Program entry, called by libsys's `_start`.
