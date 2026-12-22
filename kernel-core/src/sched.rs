@@ -903,7 +903,7 @@ impl<H: Hal> Kernel<H> {
                     // Re-check local queues after potentially dropping our lock in go_pair.
                     let cur = me.cur.get();
                     let cur_runnable = cur != 0 && self.thread(cur).state.get() == RUNNABLE;
-                    if cur_runnable || me.dl_first.get() != 0 || me.fq_first.get() != 0 || me.direct.get() != 0 {
+                    if cur_runnable || me.dispatch_pending() {
                         self.leave_pair();
                         return 0;
                     }

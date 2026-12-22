@@ -321,6 +321,14 @@ impl Held {
 }
 
 impl Cpu {
+    /// Work waiting for this processor's next scheduling decision.
+    /// Read with this processor's lock held. A future timer alone does
+    /// not make a thread runnable.
+    #[inline(always)]
+    pub(crate) fn dispatch_pending(&self) -> bool {
+        self.fq_first.get() != 0 || self.dl_first.get() != 0 || self.direct.get() != 0
+    }
+
     pub(crate) const fn new() -> Cpu {
         Cpu {
             lock: Lock::new(),
@@ -766,13 +774,14 @@ impl<H: Hal> Kernel<H> {
     /// pager alone, mapping and unmapping on every fault). Not scaled by
     /// how many had work: a pair of programs calling each other across two
     /// processors has one running at a time, and every call of the pair
-    /// waits out the whole of it. Read holding every lock: what each
-    /// processor runs is a fact, not an estimate.
+    /// waits out the whole of it. Between a cross-processor wakeup and
+    /// dispatch, the receiver can still be idle with work queued. Its
+    /// lock is needed to dispatch that work, too.
     #[inline(always)]
     pub(crate) fn spent_global(&self, me: &Cpu, t: Paddr) {
         let s = self.thread(t).sc.get();
         // (A call may have taken the caller's own context away.)
-        if s == 0 || !self.others().any(|(_, c)| c.cur.get() != 0) {
+        if s == 0 || !self.others().any(|(_, c)| c.cur.get() != 0 || c.dispatch_pending()) {
             return;
         }
         let held = self.hal.now().saturating_sub(me.global_from.get());

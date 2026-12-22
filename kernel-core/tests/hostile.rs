@@ -945,6 +945,81 @@ fn a_flood_beside_idle_processors_pays_the_whole_time_it_holds_every_lock() {
     );
 }
 
+/// A processor that just received work has no current thread until the
+/// scheduler runs. Taking its lock delays that first dispatch just as
+/// surely as it delays a running thread. Exercise both run queues.
+fn check_flood_before_dispatch(policy: u64, sleeping: bool) {
+    use kernel_core::smp::GLOBAL_BURST_NS;
+    use kernel_core::thread::THROTTLED;
+    use silica_abi::{SCHED_DEFAULT_WEIGHT, SCHED_FAIR};
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Endpoint, 0, FREE, 1);
+    m.retype(ut, T::SchedContext, 0, FREE + 2, 2);
+    let (budget, period) = if policy == SCHED_FAIR { (SCHED_DEFAULT_WEIGHT, 0) } else { (1_000_000, 10_000_000) };
+    m.ok(S::SchedConfigure, [FREE + 2, policy, budget, period, 1, SLOT_SCHED]);
+    m.ok(S::SchedConfigure, [FREE + 3, SCHED_FAIR, SCHED_DEFAULT_WEIGHT, 0, 0, SLOT_SCHED]);
+    let remote = m.spawn(ut, FREE + 4);
+    m.ok(S::ThreadControl, [FREE + 4, 2, FREE + 2, 0, 0, 0]);
+    if sleeping {
+        // Give the scheduler another thread so it need not idle through
+        // the timer in this simulation. Move it away after the receive.
+        // Moving the waited-on capability would wake the receiver.
+        m.retype(ut, T::Endpoint, 0, FREE + 7, 1);
+        let spare = m.spawn(ut, FREE + 6);
+        m.move_to(FREE + 6, 1);
+        m.settle(1);
+        assert!(m.sys_as(remote, S::Recv, [FREE + 7, 1_000_000_000, 0, 0, 0, 0]).blocked);
+        assert_eq!(m.k.current(), spare);
+        m.on(0);
+        m.move_to(FREE + 6, 0);
+    }
+    // Keep the root runnable beside the caller. Otherwise the simulated
+    // processor idles straight through the end of a throttle interval.
+    let caller = m.spawn(ut, FREE + 5);
+    m.ok(S::ThreadControl, [FREE + 5, 2, FREE + 3, 0, 0, 0]);
+    m.on(1);
+    assert_eq!(m.k.current(), 0);
+    assert!(m.k.can_run());
+    assert_eq!(m.k.thread_view(remote).state == RUNNABLE, !sleeping);
+    m.k.check_timers().unwrap();
+    m.on(0);
+    m.k.hal.now_step.set(GLOBAL_BURST_NS / 8 + 1);
+    // Processor 1 has not yet handled the wakeup. Run at least two
+    // bursts of global work if the caller is never charged for it.
+    for i in 0..16 {
+        let r = m.sys_as(caller, S::CapMove, [SLOT_CAPSPACE, FREE + 1 - i % 2, FREE + i % 2, 0, 0, 0]);
+        if r.blocked {
+            break;
+        }
+        assert_eq!(r.status, 0);
+    }
+    m.k.hal.now_step.set(0);
+    if sleeping {
+        assert_eq!(m.k.thread_view(caller).state, RUNNABLE, "a future timer alone cost global share");
+    } else {
+        assert_eq!(m.k.thread_view(caller).state, THROTTLED, "global calls went uncharged while remote work was queued");
+    }
+    m.settle(1);
+    assert_eq!(m.k.current(), remote);
+    m.k.check_runqueues().unwrap();
+}
+
+#[test]
+fn a_flood_pays_for_delay_before_fair_dispatch() {
+    check_flood_before_dispatch(silica_abi::SCHED_FAIR, false);
+}
+
+#[test]
+fn a_flood_pays_for_delay_before_deadline_dispatch() {
+    check_flood_before_dispatch(silica_abi::SCHED_DEADLINE, false);
+}
+
+#[test]
+fn a_future_timer_alone_does_not_cost_global_share() {
+    check_flood_before_dispatch(silica_abi::SCHED_FAIR, true);
+}
+
 /// A caller unmaps a frame while another processor runs in the same
 /// address space. Only the wait for that processor advances the clock.
 /// All processor locks are still held during that wait.

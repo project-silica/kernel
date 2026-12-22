@@ -1862,10 +1862,6 @@ impl<H: Hal> Kernel<H> {
     pub fn can_run(&self) -> bool {
         let me = self.me();
         let c = me.cur.get();
-        (c != 0 && self.thread(c).state.get() == RUNNABLE)
-            || me.fq_first.get() != 0
-            || me.dl_first.get() != 0
-            || me.direct.get() != 0
-            || me.timers.get() != 0
+        (c != 0 && self.thread(c).state.get() == RUNNABLE) || me.dispatch_pending() || me.timers.get() != 0
     }
 }
