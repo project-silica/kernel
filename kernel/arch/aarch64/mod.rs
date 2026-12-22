@@ -1367,8 +1367,23 @@ impl Hal for Arm {
 // ---- entry from user mode ----------------------------------------------------
 
 /// An exception from EL0: `kind` 0 synchronous (SVC or a fault), 1 interrupt.
-extern "C" fn user_trap(kind: u64) {
+/// It does not return: it schedules and goes to `restore_user` itself, as
+/// amd64's entries do, and keeps no register for a caller it never goes
+/// back to.
+extern "C" fn user_trap(kind: u64) -> ! {
     let k = kernel();
+    handle_trap(k, kind);
+    k.schedule();
+    percpu().mode.leave_to_user();
+    k.leave();
+    // SAFETY: `restore_user` loads the scheduled thread's frame and returns
+    // to user mode; it takes nothing from this stack, and puts the stack
+    // pointer back to its top for the next entry.
+    unsafe { asm!("b {r}", r = sym cpu::restore_user, options(noreturn)) }
+}
+
+#[inline(always)]
+fn handle_trap(k: &'static Kernel<Arm>, kind: u64) {
     // The entry stub has saved the frame and marked whether a system call
     // saved it (REG_BY_SVC).
     percpu().mode.enter_kernel();
@@ -1522,6 +1537,8 @@ extern "C" fn irq_idle() {
     irq(false);
 }
 
+/// The way out of the kernel for a processor that was not entered from user
+/// mode (`exit_to_user`).
 extern "C" fn schedule_rust() {
     let k = kernel();
     k.schedule();
