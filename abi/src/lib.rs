@@ -227,7 +227,10 @@ pub enum Syscall {
     /// of the processor, which the context takes among the other fair
     /// contexts there in proportion to its weight and divides equally among
     /// the threads bound to it, so a program's threads take one share
-    /// however many it makes. [`SCHED_DEADLINE`]: `a2` budget and `a3`
+    /// however many it makes. With [`SCHED_CPU_MASK`] in `a4`, one share of
+    /// each processor in the mask, which the threads there divide; one with
+    /// nothing to run takes a thread that waits on another. `BadArg` when
+    /// the context was made for fewer ([`sched_bits`]). [`SCHED_DEADLINE`]: `a2` budget and `a3`
     /// period in nanoseconds: bound threads run before any fair work,
     /// earliest deadline first, for `a2` of every `a3`, and are held back
     /// once it is spent until the next period. `Overload` when the
@@ -500,7 +503,9 @@ pub enum ObjectType {
 impl ObjectType {
     /// Log2 of the bytes one object requires for a Retype with this size
     /// argument. CapSpace sizes count slots. Other variable-size objects
-    /// count bytes. Fixed-size objects ignore the size argument.
+    /// count bytes; a SchedContext is time on one processor with 0, or on as
+    /// many as [`sched_bits`] gave the size for. Fixed-size objects ignore
+    /// the size argument.
     pub fn storage_bits(self, bits: u64) -> Result<u8, Error> {
         match self {
             Self::Untyped if (SLOT_BITS as u64..=UNTYPED_MAX_BITS as u64).contains(&bits) => Ok(bits as u8),
@@ -509,7 +514,8 @@ impl ObjectType {
             Self::AddressSpace if (ASPACE_MIN_BITS as u64..=30).contains(&(bits & !(ASPACE_IO | ASPACE_ISOLATED))) => Ok(bits as u8),
             Self::Thread => Ok(THREAD_BITS),
             Self::Endpoint | Self::Notification => Ok(ENDPOINT_BITS),
-            Self::SchedContext => Ok(SCHED_BITS),
+            Self::SchedContext if bits == 0 => Ok(SCHED_BITS),
+            Self::SchedContext if (SCHED_BITS as u64..=SCHED_MAX_BITS as u64).contains(&bits) => Ok(bits as u8),
             Self::Vcpu => Err(Error::Unsupported),
             _ => Err(Error::BadArg),
         }
@@ -547,8 +553,25 @@ pub const SLOT_BITS: u8 = 6;
 pub const THREAD_BITS: u8 = 12;
 /// Size of an Endpoint or Notification in bits.
 pub const ENDPOINT_BITS: u8 = 6;
-/// Size in bits of a SchedContext object.
+/// Size in bits of a SchedContext object that is time on one processor
+/// (made with this or 0).
 pub const SCHED_BITS: u8 = 8;
+/// Size in bits of the largest SchedContext, which has room for a share of
+/// each processor [`SCHED_CPU_MASK`] can name.
+pub const SCHED_MAX_BITS: u8 = 13;
+/// What to make a SchedContext with (`Retype`) for it to be time on any of
+/// the first `cpus` processors (of those the mask can name): it holds a share
+/// of each, 128 bytes, and 128 bytes of its own.
+pub const fn sched_bits(cpus: usize) -> u8 {
+    let cpus = if cpus > 63 {
+        63
+    } else if cpus == 0 {
+        1
+    } else {
+        cpus
+    };
+    ((cpus + 1) * 128).next_power_of_two().trailing_zeros() as u8
+}
 /// `SchedConfigure` class: one weighted fair share of a processor.
 pub const SCHED_FAIR: u64 = 0;
 /// `SchedConfigure` class: a deadline reservation.

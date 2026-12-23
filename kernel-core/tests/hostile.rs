@@ -2546,7 +2546,7 @@ fn wave2_multi_cpu_work_stealing_balances_idle_cpu() {
     const SCHED_CPU_MASK: u64 = 1u64 << 63;
     let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
-    m.retype(ut, T::SchedContext, 0, FREE, 1);
+    m.retype(ut, T::SchedContext, silica_abi::sched_bits(2) as u64, FREE, 1);
     m.ok(S::SchedConfigure, [FREE, silica_abi::SCHED_FAIR, 100, 0, SCHED_CPU_MASK | 0b11, SLOT_SCHED]);
     let t1 = m.spawn(ut, FREE + 1);
     let t2 = m.spawn(ut, FREE + 2);
@@ -2586,6 +2586,36 @@ fn an_unmap_takes_what_lies_right_behind_a_large_frame() {
     assert_eq!(m.leaf(space, LARGE), 0);
 }
 
+/// A scheduling context names no more processors than its maker paid for a
+/// share of: with its last share it ends where its memory does, and another
+/// object begins.
+#[test]
+fn a_context_names_no_processor_it_has_no_room_for() {
+    use silica_abi::{SCHED_CPU_MASK, SCHED_FAIR, SCHED_MAX_BITS, sched_bits};
+    let m = Machine::with_cpus(HOSTILE_MIB, 4);
+    let (ut, _) = m.big_untyped();
+    let named = |slot: u64, mask: u64| m.sys(S::SchedConfigure, [slot, SCHED_FAIR, 100, 0, SCHED_CPU_MASK | mask, SLOT_SCHED]);
+    m.retype(ut, T::SchedContext, 0, FREE, 1);
+    m.retype(ut, T::SchedContext, sched_bits(3) as u64, FREE + 1, 1);
+    m.retype(ut, T::SchedContext, sched_bits(4) as u64, FREE + 2, 1);
+    let refused = |slot: u64, mask: u64| assert_eq!(named(slot, mask).status, Error::BadArg as u64, "{slot} {mask:#b}");
+    refused(FREE, 0b11);
+    refused(FREE, 0);
+    refused(FREE + 1, 0b1001);
+    refused(FREE + 1, 0);
+    // One processor needs no room of its own for it, wherever it is.
+    for (slot, mask) in [(FREE, 0b1000), (FREE + 1, 0b111), (FREE + 2, 0b1111), (FREE + 2, 0)] {
+        assert_eq!(named(slot, mask).status, 0, "{slot} {mask:#b}");
+    }
+    for cpus in 1..=63 {
+        assert!(128 * (cpus as u64 + 1) <= 1 << sched_bits(cpus), "{cpus} processors");
+    }
+    assert_eq!(sched_bits(63), SCHED_MAX_BITS);
+    for bits in [1, 7, SCHED_MAX_BITS as u64 + 1, 1 << 32 | 8] {
+        assert_eq!(m.err(S::Retype, [ut, T::SchedContext as u64, bits, SLOT_CAPSPACE, FREE + 3, 1]), Error::BadArg);
+    }
+}
+
 /// A thread given its time first and its address space second may run on
 /// every processor of that time, not only the one it is on when it gets the
 /// space: once an idle processor has taken it, an unmap by the processor it
@@ -2596,7 +2626,7 @@ fn an_unmap_reaches_a_thread_stolen_with_the_address_space_it_got_last() {
     const AT: u64 = 0x3000_0000;
     let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
-    m.retype(ut, T::SchedContext, 0, FREE, 1);
+    m.retype(ut, T::SchedContext, silica_abi::sched_bits(2) as u64, FREE, 1);
     m.ok(S::SchedConfigure, [FREE, silica_abi::SCHED_FAIR, 100, 0, SCHED_CPU_MASK | 0b11, SLOT_SCHED]);
     m.retype(ut, T::AddressSpace, 16, FREE + 1, 1);
     m.retype(ut, T::Frame, 12, FREE + 2, 1);

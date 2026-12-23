@@ -369,3 +369,155 @@ fn thread_control_pi_donate_preempts_medium_and_clears_on_destroy() {
     let _ = run(&m, until3);
     m.k.check_runqueues().unwrap();
 }
+
+/// Several processors and threads that each run for a while, then sleep.
+struct Busy<'a> {
+    m: &'a Machine,
+    cpus: usize,
+    /// By thread: how long it runs before it sleeps (`u64::MAX`: never), and
+    /// how long it sleeps.
+    does: HashMap<u64, (u64, u64)>,
+    /// What each thread ran in all, and since it last slept.
+    ran: HashMap<u64, (u64, u64)>,
+    /// When a sleeping thread asked to wake, and the latest any ran after it.
+    wakes: HashMap<u64, u64>,
+    late: HashMap<u64, u64>,
+    /// A notification nobody signals.
+    never: u64,
+}
+
+impl Busy<'_> {
+    /// Every processor asked to look at its queues does.
+    fn kicked(&self) {
+        while let Some((cpu, _)) = self.m.k.hal.kicks.borrow_mut().pop() {
+            // One with nothing to run is woken by `run`, which knows of one.
+            if cpu < self.cpus && self.current(cpu) != 0 {
+                self.m.settle(cpu);
+            }
+        }
+    }
+
+    fn current(&self, cpu: usize) -> u64 {
+        self.m.on(cpu);
+        self.m.k.current()
+    }
+
+    /// Run until `until`. Every processor must have a thread that never sleeps.
+    fn run(&mut self, until: u64) {
+        let hal = &self.m.k.hal;
+        while hal.now.get() < until {
+            let now = hal.now.get();
+            let mut next = until;
+            for cpu in 0..self.cpus {
+                let t = self.current(cpu);
+                if hal.armed[cpu].get() {
+                    next = next.min(hal.timers[cpu].get());
+                }
+                if let Some(&(burst, _)) = self.does.get(&t)
+                    && burst != u64::MAX
+                {
+                    next = next.min(now + burst - self.ran.get(&t).map_or(0, |r| r.1));
+                }
+            }
+            let next = next.max(now + 1);
+            for cpu in 0..self.cpus {
+                let ran = self.ran.entry(self.current(cpu)).or_default();
+                *ran = (ran.0 + next - now, ran.1 + next - now);
+            }
+            hal.now.set(next);
+            for cpu in 0..self.cpus {
+                let t = self.current(cpu);
+                if hal.armed[cpu].get() && hal.timers[cpu].get() <= next {
+                    hal.armed[cpu].set(false);
+                    self.m.tick();
+                } else if let Some(&(burst, sleep)) = self.does.get(&t)
+                    && self.ran[&t].1 >= burst
+                {
+                    self.ran.get_mut(&t).unwrap().1 = 0;
+                    self.wakes.insert(t, next + sleep);
+                    assert!(self.m.raw(S::Recv as u64, [self.never, next + sleep, 0, 0, 0, 0]).blocked);
+                }
+                self.kicked();
+                self.m.k.check_runqueues().unwrap();
+            }
+            for cpu in 0..self.cpus {
+                if let Some(at) = self.wakes.remove(&self.current(cpu)) {
+                    let late = self.late.entry(self.m.k.current()).or_default();
+                    *late = (*late).max(next.saturating_sub(at));
+                }
+            }
+        }
+    }
+}
+
+/// A machine of `cpus` processors and `programs`: each the processors its
+/// scheduling context names, and what its threads do.
+fn programs<'a>(m: &'a Machine, cpus: usize, programs: &[(u64, &[(u64, u64)])]) -> (Busy<'a>, Vec<Vec<u64>>) {
+    let (ut, _) = m.big_untyped();
+    let mut slot = FREE;
+    let mut take = || {
+        slot += 1;
+        slot
+    };
+    let never = take();
+    m.retype(ut, T::Notification, 0, never, 1);
+    let mut does = HashMap::new();
+    let mut threads = Vec::new();
+    for &(mask, what) in programs {
+        let time = take();
+        m.retype(ut, T::SchedContext, silica_abi::sched_bits(cpus) as u64, time, 1);
+        m.ok(S::SchedConfigure, [time, SCHED_FAIR, 100, 0, silica_abi::SCHED_CPU_MASK | mask, SLOT_SCHED]);
+        let made = what.iter().map(|&what| {
+            let to = take();
+            let t = m.spawn(ut, to);
+            m.ok(S::ThreadControl, [to, 2, time, 0, 0, 0]);
+            m.ok(S::ThreadControl, [to, 1, 0, 0, 0, 0]);
+            does.insert(t, what);
+            t
+        });
+        threads.push(made.collect());
+    }
+    suspend_root(m);
+    // Those without work take some.
+    for cpu in 1..cpus {
+        m.settle(cpu);
+    }
+    m.k.hal.kicks.borrow_mut().clear();
+    (Busy { m, cpus, does, ran: HashMap::new(), wakes: HashMap::new(), late: HashMap::new(), never }, threads)
+}
+
+const SPINS: (u64, u64) = (u64::MAX, 0);
+/// How long a test runs first, and then to measure. Miri takes a thousand
+/// times as long for a step: there it is too short to judge the time a thread
+/// had, and what the test does to memory is judged.
+const WARM: u64 = if cfg!(miri) { MS } else { 20 * MS };
+const LONG: u64 = if cfg!(miri) { MS } else { 300 * MS };
+
+/// A thread that runs little answers at once, as a program's own busy
+/// threads keep each of its processors: a window that waits for a service,
+/// beside the program's workers.
+#[test]
+fn a_thread_waking_beside_its_programs_busy_ones_runs_at_once() {
+    let m = Machine::with_cpus(16, 2);
+    let (mut busy, t) = programs(&m, 2, &[(0b11, &[SPINS, SPINS, SPINS, (5_000, 20_000)])]);
+    busy.run(WARM);
+    busy.late.clear();
+    busy.run(WARM + LONG);
+    let late = busy.late.get(&t[0][3]).copied().unwrap_or(u64::MAX);
+    assert!(late <= MS / 10 || cfg!(miri), "it ran {late} ns after what it waited for");
+}
+
+/// Threads that take turns to sleep gain their program nothing: beside it,
+/// a program with one thread has its processor for half of the time at least.
+#[test]
+fn threads_that_take_turns_to_sleep_share_what_one_would_have() {
+    let m = Machine::with_cpus(16, 2);
+    let turns = [(300_000, 2 * MS); 24];
+    let (mut busy, t) = programs(&m, 2, &[(0b01, &[SPINS]), (0b10, &[SPINS]), (0b11, &turns)]);
+    busy.run(WARM);
+    let before = busy.ran[&t[0][0]].0;
+    let from = m.k.hal.now.get();
+    busy.run(from + LONG);
+    let share = (busy.ran[&t[0][0]].0 - before) * 100 / (m.k.hal.now.get() - from);
+    assert!(share >= 45 || cfg!(miri), "the program with one thread had {share}% of its processor");
+}

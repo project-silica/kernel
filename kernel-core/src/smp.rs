@@ -296,8 +296,9 @@ pub struct Cpu {
     /// other processor looks again at what it should have loaded, told
     /// once when the entry lets go of every lock.
     pub(crate) reload: Cell<bool>,
-    /// Number of queued multi-CPU fair threads on this processor eligible for
-    /// idle-pull work stealing (`SchedCtx::cpu_mask != 0`). Protected by `lock`.
+    /// How many of the fair contexts with threads waiting here name other
+    /// processors too, any of which with nothing to run may take one
+    /// (`Kernel::try_steal`). Protected by `lock`.
     pub(crate) stealable: Cell<u32>,
     /// True while this processor is idling in `wait_idle`: kept on this CPU's
     /// own cache line so entering/leaving idle causes zero cross-core traffic.
