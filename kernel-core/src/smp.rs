@@ -60,6 +60,11 @@ pub const GLOBAL_SHARE: u64 = crate::tuned(option_env!("SILICA_TUNE_GLOBAL_SHARE
 /// What a context may spend holding every lock at once, in nanoseconds,
 /// before its share holds it back: a program's start, the boot.
 pub const GLOBAL_BURST_NS: u64 = crate::tuned(option_env!("SILICA_TUNE_GLOBAL_BURST"), 5_000_000);
+/// What one entry can cost at most, in nanoseconds. A long operation stops
+/// itself for whoever waits (`Kernel::must_pause`) long before: the rest of
+/// an entry that took longer went to a processor that did not run, as a
+/// virtual one whose host was busy, which no program did.
+pub const ENTRY_MOST_NS: u64 = 1_000_000;
 
 /// Most processors the kernel will run. Smaller under Miri (`TEST_CPUS` is 4)
 /// so host tests do not construct a 256 KiB `CpuTable` per `Machine::new`.
@@ -775,9 +780,7 @@ impl<H: Hal> Kernel<H> {
         // A context never charged starts with the burst; configuring it
         // again does not refill it. What is in hand never exceeds the
         // burst; what was earned while it owed is all counted against the
-        // debt (capped as well, a wait earned one burst and the rest of it
-        // was forgotten: a context owing k bursts waited for k, then k - 1,
-        // and so on, k^2 / 2 of them).
+        // debt, so that a context waits for what it owes once.
         let earned = if sc.global_at.get() == 0 {
             GLOBAL_BURST_NS as i128
         } else {
@@ -840,7 +843,7 @@ impl<H: Hal> Kernel<H> {
     /// of the share of context `s`.
     fn spend(&self, me: &Cpu, s: Paddr) {
         let held = self.hal.now().saturating_sub(me.global_from.get());
-        let cost = held.min(i64::MAX as u64) as i64;
+        let cost = held.min(ENTRY_MOST_NS) as i64;
         let sc = self.sched(s);
         sc.global_budget.set(sc.global_budget.get().saturating_sub(cost));
     }
