@@ -17,6 +17,8 @@ pub enum Exit {
     Blocked,
     /// An interrupt is pending; the syscall runs again from the start.
     Preempted,
+    /// Nothing is done yet, and it takes every lock to do it.
+    Global,
 }
 
 /// The kernel: one instance for the machine, entered by every processor.
@@ -139,32 +141,27 @@ impl<H: Hal> Kernel<H> {
         Ok(cs.obj.get().wrapping_add(index << silica_abi::SLOT_BITS))
     }
 
-    /// Whether a message from `from` carrying `ncaps` capabilities can run
-    /// without `go_global()` (under `cdt_lock`): always true when `ncaps == 0`;
-    /// otherwise true when no reap is pending and no passed entry uses
-    /// `IPC_CAP_MOVE` (which empties a live slot).
+    /// Whether the `ncaps` capabilities of a message from `from` can pass to
+    /// `to` without `go_global()` (under `cdt_lock`): none is moved, which
+    /// empties a live slot, each slot `to` names may be filled, and no reap
+    /// is pending.
     #[inline(always)]
-    fn caps_are_local(&self, from: Paddr, ncaps: usize) -> bool {
-        if ncaps == 0 {
-            return true;
-        }
-        self.caps_are_local_slow(from, ncaps)
+    fn caps_are_local(&self, from: Paddr, to: Paddr, ncaps: usize) -> bool {
+        ncaps == 0 || self.caps_are_local_slow(from, to, ncaps)
     }
 
     #[cold]
     #[inline(never)]
-    fn caps_are_local_slow(&self, from: Paddr, ncaps: usize) -> bool {
+    fn caps_are_local_slow(&self, from: Paddr, to: Paddr, ncaps: usize) -> bool {
         if self.reap_pending() {
             return false;
         }
-        let Some(src) = self.ipc_buffer(from) else { return true };
-        for i in 0..ncaps {
-            let named = self.phys.word(src + silica_abi::IPC_CAPS as u64 + (i * 8) as u64).get();
-            if named >> 60 == silica_abi::IPC_CAP_MOVE {
-                return false;
-            }
-        }
-        true
+        let (Some(src), Some(dst)) = (self.ipc_buffer(from), self.ipc_buffer(to)) else { return true };
+        (0..ncaps as u64).all(|i| {
+            let named = self.phys.word(src + silica_abi::IPC_CAPS as u64 + i * 8).get();
+            let into = self.phys.word(dst + silica_abi::IPC_RECV as u64 + i * 8).get();
+            named >> 60 != silica_abi::IPC_CAP_MOVE && self.cslot(to, into).map_or(true, |d| self.may_fill(d))
+        })
     }
 
     /// The capability at `index`, which must be of type `ty` and carry `rights`.
@@ -190,14 +187,21 @@ impl<H: Hal> Kernel<H> {
     }
 
     /// Whether the queue's owner is a processor whose lock this entry holds.
-    fn owned(&self, h: Held, q: Paddr) -> bool {
-        let o = self.queue(q).owner.get();
-        o != 0 && h.has(o - 1)
+    /// One that nobody has used is from now on this processor's.
+    pub(crate) fn owned(&self, h: Held, q: Paddr) -> bool {
+        let owner = &self.queue(q).owner;
+        match owner.get() {
+            0 => owner.claim(self.hal.cpu() as u64 + 1),
+            o => h.has(o - 1),
+        }
     }
 
     /// Whether an IPC operation of thread `t` on the queue behind `cap`
-    /// touches only what the locks this entry holds protect.
-    pub(crate) fn queue_is_local(&self, h: Held, t: Paddr, cap: &Cap) -> bool {
+    /// touches only what the locks this entry holds protect: a message (or
+    /// a signal) that carries `sends` capabilities, or a receive. The
+    /// queue's owner protects its links too, whichever processors its
+    /// threads are on.
+    pub(crate) fn queue_is_local(&self, h: Held, t: Paddr, cap: &Cap, sends: Option<usize>) -> bool {
         if !matches!(cap.ty, ObjectType::Endpoint | ObjectType::Notification) {
             return true; // an error, reported without touching anything
         }
@@ -209,18 +213,31 @@ impl<H: Hal> Kernel<H> {
             return false;
         }
         let head = q.head.get();
-        // Answering a parked call unlinks the caller from the endpoint
-        // its call came through.
-        if q.kind.get() == crate::ipc::PARKED && !self.owned(h, self.thread(head).via.get()) {
-            return false;
+        match (q.kind.get(), sends) {
+            // Behind those that wait to send, or to receive, already.
+            (crate::ipc::SENDERS | 0, Some(_)) | (crate::ipc::RECEIVERS | crate::ipc::PARKED | 0, None) => true,
+            // A signal wakes the first of those that wait, and leaves the
+            // call that one has not answered alone.
+            (crate::ipc::RECEIVERS, Some(_)) if cap.ty == ObjectType::Notification => h.has(self.thread(head).cpu.get()),
+            // The call parked here is answered, and leaves the list of the
+            // endpoint it came through.
+            (crate::ipc::PARKED, Some(n)) => {
+                self.here(h, head) && self.owned(h, self.thread(head).via.get()) && self.caps_are_local(t, head, n)
+            }
+            // The first of those that wait gets the message, and drops the
+            // call it has not answered. It may have asked for the call it
+            // gets to be parked on a notification of its own.
+            (_, Some(n)) => {
+                self.here(h, head) && self.park_is_local(h, head, self.thread(head).park.get()) && self.caps_are_local(t, head, n)
+            }
+            // The first message is taken, and its sender runs, or waits for
+            // the answer: what that one owes another is not touched. The
+            // receiver drops the call it has not answered.
+            (_, None) => {
+                let ht = self.thread(head);
+                h.has(ht.cpu.get()) && self.caps_are_local(head, t, MsgInfo(ht.regs[H::ARG[1]].get()).caps()) && self.here(h, t)
+            }
         }
-        // A receiver at the head may have asked for the call it gets to be
-        // parked on a notification of its own.
-        if q.kind.get() == crate::ipc::RECEIVERS && !self.park_is_local(h, head, self.thread(head).park.get()) {
-            return false;
-        }
-        (head == 0 || (self.here(h, head) && self.caps_are_local(head, MsgInfo(self.thread(head).regs[H::ARG[1]].get()).caps())))
-            && self.here(h, t)
     }
 
     /// Whether what a signal to notification `n` (whose owner's lock is
@@ -285,8 +302,8 @@ impl<H: Hal> Kernel<H> {
             return true;
         }
         let h = self.held();
-        let queue = |index: u64| match self.cslot(t, index).ok().and_then(|slot| self.slot(slot).cap()) {
-            Some(cap) => self.queue_is_local(h, t, &cap),
+        let queue = |index: u64, sends: Option<usize>| match self.cslot(t, index).ok().and_then(|slot| self.slot(slot).cap()) {
+            Some(cap) => self.queue_is_local(h, t, &cap, sends),
             None => true, // BadCap, reported without touching anything
         };
         match s {
@@ -327,24 +344,32 @@ impl<H: Hal> Kernel<H> {
                     _ => false,
                 },
             },
-            // Capability-bearing IPC (DERIVE/DUPLICATE/MINT) uses `cdt_lock`
-            // without `go_global()`; only `IPC_CAP_MOVE` falls back to global.
-            Syscall::Call => self.caps_are_local(t, MsgInfo(a[1]).caps()) && queue(a[0] & CALL_SLOT),
-            Syscall::Send => self.caps_are_local(t, MsgInfo(a[1]).caps()) && queue(a[0] & !NONBLOCK),
-            Syscall::Recv => queue(crate::ipc::recv_slot(a[0])) && self.park_is_local(h, t, a[2]) && self.listen_is_local(h, t, a[0]),
+            // What `delete_copy` can do, and it says if this is not that.
+            Syscall::CapDelete => {
+                !self.reap_pending()
+                    && match self.cslot(t, a[0]).ok().and_then(|s| self.slot(s).cap()) {
+                        Some(c) if matches!(c.ty, ObjectType::Endpoint | ObjectType::Notification) => self.owned(h, c.obj),
+                        _ => true,
+                    }
+            }
+            Syscall::Call => queue(a[0] & CALL_SLOT, Some(MsgInfo(a[1]).caps())),
+            Syscall::Send => queue(a[0] & !NONBLOCK, Some(MsgInfo(a[1]).caps())),
+            Syscall::Recv => queue(crate::ipc::recv_slot(a[0]), None) && self.park_is_local(h, t, a[2]) && self.listen_is_local(h, t, a[0]),
             Syscall::SignalRecv => self.signal_recv_is_local(h, t, a),
             Syscall::ReplyRecv => {
-                // The reply unlinks the caller from the endpoint its call came through.
-                let c = self.thread(t).caller.get();
-                let via = c == 0 || self.owned(h, self.thread(c).via.get());
                 let from = crate::ipc::recv_slot(a[0]);
-                self.caps_are_local(t, MsgInfo(a[1]).caps())
-                    && via
-                    && self.here(h, t)
-                    && (from == 0 || (queue(from) && self.listen_is_local(h, t, a[0])))
+                self.reply_is_local(h, t, a) && (from == 0 || (queue(from, None) && self.listen_is_local(h, t, a[0])))
             }
             _ => false,
         }
+    }
+
+    /// [`Kernel::is_local`] of the first half of `ReplyRecv` alone.
+    fn reply_is_local(&self, h: Held, t: Paddr, a: &[u64; 6]) -> bool {
+        // The reply unlinks the caller from the endpoint its call came through.
+        let c = self.thread(t).caller.get();
+        let via = c == 0 || self.owned(h, self.thread(c).via.get());
+        via && self.here(h, t) && (c == 0 || self.caps_are_local(t, c, MsgInfo(a[1]).caps()))
     }
 
     /// For [`Kernel::partner`], of the queue in slot `index`: its owner, or
@@ -374,7 +399,8 @@ impl<H: Hal> Kernel<H> {
         if q.kind.get() == crate::ipc::PARKED {
             return self.queue(th.via.get()).owner.get().checked_sub(1).and_then(other);
         }
-        let c = th.caller.get();
+        // A call would end the one the thread at the head has not answered.
+        let c = if cap.ty == ObjectType::Endpoint { th.caller.get() } else { 0 };
         if c != 0 { other(self.thread(c).cpu.get()) } else { None }
     }
 
@@ -386,18 +412,25 @@ impl<H: Hal> Kernel<H> {
     /// notification it signals.
     #[inline(never)]
     fn signal_recv_is_local(&self, h: Held, t: Paddr, a: &[u64; 6]) -> bool {
-        let queue = |index: u64| match self.cslot(t, index).ok().and_then(|slot| self.slot(slot).cap()) {
-            Some(cap) => self.queue_is_local(h, t, &cap),
-            None => true, // BadCap, reported without touching anything
-        };
-        queue(crate::ipc::recv_slot(a[0])) && self.park_is_local(h, t, a[2]) && self.listen_is_local(h, t, a[0]) && queue(a[3])
+        self.signal_is_local(h, t, a)
+            && match self.cslot(t, crate::ipc::recv_slot(a[0])).ok().and_then(|slot| self.slot(slot).cap()) {
+                Some(cap) => self.queue_is_local(h, t, &cap, None),
+                None => true, // BadCap, reported without touching anything
+            }
+            && self.park_is_local(h, t, a[2])
+            && self.listen_is_local(h, t, a[0])
+    }
+
+    /// [`Kernel::is_local`] of the first half of `SignalRecv` alone.
+    fn signal_is_local(&self, h: Held, t: Paddr, a: &[u64; 6]) -> bool {
+        self.cslot(t, a[3]).ok().and_then(|slot| self.slot(slot).cap()).is_none_or(|n| self.queue_is_local(h, t, &n, Some(0)))
     }
 
     /// [`Kernel::partner`] of `SignalRecv`.
     #[inline(never)]
     fn signal_recv_partner(&self, t: Paddr, a: &[u64; 6]) -> Option<usize> {
         let me = self.hal.cpu() as u64;
-        self.queue_partner(t, crate::ipc::recv_slot(a[0]), me).or_else(|| self.queue_partner(t, a[3], me))
+        self.queue_partner(t, a[3], me).or_else(|| self.queue_partner(t, crate::ipc::recv_slot(a[0]), me))
     }
 
     /// `SignalRecv`: the signal, then the receive. The wake-up a waiter
@@ -409,7 +442,7 @@ impl<H: Hal> Kernel<H> {
         // A concurrent `CapCopy`/`Retype` under `cdt_lock` may have populated
         // slot `a[3]` after `is_local` saw it empty: restart so the caller
         // acquires the notification owner's lock before signalling it.
-        if self.ncpu() > 1 && !self.global.get() && !self.queue_is_local(self.held(), t, &n) {
+        if self.ncpu() > 1 && !self.global.get() && !self.queue_is_local(self.held(), t, &n, Some(0)) {
             return Ok(Exit::Preempted);
         }
         // A signal, never a message: a call parked on the notification is
@@ -432,11 +465,11 @@ impl<H: Hal> Kernel<H> {
         let other = |cpu: u64| (cpu != me).then_some(cpu as usize);
         let of_queue = |index: u64| self.queue_partner(t, index, me);
         match s {
-            Syscall::Call if self.caps_are_local(t, MsgInfo(a[1]).caps()) => of_queue(a[0] & CALL_SLOT),
-            Syscall::Send if self.caps_are_local(t, MsgInfo(a[1]).caps()) => of_queue(a[0] & !NONBLOCK),
+            Syscall::Call => of_queue(a[0] & CALL_SLOT),
+            Syscall::Send => of_queue(a[0] & !NONBLOCK),
             Syscall::Recv => of_queue(crate::ipc::recv_slot(a[0])),
             Syscall::SignalRecv => self.signal_recv_partner(t, a),
-            Syscall::ReplyRecv if self.caps_are_local(t, MsgInfo(a[1]).caps()) => {
+            Syscall::ReplyRecv => {
                 let c = self.thread(t).caller.get();
                 let of_caller = if c == 0 {
                     None
@@ -474,7 +507,15 @@ impl<H: Hal> Kernel<H> {
             self.leave_pair();
             return None;
         }
-        let global = !self.is_local(s, t, a);
+        // A reply (or a signal) concerns one other processor, and what the
+        // thread then receives perhaps a third: with the first one's lock
+        // it replies, and receives in an entry of its own.
+        let global = !(self.is_local(s, t, a)
+            || match s {
+                Syscall::ReplyRecv => self.reply_is_local(self.held(), t, a),
+                Syscall::SignalRecv => self.signal_is_local(self.held(), t, a),
+                _ => false,
+            });
         if global {
             self.leave_pair();
         }
@@ -545,29 +586,45 @@ impl<H: Hal> Kernel<H> {
                 None => return,
             }
         }
-        if global {
-            // Before any other processor's lock is taken: a processor that
-            // has used its share of that time takes none of them.
-            if self.throttled(me, t) {
-                return;
-            }
-            self.go_global();
-            if me.cur.get() != t || self.thread(t).state.get() != RUNNABLE {
-                me.dirty.set(true);
-                self.go_local(None);
-                return;
-            }
+        if global && !self.take_every_lock(me, t) {
+            return;
         }
-        match self.dispatch(s, t, a) {
+        let mut result = self.dispatch(s, t, a);
+        if result == Ok(Exit::Global) {
+            self.leave_pair();
+            if !self.take_every_lock(me, t) {
+                return;
+            }
+            result = self.dispatch(s, t, a);
+        }
+        match result {
             Ok(Exit::Done) => r[H::SYS].set(0),
             Ok(Exit::Blocked) => {}
-            Ok(Exit::Preempted) => r[H::IP].set(r[H::IP].get().wrapping_sub(H::SYSCALL_LEN)),
+            Ok(Exit::Preempted | Exit::Global) => r[H::IP].set(r[H::IP].get().wrapping_sub(H::SYSCALL_LEN)),
             Err(e) => r[H::SYS].set(e as u64),
         }
         if self.global.get() {
             self.go_local(Some(t));
         }
         self.leave_pair();
+    }
+
+    /// Take every lock for a call of thread `t`, on its context's share of
+    /// such time: whether the call is to be made now.
+    #[inline]
+    fn take_every_lock(&self, me: &crate::smp::Cpu, t: Paddr) -> bool {
+        // Before any other processor's lock is taken: a processor that
+        // has used its share of that time takes none of them.
+        if self.throttled(me, t) {
+            return false;
+        }
+        self.go_global();
+        if me.cur.get() != t || self.thread(t).state.get() != RUNNABLE {
+            me.dirty.set(true);
+            self.go_local(None);
+            return false;
+        }
+        true
     }
 
     /// The part of `Retype` that stops no other processor
@@ -796,7 +853,7 @@ impl<H: Hal> Kernel<H> {
                     return Err(Error::BadArg);
                 }
                 let (slot, ep) = self.ccap(t, a[0] & CALL_SLOT, ObjectType::Endpoint, Rights::WRITE)?;
-                if self.ncpu() > 1 && !self.global.get() && !self.queue_is_local(self.held(), t, &ep) {
+                if self.ncpu() > 1 && !self.global.get() && !self.queue_is_local(self.held(), t, &ep, Some(MsgInfo(a[1]).caps())) {
                     return Ok(Exit::Preempted);
                 }
                 self.thread(t).via_slot.set(slot);
@@ -810,7 +867,7 @@ impl<H: Hal> Kernel<H> {
                 if !cap.rights.has(Rights::WRITE) {
                     return Err(Error::NoRights);
                 }
-                if self.ncpu() > 1 && !self.global.get() && !self.queue_is_local(self.held(), t, &cap) {
+                if self.ncpu() > 1 && !self.global.get() && !self.queue_is_local(self.held(), t, &cap, Some(MsgInfo(a[1]).caps())) {
                     return Ok(Exit::Preempted);
                 }
                 self.thread(t).via_slot.set(slot);
@@ -870,17 +927,14 @@ impl<H: Hal> Kernel<H> {
                 let (_, dst) = self.ccap(t, a[0], ObjectType::CapSpace, Rights::WRITE)?;
                 let d = self.slot_in(&dst, a[1])?;
                 let s = self.cslot(t, a[2])?;
-                let lock_cdt = self.ncpu() > 1 && !self.global.get();
-                if lock_cdt {
-                    let me = self.me();
-                    self.cdt_lock.lock_while(|began| self.lock_wait_turn(me, &self.cdt_lock, began));
-                }
-                let r = self.copy(s, d, Rights(a[3] as u8), a[4], a[5] == 1);
-                if lock_cdt {
-                    self.cdt_lock.unlock();
-                }
-                r?;
-                Ok(Exit::Done)
+                let locked = self.lock_cdt();
+                let r = if self.slot(d).is_empty() && !self.may_fill(d) {
+                    Ok(Exit::Global)
+                } else {
+                    self.copy(s, d, Rights(a[3] as u8), a[4], a[5] == 1).map(|()| Exit::Done)
+                };
+                self.unlock_cdt(locked);
+                r
             }
             Syscall::CapMove => {
                 let (_, dst) = self.ccap(t, a[0], ObjectType::CapSpace, Rights::WRITE)?;
@@ -912,6 +966,9 @@ impl<H: Hal> Kernel<H> {
                 // audit-kernel-stalls).
                 if self.thread(t).deleted.replace(0) == s + 1 {
                     return Ok(Exit::Done);
+                }
+                if self.ncpu() > 1 && !self.global.get() {
+                    return Ok(if self.delete_copy(s) { Exit::Done } else { Exit::Global });
                 }
                 if !self.revoke(s) {
                     return Ok(Exit::Preempted);
@@ -1292,11 +1349,7 @@ impl<H: Hal> Kernel<H> {
                     }
                     ObjectType::CapSpace if a[2] == 0 => {
                         let s = self.slot_in(&cap, a[1])?;
-                        let lock_cdt = self.ncpu() > 1 && !self.global.get();
-                        if lock_cdt {
-                            let me = self.me();
-                            self.cdt_lock.lock_while(|began| self.lock_wait_turn(me, &self.cdt_lock, began));
-                        }
+                        let locked = self.lock_cdt();
                         let row = match self.view(s) {
                             Some(v) => [
                                 v.cap.ty as u64,
@@ -1312,9 +1365,7 @@ impl<H: Hal> Kernel<H> {
                             ],
                             None => [0; 6],
                         };
-                        if lock_cdt {
-                            self.cdt_lock.unlock();
-                        }
+                        self.unlock_cdt(locked);
                         row
                     }
                     ObjectType::Thread if a[1] == 0 && a[2] == 0 => thread(cap.obj),
@@ -1524,7 +1575,7 @@ impl<H: Hal> Kernel<H> {
         }
         if self.ncpu() > 1 && !self.global.get() {
             let h = self.held();
-            if !self.queue_is_local(h, t, &cap) || !self.park_is_local(h, t, park) || !self.listen_is_local(h, t, a0) {
+            if !self.queue_is_local(h, t, &cap, None) || !self.park_is_local(h, t, park) || !self.listen_is_local(h, t, a0) {
                 return Ok(Exit::Preempted);
             }
         }
@@ -1554,7 +1605,7 @@ impl<H: Hal> Kernel<H> {
     /// `s`, or with `sibling` as an independent capability beside it.
     pub(crate) fn copy(&self, s: Paddr, d: Paddr, mask: Rights, badge: u64, sibling: bool) -> Result<(), Error> {
         let mut cap = self.slot(s).cap().ok_or(Error::BadCap)?;
-        if !self.slot(d).is_empty() {
+        if !self.slot(d).is_empty() || !self.may_fill(d) {
             return Err(Error::SlotFull);
         }
         // A notice is never copied: it stays a leaf (`CapNotice`).

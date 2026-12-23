@@ -1900,7 +1900,7 @@ fn bench_pairs(pairs: usize, cross: bool) -> u64 {
 #[cfg(target_arch = "x86_64")]
 static FLOOD: AtomicU64 = AtomicU64::new(0);
 /// Keep each worker's progress on its own cache line. A worker may
-/// exhaust its global share partway through a group of five calls.
+/// exhaust its global share partway through a group of calls.
 #[cfg(target_arch = "x86_64")]
 #[repr(align(64))]
 struct FloodWorker {
@@ -1922,14 +1922,16 @@ static LAT_WORST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static LAT_SLOW: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// A thread that does nothing but what takes every processor's lock:
-/// derive a capability and delete it, inspect a slot, map a frame and unmap
-/// it, as fast as it can. `arg`: its index, and from bit 8 the first of two
-/// slots of its own (a free one to derive into, then its frame), the
-/// endpoint to derive from in the slot before them.
+/// derive a capability, move it and delete it, inspect a slot, map a frame
+/// and unmap it, as fast as it can (of these the move takes every lock
+/// still, the others only what they touch). `arg`: its index, and from bit
+/// 8 the first of three slots of its own (a free one to derive into, its
+/// frame, and one to move to), the endpoint to derive from in the slot
+/// before them.
 #[cfg(target_arch = "x86_64")]
 extern "C" fn flood_thread(arg: u64) -> ! {
     let (i, base) = ((arg & 0xFF) as usize, (arg >> 8) & 0xFF_FFFF);
-    let (src, dst, frame) = (Cap(base - 1), base, Cap(base + 1));
+    let (src, dst, frame, moved) = (Cap(base - 1), base, Cap(base + 1), base + 2);
     let worker = &FLOODERS[i];
     let at = worker.at.load(SeqCst) as usize;
     while FLOOD.load(SeqCst) == 0 {
@@ -1946,8 +1948,9 @@ extern "C" fn flood_thread(arg: u64) -> ! {
     };
     while FLOOD.load(SeqCst) == 1 {
         record(cap_derive(SPACE, dst, src, Rights::WRITE, 0).is_ok());
+        record(cap_move(SPACE, moved, Cap(dst)).is_ok());
         // SAFETY: a copy this thread just made, used by nothing.
-        record(unsafe { cap_delete(Cap(dst)) }.is_ok());
+        record(unsafe { cap_delete(Cap(moved)) }.is_ok());
         record(matches!(inspect_slot(SPACE, src.0), Ok(Some(_))));
         record(map(ASPACE, frame, at, RW).is_ok());
         // SAFETY: this thread's own frame, which nothing reads.
@@ -2038,7 +2041,7 @@ fn t_smp_global_flood() -> T {
         let src = new(ObjectType::Endpoint, 0);
         let dst = slot();
         let frame = new(ObjectType::Frame, 12);
-        if src.0 + 1 != dst || dst + 1 != frame.0 {
+        if src.0 + 1 != dst || dst + 1 != frame.0 || slot() != frame.0 + 1 {
             return Err("the flood's slots are not consecutive");
         }
         FLOODERS[i].at.store(region(4096) as u64, SeqCst);

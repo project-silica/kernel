@@ -22,7 +22,7 @@ use silica_abi::{Error, GIGA_BITS, LARGE_BITS, ObjectType, PAGE_BITS, Rights};
 /// Temporary claim bit in a Frame slot's `badge` while `Map` holds a
 /// per-`AddressSpace` lock so two CPUs cannot map the same Frame slot into
 /// two different address spaces concurrently.
-const MAPPING_BUSY: u64 = 1 << 3;
+pub(crate) const MAPPING_BUSY: u64 = 1 << 3;
 
 /// Number of VA-hashed 4 KiB mapping buckets in [`AsHeader::maps`].
 pub(crate) const MAP_BUCKETS: usize = 64;

@@ -647,6 +647,77 @@ fn cdt_lock_publishes_slot_cleanly_to_concurrent_reader() {
     });
 }
 
+/// `Kernel::delete_copy` empties a slot, and `Kernel::may_fill` decides
+/// whether it is filled again, while another processor reads it holding its
+/// own lock alone: the reader finds the old capability, the new one or none,
+/// and never the type of one with the object of the other. The slot is
+/// filled after an entry that took every lock, whichever processor's.
+#[test]
+fn a_slot_emptied_and_filled_again_is_never_read_half_and_half() {
+    struct S {
+        locks: [Lock; 2],
+        cdt_lock: Lock,
+        globals: Word,
+        obj: Word,
+        meta: Word,
+    }
+    impl S {
+        fn global(&self, me: usize, then: impl Fn()) {
+            go_global(&self.locks[me], self.locks.iter(), |_, _| {});
+            self.globals.set(self.globals.get() + 1);
+            then();
+            go_local(me, self.locks.iter());
+        }
+        fn fill(&self) {
+            self.obj.set(2);
+            self.meta.publish(2);
+        }
+    }
+    loom::model(|| {
+        let s = Arc::new(S {
+            locks: [Lock::new(), Lock::new()],
+            cdt_lock: Lock::new(),
+            globals: Word::new(),
+            obj: Word::new(),
+            meta: Word::new(),
+        });
+        s.obj.set(1);
+        s.meta.publish(1);
+        let other = {
+            let s = s.clone();
+            thread::spawn(move || {
+                s.locks[0].lock();
+                s.cdt_lock.lock();
+                s.meta.publish((s.globals.get() + 1) << 8);
+                s.cdt_lock.unlock();
+                s.locks[0].unlock();
+
+                s.locks[0].lock();
+                s.cdt_lock.lock();
+                let settled = s.meta.get() >> 8 <= s.globals.get();
+                if settled {
+                    s.fill();
+                }
+                s.cdt_lock.unlock();
+                if !settled {
+                    s.global(0, || s.fill());
+                }
+                s.locks[0].unlock();
+            })
+        };
+        s.locks[1].lock();
+        let ty = s.meta.load_acquire() & 0xFF;
+        if ty != 0 {
+            assert_eq!(s.obj.get(), ty, "the type of one capability with the object of another");
+        }
+        s.locks[1].unlock();
+        s.locks[1].lock();
+        s.global(1, || {});
+        s.locks[1].unlock();
+        other.join().unwrap();
+    });
+}
+
 /// Wave 1: Two processors concurrently mapping the same `Frame` slot into two
 /// distinct `AddressSpace`s under per-`AddressSpace` locks (`AsHeader::lock`)
 /// + atomic `MAPPING_BUSY` claim on `Slot::badge`: exactly one succeeds and

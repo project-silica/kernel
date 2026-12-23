@@ -795,13 +795,15 @@ impl Machine {
     pub fn raw(&self, n: u64, a: [u64; 6]) -> SysResult {
         let t = self.k.current();
         let r = self.k.regs(t);
+        r[TestHal::SYS].set(n);
+        for i in 0..6 {
+            r[TestHal::ARG[i]].set(a[i]);
+        }
         loop {
+            // As the instruction does: what a call made again finds in the
+            // other registers is what the kernel left there.
             r[TestHal::IP].set(0x40_0002);
-            r[TestHal::SYS].set(n);
             r[TestHal::BY_SYSCALL].set(1);
-            for i in 0..6 {
-                r[TestHal::ARG[i]].set(a[i]);
-            }
             self.k.enter();
             self.k.syscall();
             self.k.leave();

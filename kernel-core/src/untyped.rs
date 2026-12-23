@@ -47,6 +47,8 @@ struct Carve {
     cached: bool,
     io: bool,
     isolated: bool,
+    /// A slot for them may not be filled yet (`Kernel::may_fill`).
+    unsettled: bool,
 }
 
 /// How far the Untyped whose slot holds `aux` is zero.
@@ -97,11 +99,13 @@ impl<H: Hal> Kernel<H> {
         if obits > ut.bits as u64 || (ty == ObjectType::Untyped && obits == ut.bits as u64) {
             return Err(Error::NoMemory);
         }
+        let mut unsettled = false;
         for i in 0..count {
             let s = self.slot_in(dst, index.checked_add(i).ok_or(Error::BadCap)?)?;
             if !self.slot(s).is_empty() {
                 return Err(Error::SlotFull);
             }
+            unsettled |= !self.may_fill(s);
         }
         // With nothing made from it left, it begins afresh.
         let used = if self.has_children(us) { uslot.badge.get() } else { 0 };
@@ -115,7 +119,7 @@ impl<H: Hal> Kernel<H> {
         // first taken (`vm::take_table`), so creating a space pays for 8 KiB
         // (12 KiB for IO) instead of zeroing the entire table pool up front.
         let zeroed = ty != ObjectType::Untyped && ty != ObjectType::AddressSpace && !kept;
-        Ok(Carve { ut, obits, cbits, start, end, zeroed, cached, io, isolated })
+        Ok(Carve { ut, obits, cbits, start, end, zeroed, cached, io, isolated, unsettled })
     }
 
     /// Zero the memory `retype` with these arguments is to use, as far as
@@ -128,11 +132,7 @@ impl<H: Hal> Kernel<H> {
         if self.reap_pending() {
             return false;
         }
-        let lock_cdt = self.ncpu() > 1 && !self.global.get();
-        if lock_cdt {
-            let me = self.me();
-            self.cdt_lock.lock_while(|began| self.lock_wait_turn(me, &self.cdt_lock, began));
-        }
+        let locked = self.lock_cdt();
         let claimed = (|| -> Option<(Paddr, u64, u64)> {
             let c = self.carve(us, ty, bits, dst, index, count).ok()?;
             let uslot = self.slot(us);
@@ -151,9 +151,7 @@ impl<H: Hal> Kernel<H> {
             uslot.badge.set(c.start.max(used));
             Some((c.ut.obj, at, c.end))
         })();
-        if lock_cdt {
-            self.cdt_lock.unlock();
-        }
+        self.unlock_cdt(locked);
         let Some((base, mut at, end)) = claimed else { return false };
         if base == 0 {
             return true;
@@ -179,17 +177,12 @@ impl<H: Hal> Kernel<H> {
     /// placing their capabilities in `dst` slots `index..index + count`.
     /// Made again after [`Kernel::clear_ahead`] when it answers `Preempted`.
     pub(crate) fn retype(&self, us: Paddr, ty: ObjectType, bits: u64, dst: &Cap, index: u64, count: u64) -> Result<Exit, Error> {
-        let lock_cdt = self.ncpu() > 1 && !self.global.get();
-        if lock_cdt {
-            let me = self.me();
-            self.cdt_lock.lock_while(|began| self.lock_wait_turn(me, &self.cdt_lock, began));
-        } else {
+        let locked = self.lock_cdt();
+        if !locked {
             self.shoot_pending();
         }
         let r = self.retype_locked(us, ty, bits, dst, index, count);
-        if lock_cdt {
-            self.cdt_lock.unlock();
-        }
+        self.unlock_cdt(locked);
         r
     }
 
@@ -198,7 +191,11 @@ impl<H: Hal> Kernel<H> {
         if uslot.aux.load_acquire() & ZEROING != 0 {
             return Ok(Exit::Preempted);
         }
-        let Carve { ut, obits, cbits, start, end, zeroed, cached, io, isolated } = self.carve(us, ty, bits, dst, index, count)?;
+        let Carve { ut, obits, cbits, start, end, zeroed, cached, io, isolated, unsettled } =
+            self.carve(us, ty, bits, dst, index, count)?;
+        if unsettled {
+            return Ok(Exit::Global);
+        }
         let size = 1u64 << obits;
         // Nothing made from it is left, and something was: it is all to be
         // zeroed again. (Nothing was: what is zeroed stays so.)

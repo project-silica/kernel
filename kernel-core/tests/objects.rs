@@ -1043,6 +1043,307 @@ fn a_call_is_parked_on_a_notification_last_used_from_a_third_processor() {
     assert_eq!((m.k.current(), m.status(m.root), m.arg(m.root, 2)), (m.root, 0, 4));
 }
 
+/// A thread on each of `cpus` processors after the first, in the slots from
+/// `FREE + 10`, sharing the root's CapSpace.
+fn a_thread_on_each(m: &Machine, ut: u64, cpus: u64) -> Vec<u64> {
+    (1..cpus)
+        .map(|cpu| {
+            let t = m.spawn(ut, FREE + 9 + cpu);
+            m.move_to(FREE + 9 + cpu, cpu);
+            m.settle(cpu as usize);
+            assert_eq!(m.k.current(), t);
+            m.on(0);
+            t
+        })
+        .collect()
+}
+
+/// A service with callers on more processors than two: each call and each
+/// answer concerns two processors, however many callers wait.
+#[test]
+fn callers_from_every_processor_queue_for_a_service_without_stopping_the_machine() {
+    let m = Machine::with_cpus(16, 4);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Endpoint, 0, FREE, 1);
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 1, FREE, 15, 77, 0]);
+    let t = a_thread_on_each(&m, ut, 4);
+    let server = t[0];
+    m.on(1);
+    assert!(m.raw(S::Recv as u64, [FREE, 0, 0, 0, 0, 0]).blocked);
+    let globals = m.k.global_entries();
+    let call = |cpu: usize, x: u64| {
+        m.settle(cpu);
+        assert!(m.raw(S::Call as u64, [FREE + 1, MsgInfo::new(0, 1).0, x, 0, 0, 0]).blocked);
+    };
+    let who = [m.root, t[1], t[2]];
+    let cpus = [0, 2, 3];
+    for (i, cpu) in cpus.into_iter().enumerate() {
+        call(cpu, i as u64);
+    }
+    // Served in the order they came, each called again as soon as it is
+    // answered: callers of two processors always wait.
+    for i in 0..40u64 {
+        let at = (i % 3) as usize;
+        m.settle(1);
+        assert_eq!((m.k.current(), m.arg(server, 0), m.arg(server, 2)), (server, 77, i), "in the order they called");
+        m.raw(S::ReplyRecv as u64, [FREE, MsgInfo::new(0, 1).0, i + 1000, 0, 0, 0]);
+        m.settle(cpus[at]);
+        assert_eq!((m.k.current(), m.status(who[at]), m.arg(who[at], 2)), (who[at], 0, i + 1000));
+        call(cpus[at], i + 3);
+        assert_eq!(m.k.check_queue(m.cap(FREE).unwrap().obj, false), Ok(()));
+    }
+    assert_eq!(m.k.global_entries(), globals, "a call or its answer took every lock");
+    assert_eq!(m.k.check_runqueues(), Ok(()));
+}
+
+/// A service that calls another while it owes an answer, three processors in
+/// a row: neither its call nor the taking of it concerns who waits for it.
+#[test]
+fn a_service_calls_another_for_its_caller_without_stopping_the_machine() {
+    let m = Machine::with_cpus(16, 4);
+    let (ut, _) = m.big_untyped();
+    for ep in [FREE, FREE + 2] {
+        m.retype(ut, T::Endpoint, 0, ep, 1);
+        m.ok(S::CapCopy, [SLOT_CAPSPACE, ep + 1, ep, 15, 77, 0]);
+    }
+    let t = a_thread_on_each(&m, ut, 4);
+    let (first, second, other) = (t[0], t[1], t[2]);
+    for (cpu, ep) in [(1, FREE), (2, FREE + 2)] {
+        m.on(cpu);
+        assert!(m.raw(S::Recv as u64, [ep, 0, 0, 0, 0, 0]).blocked);
+    }
+    let globals = m.k.global_entries();
+    for busy in [false, true] {
+        let call = |cpu: usize, ep: u64, x: u64| {
+            m.settle(cpu);
+            assert!(m.raw(S::Call as u64, [ep, MsgInfo::new(0, 1).0, x, 0, 0, 0]).blocked);
+        };
+        if busy {
+            // The second service works for another program already: the
+            // first one's call waits, and is taken from the queue.
+            call(3, FREE + 3, 5);
+        }
+        call(0, FREE + 1, 6);
+        call(1, FREE + 3, 7);
+        if busy {
+            m.settle(2);
+            assert_eq!(m.arg(second, 2), 5);
+            m.raw(S::ReplyRecv as u64, [FREE + 2, MsgInfo::new(0, 1).0, 50, 0, 0, 0]);
+            m.settle(3);
+            assert_eq!((m.k.current(), m.arg(other, 2)), (other, 50));
+        }
+        m.settle(2);
+        assert_eq!((m.k.current(), m.arg(second, 2)), (second, 7));
+        assert!(m.raw(S::ReplyRecv as u64, [FREE + 2, MsgInfo::new(0, 1).0, 70, 0, 0, 0]).blocked);
+        m.settle(1);
+        assert_eq!((m.k.current(), m.arg(first, 2)), (first, 70));
+        assert!(m.raw(S::ReplyRecv as u64, [FREE, MsgInfo::new(0, 1).0, 60, 0, 0, 0]).blocked);
+        m.settle(0);
+        assert_eq!((m.k.current(), m.status(m.root), m.arg(m.root, 2)), (m.root, 0, 60));
+    }
+    assert_eq!(m.k.global_entries(), globals, "a call or its answer took every lock");
+    assert_eq!(m.k.check_runqueues(), Ok(()));
+}
+
+/// A service that waits for its device while it owes an answer, its caller,
+/// itself and the driver on a processor each: neither its wait nor the
+/// driver's signal concerns who waits for the answer. And a signal to one
+/// processor and a wait on what another one's thread waited on last are two
+/// steps of two processors each.
+#[test]
+fn a_service_waits_for_its_device_without_stopping_the_machine() {
+    let m = Machine::with_cpus(16, 4);
+    let (ut, _) = m.big_untyped();
+    let (ep, done, work) = (FREE, FREE + 1, FREE + 2);
+    m.retype(ut, T::Endpoint, 0, ep, 1);
+    m.retype(ut, T::Notification, 0, done, 2);
+    let t = a_thread_on_each(&m, ut, 4);
+    let (service, driver) = (t[0], t[1]);
+    m.on(1);
+    assert!(m.raw(S::Recv as u64, [ep, 0, 0, 0, 0, 0]).blocked);
+    m.on(2);
+    assert!(m.raw(S::Recv as u64, [work, 0, 0, 0, 0, 0]).blocked);
+    let globals = m.k.global_entries();
+    for i in 0..9u64 {
+        // What the service waits on belongs to the processor of whoever
+        // waited on it last: now and then the fourth's.
+        if i % 3 == 1 {
+            m.settle(3);
+            assert!(m.raw(S::Recv as u64, [done, 0, 0, 0, 0, 0]).blocked);
+            m.settle(0);
+            assert_eq!(m.raw(S::Send as u64, [done, 0, 0, 0, 0, 0]).status, 0);
+            m.settle(3);
+            assert_eq!(m.k.current(), t[2]);
+        }
+        m.settle(0);
+        assert!(m.raw(S::Call as u64, [ep, MsgInfo::new(0, 1).0, i, 0, 0, 0]).blocked);
+        m.settle(1);
+        assert_eq!((m.k.current(), m.arg(service, 2)), (service, i));
+        assert!(m.raw(S::SignalRecv as u64, [done, 0, 0, work, 0, 0]).blocked);
+        m.settle(2);
+        assert_eq!((m.k.current(), m.arg(driver, 0)), (driver, 1), "the driver is told, once");
+        assert!(m.raw(S::SignalRecv as u64, [work, 0, 0, done, 0, 0]).blocked, "and told no more");
+        m.settle(1);
+        assert_eq!((m.k.current(), m.status(service), m.arg(service, 0)), (service, 0, 1));
+        assert!(m.raw(S::ReplyRecv as u64, [ep, MsgInfo::new(0, 1).0, i + 100, 0, 0, 0]).blocked);
+        m.settle(0);
+        assert_eq!((m.k.current(), m.status(m.root), m.arg(m.root, 2)), (m.root, 0, i + 100));
+        for q in [ep, done, work] {
+            assert_eq!(m.k.check_queue(m.cap(q).unwrap().obj, q != ep), Ok(()));
+        }
+    }
+    assert_eq!(m.k.global_entries(), globals, "a wait or a signal took every lock");
+    assert_eq!(m.k.check_runqueues(), Ok(()));
+}
+
+/// Deleting one of several capabilities to an object stops no other
+/// processor, whatever number of them a program makes and deletes: a server
+/// lets go of what each call lent it.
+#[test]
+fn deleting_a_copy_does_not_stop_the_machine() {
+    let m = Machine::with_cpus(16, 4);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Endpoint, 0, FREE, 1);
+    m.retype(ut, T::Frame, 12, FREE + 1, 1);
+    let t = a_thread_on_each(&m, ut, 2)[0];
+    m.on(1);
+    assert!(m.raw(S::Recv as u64, [FREE, 0, 0, 0, 0, 0]).blocked);
+    m.on(0);
+    let at = FREE + 100;
+    let globals = m.k.global_entries();
+    for round in 0..4 {
+        for i in 0..100 {
+            let sibling = u64::from(i % 3 == 0);
+            m.ok(S::CapCopy, [SLOT_CAPSPACE, at + i, FREE + i % 2, 15, 0, sibling]);
+        }
+        for i in 0..100 {
+            m.ok(S::CapDelete, [at + i, 0, 0, 0, 0, 0]);
+            assert!(m.cap(at + i).is_none());
+        }
+        // The slots used again: once, for all of them, every processor
+        // must have left the kernel since.
+        assert!(m.k.global_entries() - globals <= round, "{} entries took every lock", m.k.global_entries() - globals);
+    }
+    assert!(m.k.thread_view(t).state == RECEIVING, "whoever waits through another capability still does");
+    assert_eq!(m.k.check_queue(m.cap(FREE).unwrap().obj, false), Ok(()));
+}
+
+/// What a deletion without every lock must leave to one with them.
+#[test]
+fn deleting_a_copy_still_ends_what_goes_with_it() {
+    let m = Machine::with_cpus(16, 4);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Endpoint, 0, FREE, 1);
+    m.retype(ut, T::Frame, 12, FREE + 1, 1);
+    m.retype(ut, T::Notification, 0, FREE + 2, 1);
+    let copy = |to: u64, from: u64| m.ok(S::CapCopy, [SLOT_CAPSPACE, to, from, 15, 0, 1]);
+    let delete = |slot: u64| m.ok(S::CapDelete, [slot, 0, 0, 0, 0, 0]);
+    let (a, b) = (FREE + 100, FREE + 101);
+    let t = a_thread_on_each(&m, ut, 4);
+    // A call that waits, and one received and not answered, through the
+    // copy deleted.
+    copy(a, FREE);
+    for cpu in [2, 3] {
+        m.on(cpu);
+        assert!(m.raw(S::Call as u64, [a, 0, 0, 0, 0, 0]).blocked);
+    }
+    m.on(1);
+    m.raw(S::Recv as u64, [FREE, 0, 0, 0, 0, 0]);
+    m.on(0);
+    delete(a);
+    for i in [1, 2] {
+        assert_eq!((m.k.thread_view(t[i]).state, m.status(t[i])), (RUNNABLE, Error::Gone as u64), "a call outlived its capability");
+    }
+    assert_eq!(m.k.check_queue(m.cap(FREE).unwrap().obj, false), Ok(()));
+    // A receive listening through the copy.
+    copy(a, FREE + 2);
+    m.settle(1);
+    assert!(m.raw(S::Recv as u64, [listening(FREE, a), 0, 0, 0, 0, 0]).blocked);
+    m.on(0);
+    delete(a);
+    assert_eq!((m.k.thread_view(t[0]).state, m.status(t[0])), (RUNNABLE, Error::Gone as u64), "it listens through a slot that is empty");
+    // A mapping made through the copy.
+    copy(a, FREE + 1);
+    let va = 0x5000_0000;
+    m.ok(S::Map, [SLOT_ASPACE, a, va, 3, 0, 0]);
+    delete(a);
+    m.ok(S::Map, [SLOT_ASPACE, FREE + 1, va, 3, 0, 0]);
+    m.ok(S::Unmap, [FREE + 1, 0, 0, 0, 0, 0]);
+    // What derives from the copy.
+    copy(a, FREE);
+    m.ok(S::CapCopy, [SLOT_CAPSPACE, b, a, 15, 7, 0]);
+    delete(a);
+    assert!(m.cap(b).is_none(), "a capability outlived what it was derived from");
+    // A watch on it, and the last capability of all.
+    copy(a, FREE);
+    m.ok(S::CapNotice, [a, FREE + 2, b, 4, 0, 0]);
+    delete(a);
+    m.ok(S::Recv, [FREE + 2, 1, 0, 0, 0, 0]);
+    assert_eq!(m.arg(m.root, 0), 4, "the notice of a deleted capability");
+    m.settle(1);
+    assert!(m.raw(S::Recv as u64, [FREE, 0, 0, 0, 0, 0]).blocked);
+    m.on(0);
+    delete(FREE);
+    assert_eq!((m.k.thread_view(t[0]).state, m.status(t[0])), (RUNNABLE, Error::Gone as u64), "the endpoint is gone");
+    assert_eq!(m.k.check_runqueues(), Ok(()));
+}
+
+/// A slot emptied without every lock, and named as the place for a
+/// capability that comes in a message: the capability arrives, whether the
+/// receiver waits, the caller does, or it comes with the answer.
+#[test]
+fn a_capability_arrives_in_a_slot_just_emptied() {
+    use silica_abi::{IPC_CAP_DUPLICATE, IPC_CAPS, IPC_RECV};
+    let (m, t) = two_processors();
+    let (ut, _) = m.big_untyped();
+    let (frame, here, there) = (FREE + 5, FREE + 6, FREE + 7);
+    m.retype(ut, T::Frame, 12, frame, 1);
+    m.retype(ut, T::Frame, 13, FREE + 8, 1);
+    m.ok(S::ThreadConfigure, [FREE + 2, KEEP, KEEP, KEEP, FREE + 8, 0]);
+    let (mine, its) = (m.cap(SLOT_IPCBUF).unwrap().obj, m.cap(FREE + 8).unwrap().obj);
+    for (buffer, slot) in [(mine, here), (its, there)] {
+        poke(&m, buffer, IPC_RECV, 0, slot);
+        poke(&m, buffer, IPC_CAPS, 0, frame | IPC_CAP_DUPLICATE << 60);
+    }
+    let with_one = MsgInfo::with_caps(0, 0, 1).0;
+    let empty_again = |slot: u64| {
+        m.on(0);
+        if m.cap(slot).is_none() {
+            m.ok(S::CapCopy, [SLOT_CAPSPACE, slot, frame, 15, 0, 1]);
+        }
+        m.ok(S::CapDelete, [slot, 0, 0, 0, 0, 0]);
+    };
+    for waits in [true, false, true, false] {
+        empty_again(there);
+        let call = || {
+            m.on(0);
+            assert!(m.raw(S::Call as u64, [FREE + 1, with_one, 0, 0, 0, 0]).blocked);
+        };
+        let receive = || {
+            m.settle(1);
+            m.raw(S::Recv as u64, [FREE, 0, 0, 0, 0, 0]);
+        };
+        if waits {
+            receive();
+            call();
+        } else {
+            call();
+            receive();
+        }
+        assert_eq!(MsgInfo(m.arg(t, 1)).caps(), 1, "the capability was dropped on the way");
+        assert_eq!(m.cap(there).unwrap().obj, m.cap(frame).unwrap().obj);
+        // The slot for the answer's is emptied by the server, late.
+        m.settle(1);
+        if m.cap(here).is_none() {
+            assert_eq!(m.raw(S::CapCopy as u64, [SLOT_CAPSPACE, here, frame, 15, 0, 1]).status, 0);
+        }
+        assert_eq!(m.raw(S::CapDelete as u64, [here, 0, 0, 0, 0, 0]).status, 0);
+        assert_eq!(m.raw(S::ReplyRecv as u64, [0, with_one, 0, 0, 0, 0]).status, 0);
+        m.settle(0);
+        assert_eq!((m.status(m.root), MsgInfo(m.arg(m.root, 1)).caps()), (0, 1), "the answer's capability was dropped");
+    }
+}
+
 #[test]
 fn calls_between_threads_of_one_processor_take_only_that_processors_lock() {
     let (m, t) = two_processors();

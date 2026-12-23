@@ -1098,7 +1098,8 @@ fn a_context_that_owes_many_bursts_waits_for_them_once() {
     assert!(!r.blocked && r.status == 0, "{:?}", Error::result(r.status));
     let held = m.k.hal.now.get() - before;
     // Its next is held back.
-    let r = m.sys_as(slow, S::CapDelete, [FREE + 5, 0, 0, 0, 0, 0]);
+    let back = [SLOT_CAPSPACE, FREE + 6, FREE + 5, 0, 0, 0];
+    let r = m.sys_as(slow, S::CapMove, back);
     assert!(r.blocked && m.k.thread_view(slow).state == THROTTLED, "a context owing {} us was not held back", held / 1000);
     // What it owes is at most the time the clock moved, and comes back in
     // that time over its share of two processors.
@@ -1106,7 +1107,7 @@ fn a_context_that_owes_many_bursts_waits_for_them_once() {
     m.k.hal.now.set(from + held * 1000 * 2 / GLOBAL_SHARE + 1);
     m.tick();
     assert_eq!(m.k.thread_view(slow).state, RUNNABLE);
-    let r = m.sys_as(slow, S::CapDelete, [FREE + 5, 0, 0, 0, 0, 0]);
+    let r = m.sys_as(slow, S::CapMove, back);
     assert!(
         !r.blocked && r.status == 0,
         "a context that owed {} us and waited {} ms for all of it was held back again",
@@ -1452,8 +1453,7 @@ fn destroying_an_address_space_of_many_mappings_stops_for_a_processor_waiting() 
     assert_eq!(mapped(&m), 1, "only the frame mapped again is mapped");
 }
 
-/// A fault whose fault endpoint another processor owns, or nobody yet,
-/// is sent holding every lock, and faults cost a program nothing to make:
+/// A fault whose fault endpoint another processor owns is sent holding every lock, and faults cost a program nothing to make:
 /// unlike a system call that takes every lock, they were never paid for
 /// (the 2026-11-27 audit: M10). They are now, out of the same share of the
 /// faulting thread's context: a flood of them is held back (the thread
@@ -1466,13 +1466,15 @@ fn a_flood_of_faults_that_take_every_lock_is_held_back() {
     let (ut, _) = m.big_untyped();
     m.spawn(ut, FREE + 20);
     m.move_to(FREE + 20, 1);
-    m.settle(1);
-    m.on(0);
     m.retype(ut, T::SchedContext, 0, FREE, 1);
     m.ok(S::SchedConfigure, [FREE, SCHED_FAIR, SCHED_DEFAULT_WEIGHT, 0, 0, SLOT_SCHED]);
-    // Nobody receives on the fault endpoint: it is no processor's, so each
-    // fault sent to it takes every lock.
+    // Whoever receives on the fault endpoint is on the other processor and
+    // takes the first fault only: it is that one's, so each fault sent to
+    // it takes every lock.
     m.retype(ut, T::Endpoint, 0, FREE + 1, 1);
+    m.settle(1);
+    assert!(m.raw(S::Recv as u64, [FREE + 1, 0, 0, 0, 0, 0]).blocked);
+    m.on(0);
     // During each fault every reading of the clock is 100 us later than
     // the last: a fault that takes every lock holds them that long at least,
     // so the context's burst is spent in tens of faults, not hundreds. Each

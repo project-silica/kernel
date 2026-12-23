@@ -6,7 +6,7 @@ use crate::mem::Paddr;
 use crate::thread::{INACTIVE, IPC_CALL, IPC_FAULT, IPC_GRANT, IPC_PARKED, RECEIVING, REPLY, SENDING};
 use silica_abi::{Error, FAULT_CONTINUE, FAULT_LABEL, FAULT_MAP, FAULT_RESUME, Fault, LISTEN_SHIFT, MsgInfo, ObjectType, Rights};
 
-const SENDERS: u64 = 1;
+pub(crate) const SENDERS: u64 = 1;
 pub(crate) const RECEIVERS: u64 = 2;
 
 /// The queue holds one call waiting for its answer (a parked caller).
@@ -167,11 +167,7 @@ impl<H: Hal> Kernel<H> {
             && info.caps() > 0
             && let Some((src, dst)) = buffers
         {
-            let lock_cdt = self.ncpu() > 1 && !self.global.get();
-            if lock_cdt {
-                let me = self.me();
-                self.cdt_lock.lock_while(|began| self.lock_wait_turn(me, &self.cdt_lock, began));
-            }
+            let lock_cdt = self.lock_cdt();
             let mut types = 0u64;
             for i in 0..info.caps() {
                 let o = (i * 8) as u64;
@@ -199,9 +195,7 @@ impl<H: Hal> Kernel<H> {
                 types |= (self.slot(d).meta.get() & 0xFF) << (passed * 8);
                 passed += 1;
             }
-            if lock_cdt {
-                self.cdt_lock.unlock();
-            }
+            self.unlock_cdt(lock_cdt);
             self.phys.word(dst + silica_abi::IPC_RECV_TYPES as u64).set(types);
         }
         t.regs[H::ARG[1]].set(MsgInfo::with_caps(info.label(), words, passed).0);
@@ -702,7 +696,7 @@ impl<H: Hal> Kernel<H> {
             return;
         }
         let th = self.thread(t);
-        let global = self.ncpu() > 1 && !th.fault_ep.cap().is_some_and(|c| self.queue_is_local(self.held(), t, &c));
+        let global = self.ncpu() > 1 && !th.fault_ep.cap().is_some_and(|c| self.queue_is_local(self.held(), t, &c, Some(0)));
         if global {
             // Paid for as a system call that takes every lock is: a context
             // that has used its share waits, then faults again. Only a
@@ -836,12 +830,10 @@ impl<H: Hal> Kernel<H> {
         }
         let r = q.head.get();
         let (th, rt) = (self.thread(t), self.thread(r));
-        let local = |x: Paddr| x == 0 || self.thread(x).cpu.get() == me;
         if rt.cpu.get() != me
             || rt.caller.get() != 0
             || rt.park.get() != 0
             || rt.deadline.get() != 0
-            || !local(th.caller.get())
             || self.me().direct.get() != 0
             || !self.fast_words_fit(t, r, info.words())
         {
@@ -880,14 +872,7 @@ impl<H: Hal> Kernel<H> {
         }
         let r = q.head.get();
         let rt = self.thread(r);
-        let local = |x: Paddr| x == 0 || self.thread(x).cpu.get() == me;
-        if rt.cpu.get() != me
-            || rt.caller.get() != 0
-            || rt.park.get() != 0
-            || rt.deadline.get() != 0
-            || !local(th.caller.get())
-            || self.me().direct.get() != 0
-        {
+        if rt.cpu.get() != me || rt.caller.get() != 0 || rt.park.get() != 0 || rt.deadline.get() != 0 || self.me().direct.get() != 0 {
             return false;
         }
         th.fault[0].set(kind as u64);
@@ -1042,17 +1027,14 @@ impl<H: Hal> Kernel<H> {
         let th = self.thread(t);
         let local = |x: Paddr| x == 0 || self.thread(x).cpu.get() == me;
         let wq = self.queue(wake.obj);
-        if wq.owner.get() != me + 1 || wq.kind.get() == PARKED || !local(th.caller.get()) {
+        if wq.owner.get() != me + 1 || wq.kind.get() == PARKED {
             return false;
         }
-        // Whom the signal wakes: the thread waiting on the notification
-        // (and its caller, as `queue_is_local` asks of a head), or its
-        // listener and the endpoint that one waits on (`listener_is_local`).
-        if wq.kind.get() == RECEIVERS {
-            let w = wq.head.get();
-            if !local(w) || !local(self.thread(w).caller.get()) {
-                return false;
-            }
+        // Whom the signal wakes: the thread waiting on the notification, or
+        // its listener and the endpoint that one waits on
+        // (`listener_is_local`).
+        if wq.kind.get() == RECEIVERS && !local(wq.head.get()) {
+            return false;
         }
         let l = wq.listener().get();
         if l != 0 && (!local(l) || (self.listener(wake.obj) != 0 && self.queue(self.thread(l).blocked_on.get()).owner.get() != me + 1)) {
