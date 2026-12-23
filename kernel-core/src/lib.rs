@@ -1,5 +1,5 @@
 //! Arch-free kernel logic. Everything here builds for the host so it can be
-//! tested without an emulator (`spec/ARCHITECTURE.md` section 12).
+//! tested without an emulator (`spec/SPEC.md` section 6.2).
 //!
 //! `unsafe` is confined to [`mem`], which turns physical addresses into
 //! object references (`spec/UNSAFE_MODULES.md`).

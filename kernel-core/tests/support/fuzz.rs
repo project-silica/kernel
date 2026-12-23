@@ -1,4 +1,4 @@
-//! The syscall fuzzer's interpreter (`spec/TESTING.md` section 3): turns a
+//! The syscall fuzzer's interpreter (`spec/SPEC.md` section 6.2): turns a
 //! byte string into syscalls, faults, timer ticks and pending interrupts
 //! made by four threads on two processors that share the root task's
 //! CapSpace and address space, then checks what must hold whatever they did:

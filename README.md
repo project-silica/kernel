@@ -1,6 +1,6 @@
 # kernel
 
-The Silica capability microkernel (`no_std`, zero heap, zero external runtime crates) and its ABI/boot/syscall crates. See [spec/INVARIANTS.md](../spec/INVARIANTS.md) and [spec/DESIGN_SPACE.md](../spec/DESIGN_SPACE.md).
+The Silica capability microkernel (`no_std`, zero heap, zero external runtime crates) and its ABI/boot/syscall crates. See [spec/SPEC.md](../spec/SPEC.md) sections 1 to 5.
 
 ## Workspace Crates
 

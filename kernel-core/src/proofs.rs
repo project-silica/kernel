@@ -1,5 +1,5 @@
-//! Kani proofs about the capability system (`spec/TESTING.md` section 3,
-//! `spec/MILESTONES.md` M2). What is proved, and what only tested, is said
+//! Kani proofs about the capability system (`spec/SPEC.md` sections 6.2
+//! and 7, M2). What is proved, and what only tested, is said
 //! exactly here, because a reader trusts a proof further than a test:
 //!
 //! - **Proved here** (`copy_never_amplifies`): a single derive or duplicate

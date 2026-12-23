@@ -1,5 +1,5 @@
 //! What the arch-free kernel needs from an architecture
-//! (`spec/ARCHITECTURE.md` section 6, HAL). Implemented once per
+//! (`spec/SPEC.md` section 3, HAL). Implemented once per
 //! architecture in `kernel/arch/` and once for the host tests.
 
 use crate::mem::{Paddr, Phys};

@@ -1,5 +1,5 @@
 //! The reference model for capabilities, Untyped memory and address spaces
-//! (`spec/TESTING.md` section 3): a slow, plain description of what every
+//! (`spec/SPEC.md` section 6.2): a slow, plain description of what every
 //! capability and memory syscall must do, compared with the kernel after
 //! each of a long random sequence of operations.
 //!

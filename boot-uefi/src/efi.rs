@@ -1,5 +1,5 @@
 //! The UEFI definitions the loader needs (UEFI 2.10). No external crate:
-//! `uefi` is not on the allowlist (`spec/ARCHITECTURE.md` section 12).
+//! `uefi` is not on the allowlist (`spec/SPEC.md` section 4).
 
 use core::ffi::c_void;
 

@@ -1394,7 +1394,7 @@ fn smp_stress(rounds: u64, revoke: bool) -> T {
                 ENOUGH.store(1, SeqCst);
             }
             // A revoke fails the calls in flight through the capability
-            // (spec/ARCHITECTURE.md section 6, IPC). Revoking again before
+            // (spec/SPEC.md section 3, IPC). Revoking again before
             // any call could finish would starve the clients by design, so
             // the capability stays granted for 20 microseconds: longer than
             // a cross-processor round trip, short enough that thousands of
@@ -1783,7 +1783,7 @@ fn bench_unmap_shared() {
 
 fn bench_timer() {
     let n = new(ObjectType::Notification, 0);
-    // As many as every other micro-benchmark takes (spec/TESTING.md 4.1),
+    // As many as every other micro-benchmark takes (spec/SPEC.md section 6.3),
     // so the 99th percentile rests on a hundred samples, not five.
     let count = 10_000;
     for i in 0..count {
@@ -1801,7 +1801,7 @@ fn bench_timer() {
 /// 2 ms (the last bucket holds everything later; the maximum is kept apart).
 static LATENCY: [AtomicU64; 20_001] = [const { AtomicU64::new(0) }; 20_001];
 
-/// Scheduling latency under load (spec/TESTING.md section 4.2): every
+/// Scheduling latency under load (spec/SPEC.md section 6.3): every
 /// processor busy with a thread of its own address space that computes and
 /// never waits, and on processor 0, beside its load, a thread that sleeps
 /// 1 ms at a time for `seconds` seconds, timing how late it runs again.
