@@ -1430,6 +1430,59 @@ fn t_smp_revoke() -> T {
     smp_stress(1_000_000, true)
 }
 
+/// Blocks [`clear_thread`] has had the kernel clear; `u64::MAX`: it failed.
+static CLEARED: AtomicU64 = AtomicU64::new(0);
+
+/// A thread that has a large frame made again and again, and with it the
+/// kernel clear it. `arg`: the frame's slot; its Untyped is in the one before.
+extern "C" fn clear_thread(arg: u64) -> ! {
+    let (ut, frame) = (Cap((arg & 0xFFFF_FFFF) - 1), arg & 0xFFFF_FFFF);
+    loop {
+        // SAFETY: a frame mapped nowhere, the one thing made from its Untyped.
+        if retype(ut, ObjectType::Frame, CLEAR_BITS, SPACE, frame, 1).is_err() || unsafe { cap_revoke(ut) }.is_err() {
+            CLEARED.store(u64::MAX, SeqCst);
+            finish(arg);
+        }
+        CLEARED.fetch_add(1, SeqCst);
+    }
+}
+
+const CLEAR_BITS: u8 = 25;
+
+/// A processor that clears a large block for a program stops at every
+/// 256 KiB for whoever waits for its lock, and that one must have it then.
+/// The program made its call again and took the lock back first, each time
+/// until the whole block was clear: a call on another processor that takes
+/// every lock waited 50 ms (the parallel compiler run, 2026-12-23).
+fn t_smp_clear() -> T {
+    need_cpus(2)?;
+    let _ut = new(ObjectType::Untyped, CLEAR_BITS);
+    let (cleared, moved) = (slot(), [slot(), slot()]);
+    let ep = new(ObjectType::Endpoint, 0);
+    cap_derive(SPACE, moved[0], ep, Rights::ALL, 0).map_err(|_| "copy")?;
+    CLEARED.store(0, SeqCst);
+    let (t, _) = spawn_on(1, clear_thread, cleared, Cap::NONE);
+    wait_for(&CLEARED, 1)?;
+    let mut calls = 0u64;
+    let from = CLEARED.load(SeqCst);
+    // Few enough that the time they take is within what the context has in
+    // hand (`GLOBAL_BURST_NS`).
+    while calls < 64 && CLEARED.load(SeqCst) != u64::MAX {
+        let (s, d) = (moved[(calls % 2) as usize], moved[(calls % 2 ^ 1) as usize]);
+        cap_move(SPACE, d, Cap(s)).map_err(|_| "move")?;
+        calls += 1;
+    }
+    let blocks = CLEARED.load(SeqCst);
+    // SAFETY: the test's own thread, which holds nothing.
+    let _ = unsafe { cap_delete(t) };
+    if blocks == u64::MAX {
+        return Err("the clearing thread's calls failed");
+    }
+    println!("smp_clear: {calls} calls that take every lock while {} blocks of {} MiB were cleared", blocks - from, 1 << (CLEAR_BITS - 20));
+    // A block is 128 stops: a call waits for one of them, or two.
+    if blocks - from > 8 { Err("a call waited until a whole block was clear") } else { Ok(()) }
+}
+
 static TIMEOUT_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 const STOP: usize = 5;
 const GOT: usize = 0;
@@ -2443,6 +2496,7 @@ const TESTS: &[(&str, fn() -> T)] = &[
     ("smp_shootdown", t_smp_shootdown),
     ("smp_stress", t_smp_stress),
     ("smp_revoke", t_smp_revoke),
+    ("smp_clear", t_smp_clear),
     ("smp_timeouts", t_smp_timeouts),
     // A time judged under emulation is the emulator's: amd64 runs on KVM.
     #[cfg(target_arch = "x86_64")]

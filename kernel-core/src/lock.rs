@@ -51,7 +51,27 @@ impl Lock {
     pub fn unlock(&self) {
         self.0.store(false, Ordering::Release);
     }
+    /// Let go of the lock, held, so that whoever waits for it has it, and
+    /// take it again as [`Lock::lock_while`] does. Whoever lets a lock go
+    /// and takes it back at once is there first every time: the one that
+    /// waits has yet to see it free. It is given a few of its turns.
+    pub fn give_way(&self, waiting: impl FnMut(bool)) {
+        self.unlock();
+        for _ in 0..GIVE_WAY {
+            if self.0.load(Ordering::Relaxed) {
+                break;
+            }
+            spin();
+        }
+        self.lock_while(waiting);
+    }
 }
+
+/// Turns [`Lock::give_way`] leaves a lock free for, unless it is taken.
+/// A turn of [`Lock::lock_while`] in the kernel is a few times as long as
+/// one of these: two or three of the waiting processor's, a microsecond or
+/// two at most.
+const GIVE_WAY: usize = 32;
 
 /// From holding `mine` to holding every lock in `all` (which includes
 /// `mine`), taken in order so two processors doing this cannot deadlock.

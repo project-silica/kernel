@@ -577,6 +577,7 @@ impl<H: Hal> Kernel<H> {
         let a = [g(0), g(1), g(2), g(3), g(4), g(5)];
         if s == Syscall::Retype && self.retype_clears(t, &a) {
             r[H::IP].set(r[H::IP].get().wrapping_sub(H::SYSCALL_LEN));
+            self.give_way(me);
             return;
         }
         let mut global = !self.is_local(s, t, &a);

@@ -671,6 +671,17 @@ impl<H: Hal> Kernel<H> {
         entry == now && seen != sum
     }
 
+    /// The current call stops halfway, to be made again: another processor
+    /// that waits for this one's lock has it first. Who the thread's
+    /// processor runs next, and whether that is still this thread, is for
+    /// the way out to look at.
+    pub(crate) fn give_way(&self, me: &Cpu) {
+        if self.ncpu() > 1 {
+            me.lock.give_way(|began| self.lock_wait_turn(me, &me.lock, began));
+            me.dirty.set(true);
+        }
+    }
+
     /// Turns the other processors have spent waiting for a lock, ever: one
     /// waits while this moves. Their locks need not be held.
     pub(crate) fn turns_waited(&self) -> u64 {
