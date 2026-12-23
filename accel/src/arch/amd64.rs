@@ -256,3 +256,32 @@ mod tests {
         assert_eq!(features(&[!(1 << 1), !(1 << 29), !0, !0]), Features::NONE);
     }
 }
+
+/// Every AMD64 processor takes square roots. Rounding came with SSE4.1,
+/// which Silica's programs are built for.
+macro_rules! float {
+    ($name:ident, $float:ident, $set:ident, $sqrt:ident, $round:ident, $get:ident) => {
+        pub mod $name {
+            use core::arch::x86_64::*;
+            #[inline]
+            pub fn sqrt(x: $float) -> $float {
+                // SAFETY: SSE2 is part of the architecture.
+                unsafe { $get($sqrt($set(x))) }
+            }
+            #[cfg(not(target_feature = "sse4.1"))]
+            crate::float::rounding!($float);
+            #[cfg(target_feature = "sse4.1")]
+            float!(@$float, $set, $round, $get, floor _MM_FROUND_TO_NEG_INF ceil _MM_FROUND_TO_POS_INF
+                trunc _MM_FROUND_TO_ZERO round_ties_even _MM_FROUND_TO_NEAREST_INT);
+        }
+    };
+    (@$float:ident, $set:ident, $round:ident, $get:ident, $($op:ident $way:ident)*) => {
+        $(#[inline]
+        pub fn $op(x: $float) -> $float {
+            // SAFETY: the program is built for processors with SSE4.1.
+            unsafe { $get($round::<{ $way | _MM_FROUND_NO_EXC }>($set(x), $set(x))) }
+        })*
+    };
+}
+float!(single, f32, _mm_set_ss, _mm_sqrt_ss, _mm_round_ss, _mm_cvtss_f32);
+float!(double, f64, _mm_set_sd, _mm_sqrt_pd, _mm_round_sd, _mm_cvtsd_f64);

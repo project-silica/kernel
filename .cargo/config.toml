@@ -7,3 +7,15 @@ directory = "vendor"
 
 [net]
 offline = true
+
+# The kernel is built for Rust's own bare-metal targets. A panic's backtrace
+# follows the frame pointers. The Arm64 target would link at a fixed address,
+# and describe every function to an unwinder there is none of.
+[target.x86_64-unknown-none]
+rustflags = ["-Cforce-frame-pointers=yes"]
+
+[target.aarch64-unknown-none-softfloat]
+rustflags = ["-Cforce-frame-pointers=yes", "-Cforce-unwind-tables=no", "-Crelocation-model=pie"]
+
+[target.riscv64gc-unknown-none-elf]
+rustflags = ["-Cforce-frame-pointers=yes"]

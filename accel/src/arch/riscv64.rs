@@ -34,3 +34,22 @@ pub unsafe fn crc32(crc: u32, data: &[u8]) -> u32 {
 pub unsafe fn sha256(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
     crate::sha256::portable(h, blocks);
 }
+
+/// The F and D extensions take square roots; rounding came later (Zfa).
+macro_rules! float {
+    ($name:ident, $float:ident, $sqrt:literal) => {
+        pub mod $name {
+            crate::float::rounding!($float);
+            #[inline]
+            pub fn sqrt(x: $float) -> $float {
+                let root;
+                // SAFETY: Silica's programs have F and D, and the
+                // instruction touches only its registers.
+                unsafe { core::arch::asm!($sqrt, out(freg) root, in(freg) x, options(pure, nomem, nostack)) };
+                root
+            }
+        }
+    };
+}
+float!(single, f32, "fsqrt.s {}, {}");
+float!(double, f64, "fsqrt.d {}, {}");
