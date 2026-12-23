@@ -26,7 +26,7 @@ mod sync {
 #[path = "../src/lock.rs"]
 mod lock;
 
-use lock::{Leave, Lock, Presence, Shoot, Word, go_global, go_local, go_pair};
+use lock::{Leave, Lock, Presence, Shoot, Word, go_global, go_local, go_pair, outwait};
 use loom::cell::UnsafeCell;
 use loom::sync::atomic::{AtomicBool, Ordering, fence};
 use loom::sync::{Arc, Notify};
@@ -54,7 +54,7 @@ impl Machine {
     /// A kernel entry that goes global: everybody's state.
     fn global(&self, me: usize) {
         self.locks[me].lock();
-        go_global(&self.locks[me], self.locks.iter(), |_, _| {});
+        go_global(&self.locks[me], self.locks.iter(), Lock::lock);
         self.shared.with_mut(|p| unsafe { *p += 1 });
         for c in &self.cpu {
             c.with_mut(|p| unsafe { *p += 10 });
@@ -115,7 +115,7 @@ impl Three {
     }
     fn pair(&self, me: usize, other: usize) {
         self.locks[me].lock();
-        go_pair(&self.locks[me], &self.locks[other], other < me, |_, _| {});
+        go_pair(&self.locks[me], &self.locks[other], other < me, Lock::lock);
         for c in [me, other] {
             self.cpu[c].with_mut(|p| unsafe { *p += 1 });
         }
@@ -124,7 +124,7 @@ impl Three {
     }
     fn global(&self, me: usize) {
         self.locks[me].lock();
-        go_global(&self.locks[me], self.locks.iter(), |_, _| {});
+        go_global(&self.locks[me], self.locks.iter(), Lock::lock);
         for c in &self.cpu {
             c.with_mut(|p| unsafe { *p += 10 });
         }
@@ -191,7 +191,7 @@ fn a_queue_changing_owner_is_never_used_under_the_old_owners_lock_alone() {
         // Processor 0: a receive on a queue processor 1 owns.
         s.locks[0].lock();
         if s.owner.load(Ordering::Relaxed) == 2 {
-            go_pair(&s.locks[0], &s.locks[1], false, |_, _| {});
+            go_pair(&s.locks[0], &s.locks[1], false, Lock::lock);
             // Looked at again with both locks held.
             if s.owner.load(Ordering::Relaxed) == 2 {
                 s.queue.with_mut(|p| unsafe { *p += 10 });
@@ -571,7 +571,7 @@ fn memory_is_zeroed_by_one_processor_at_a_time_and_never_once_it_is_an_object() 
                 thread::yield_now();
                 continue;
             }
-            go_global(&s.locks[me], s.locks.iter(), |_, _| {});
+            go_global(&s.locks[me], s.locks.iter(), Lock::lock);
             s.made.with_mut(|made| unsafe {
                 if !*made {
                     assert_eq!(s.aux.get(), PIECES * 2);
@@ -647,74 +647,283 @@ fn cdt_lock_publishes_slot_cleanly_to_concurrent_reader() {
     });
 }
 
-/// `Kernel::delete_copy` empties a slot, and `Kernel::may_fill` decides
-/// whether it is filled again, while another processor reads it holding its
-/// own lock alone: the reader finds the old capability, the new one or none,
-/// and never the type of one with the object of the other. The slot is
-/// filled after an entry that took every lock, whichever processor's.
+/// What tells a processor that all others have left the kernel since it let
+/// go of something (`Kernel::stamp`, `Kernel::is_settled`,
+/// `Kernel::outwait`, `Kernel::go_global`).
+struct Settling<const N: usize> {
+    locks: [Lock; N],
+    cdt_lock: Lock,
+    begun: Word,
+    settled: Word,
+}
+
+impl<const N: usize> Settling<N> {
+    fn new() -> Settling<N> {
+        Settling { locks: std::array::from_fn(|_| Lock::new()), cdt_lock: Lock::new(), begun: Word::new(), settled: Word::new() }
+    }
+    /// The stamp of what `me` lets go of now, holding the tree's lock.
+    fn stamp(&self) -> u64 {
+        self.begun.get() + 1
+    }
+    fn is_settled(&self, stamp: u64) -> bool {
+        stamp <= self.settled.get()
+    }
+    fn with_tree<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.cdt_lock.lock();
+        let r = f();
+        self.cdt_lock.unlock();
+        r
+    }
+    /// Holding `me`'s lock, which is let go of meanwhile.
+    fn outwait(&self, me: usize) {
+        let pass = self.with_tree(|| {
+            self.begun.set(self.begun.get() + 1);
+            self.begun.get()
+        });
+        outwait(&self.locks[me], self.locks.iter().enumerate().filter(|(i, _)| *i != me).map(|(_, l)| l), Lock::lock);
+        self.with_tree(|| self.settled.set(self.settled.get().max(pass)));
+    }
+    fn global(&self, me: usize) {
+        go_global(&self.locks[me], self.locks.iter(), Lock::lock);
+        self.begun.set(self.begun.get() + 1);
+        self.settled.set(self.begun.get());
+        go_local(me, self.locks.iter());
+    }
+}
+
+/// `Kernel::empty` empties a slot, and `Kernel::may_fill` decides whether it
+/// is filled again, while another processor reads it holding its own lock
+/// alone: the reader finds the old capability, the new one or none, and
+/// never the type of one with the object of the other. The slot is filled
+/// once every processor has left the kernel, whichever of them saw to it.
 #[test]
 fn a_slot_emptied_and_filled_again_is_never_read_half_and_half() {
     struct S {
-        locks: [Lock; 2],
-        cdt_lock: Lock,
-        globals: Word,
+        k: Settling<2>,
         obj: Word,
         meta: Word,
     }
-    impl S {
-        fn global(&self, me: usize, then: impl Fn()) {
-            go_global(&self.locks[me], self.locks.iter(), |_, _| {});
-            self.globals.set(self.globals.get() + 1);
-            then();
-            go_local(me, self.locks.iter());
-        }
-        fn fill(&self) {
-            self.obj.set(2);
-            self.meta.publish(2);
-        }
-    }
-    loom::model(|| {
-        let s = Arc::new(S {
-            locks: [Lock::new(), Lock::new()],
-            cdt_lock: Lock::new(),
-            globals: Word::new(),
-            obj: Word::new(),
-            meta: Word::new(),
-        });
+    let mut b = loom::model::Builder::new();
+    b.preemption_bound = Some(3);
+    b.check(|| {
+        let s = Arc::new(S { k: Settling::new(), obj: Word::new(), meta: Word::new() });
         s.obj.set(1);
         s.meta.publish(1);
         let other = {
             let s = s.clone();
             thread::spawn(move || {
-                s.locks[0].lock();
-                s.cdt_lock.lock();
-                s.meta.publish((s.globals.get() + 1) << 8);
-                s.cdt_lock.unlock();
-                s.locks[0].unlock();
+                s.k.locks[0].lock();
+                s.k.with_tree(|| s.meta.publish(s.k.stamp() << 8));
+                s.k.locks[0].unlock();
 
-                s.locks[0].lock();
-                s.cdt_lock.lock();
-                let settled = s.meta.get() >> 8 <= s.globals.get();
-                if settled {
-                    s.fill();
+                s.k.locks[0].lock();
+                let fill = || {
+                    s.k.with_tree(|| {
+                        let settled = s.k.is_settled(s.meta.get() >> 8);
+                        if settled {
+                            s.obj.set(2);
+                            s.meta.publish(2);
+                        }
+                        settled
+                    })
+                };
+                if !fill() {
+                    s.k.outwait(0);
+                    assert!(fill(), "waiting once is enough");
                 }
-                s.cdt_lock.unlock();
-                if !settled {
-                    s.global(0, || s.fill());
-                }
-                s.locks[0].unlock();
+                s.k.locks[0].unlock();
             })
         };
-        s.locks[1].lock();
+        s.k.locks[1].lock();
         let ty = s.meta.load_acquire() & 0xFF;
         if ty != 0 {
             assert_eq!(s.obj.get(), ty, "the type of one capability with the object of another");
         }
-        s.locks[1].unlock();
-        s.locks[1].lock();
-        s.global(1, || {});
-        s.locks[1].unlock();
+        s.k.locks[1].unlock();
+        s.k.locks[1].lock();
+        s.k.global(1);
+        s.k.locks[1].unlock();
         other.join().unwrap();
+    });
+}
+
+/// The last capability to a piece of memory is deleted under the tree's lock
+/// alone (`Kernel::delete_beside`) while another processor may just have
+/// looked it up and be using the memory: the memory is used again only once
+/// that one has left the kernel. Both do as much at once, each with a
+/// capability of its own, and neither waits for the other for ever.
+#[test]
+fn memory_let_go_of_is_reused_only_after_whoever_found_it_has_left() {
+    struct S {
+        k: Settling<2>,
+        metas: [Word; 2],
+        memory: [UnsafeCell<u32>; 2],
+    }
+    let one = |s: &S, me: usize| {
+        // Uses the other's memory, if there is a capability to it.
+        s.k.locks[me].lock();
+        if s.metas[1 - me].load_acquire() & 0xFF != 0 {
+            s.memory[1 - me].with(|p| assert_eq!(unsafe { *p }, 1, "memory used for something else"));
+        }
+        s.k.locks[me].unlock();
+        // Deletes the capability to its own, and makes something of it.
+        s.k.locks[me].lock();
+        let stamp = s.k.with_tree(|| {
+            s.metas[me].publish(s.k.stamp() << 8);
+            s.k.stamp()
+        });
+        if !s.k.with_tree(|| s.k.is_settled(stamp)) {
+            s.k.outwait(me);
+            assert!(s.k.with_tree(|| s.k.is_settled(stamp)));
+        }
+        s.memory[me].with_mut(|p| unsafe { *p = 2 });
+        s.k.locks[me].unlock();
+    };
+    let mut b = loom::model::Builder::new();
+    b.preemption_bound = Some(3);
+    b.check(move || {
+        let s = Arc::new(S { k: Settling::new(), metas: [Word::new(), Word::new()], memory: [UnsafeCell::new(1), UnsafeCell::new(1)] });
+        s.metas.iter().for_each(|m| m.publish(1));
+        let other = {
+            let s = s.clone();
+            thread::spawn(move || one(&s, 0))
+        };
+        one(&s, 1);
+        other.join().unwrap();
+    });
+}
+
+/// One processor waits for the others while a second deletes a capability
+/// that a third has found after the first had looked at it: the wait began
+/// before the deletion, so it does not count for it.
+#[test]
+fn a_wait_under_way_does_not_settle_what_is_let_go_of_meanwhile() {
+    struct S {
+        k: Settling<3>,
+        meta: Word,
+        memory: UnsafeCell<u32>,
+    }
+    let mut b = loom::model::Builder::new();
+    b.preemption_bound = Some(2);
+    b.check(|| {
+        let s = Arc::new(S { k: Settling::new(), meta: Word::new(), memory: UnsafeCell::new(1) });
+        s.meta.publish(1);
+        let waiter = {
+            let s = s.clone();
+            thread::spawn(move || {
+                s.k.locks[0].lock();
+                s.k.outwait(0);
+                s.k.locks[0].unlock();
+            })
+        };
+        let reader = {
+            let s = s.clone();
+            thread::spawn(move || {
+                s.k.locks[1].lock();
+                if s.meta.load_acquire() & 0xFF != 0 {
+                    s.memory.with(|p| assert_eq!(unsafe { *p }, 1, "memory used for something else"));
+                }
+                s.k.locks[1].unlock();
+            })
+        };
+        s.k.locks[2].lock();
+        let stamp = s.k.with_tree(|| {
+            s.meta.publish(s.k.stamp() << 8);
+            s.k.stamp()
+        });
+        s.k.locks[2].unlock();
+        thread::yield_now();
+        s.k.locks[2].lock();
+        if s.k.with_tree(|| s.k.is_settled(stamp)) {
+            s.memory.with_mut(|p| unsafe { *p = 2 });
+        }
+        s.k.locks[2].unlock();
+        waiter.join().unwrap();
+        reader.join().unwrap();
+    });
+}
+
+/// A mapped frame's capability is moved to another slot (`Kernel::move_cap`)
+/// while another processor unmaps it through the old one
+/// (`Kernel::unmap_frame`): the address space's list names the slot that
+/// holds the mapped capability, or nothing when nothing is mapped.
+#[test]
+fn a_mapped_frame_is_moved_or_unmapped_and_its_list_agrees() {
+    const MAPPED: u64 = 1;
+    const BUSY: u64 = 1 << 3;
+    struct S {
+        cpu_locks: [Lock; 2],
+        cdt_lock: Lock,
+        as_lock: Lock,
+        /// Slots 0 and 1: whether they hold it, and how it is mapped.
+        meta: [Word; 2],
+        badge: [Word; 2],
+        /// The list's only frame: its slot plus one (0: none).
+        head: Word,
+        /// The page table's entry.
+        entry: Word,
+    }
+    loom::model(|| {
+        let s = Arc::new(S {
+            cpu_locks: [Lock::new(), Lock::new()],
+            cdt_lock: Lock::new(),
+            as_lock: Lock::new(),
+            meta: [Word::new(), Word::new()],
+            badge: [Word::new(), Word::new()],
+            head: Word::new(),
+            entry: Word::new(),
+        });
+        s.meta[0].publish(1);
+        s.badge[0].publish(MAPPED);
+        s.head.set(1);
+        s.entry.set(1);
+        let mover = {
+            let s = s.clone();
+            thread::spawn(move || {
+                s.cpu_locks[0].lock();
+                s.cdt_lock.lock();
+                let mapped = s.badge[0].load_acquire() & MAPPED != 0;
+                if mapped {
+                    s.as_lock.lock();
+                }
+                let b = s.badge[0].load_acquire();
+                let claimed = b & BUSY == 0 && (b & MAPPED != 0) == mapped && s.badge[0].swap_if(b, b | BUSY);
+                if claimed {
+                    s.badge[1].set(b);
+                    s.meta[1].publish(1);
+                    if mapped {
+                        s.head.set(2);
+                    }
+                    s.badge[0].publish(BUSY);
+                    s.meta[0].publish(0);
+                }
+                if mapped {
+                    s.as_lock.unlock();
+                }
+                s.cdt_lock.unlock();
+                s.cpu_locks[0].unlock();
+                claimed
+            })
+        };
+        s.cpu_locks[1].lock();
+        let mut unmapped = false;
+        if s.meta[0].load_acquire() != 0 && s.badge[0].load_acquire() & MAPPED != 0 {
+            s.as_lock.lock();
+            // Moved meanwhile: the call is made again.
+            if s.badge[0].load_acquire() & MAPPED != 0 {
+                s.entry.set(0);
+                s.head.set(0);
+                s.badge[0].set(0);
+                unmapped = true;
+            }
+            s.as_lock.unlock();
+        }
+        s.cpu_locks[1].unlock();
+        let moved = mover.join().unwrap();
+        let at = moved as usize;
+        assert_eq!((s.meta[0].get(), s.meta[1].get()), (!moved as u64, moved as u64), "the capability is in one slot");
+        assert_eq!(s.badge[at].get(), if unmapped { 0 } else { MAPPED });
+        assert_eq!((s.head.get(), s.entry.get()), if unmapped { (0, 0) } else { (at as u64 + 1, 1) });
     });
 }
 
@@ -817,7 +1026,7 @@ fn concurrent_capcopy_cannot_cause_unlocked_remote_queue_access() {
         let seen_local = s.slot_meta.load_acquire() == 0;
         let mut held_cpu1 = false;
         if !seen_local {
-            go_pair(&s.cpu_locks[2], &s.cpu_locks[1], true, |_, _| {});
+            go_pair(&s.cpu_locks[2], &s.cpu_locks[1], true, Lock::lock);
             held_cpu1 = true;
         }
         // `dispatch`: reads slot again; only touches `ep1_queue` if `cpu[1]` is held!
@@ -890,7 +1099,7 @@ fn idle_work_stealing_under_pair_lock_never_double_runs_or_deadlocks() {
         // lock `(0, 1)` via `go_pair(..., other < me = true)` and steals if still queued.
         s.cpu_locks[1].lock();
         if s.stealable0.load(Ordering::Relaxed) != 0 {
-            go_pair(&s.cpu_locks[1], &s.cpu_locks[0], true, |_, _| {});
+            go_pair(&s.cpu_locks[1], &s.cpu_locks[0], true, Lock::lock);
             let stolen = s.q0_has_thread.with_mut(|q| unsafe {
                 if *q {
                     *q = false;

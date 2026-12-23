@@ -43,6 +43,11 @@ pub struct Kernel<H: Hal> {
     /// they never stop unrelated processors via `go_global()`.
     pub(crate) cdt_lock: crate::lock::Lock,
     pub(crate) globals: Cell<u64>,
+    /// How many times it was begun to see every processor out of the kernel
+    /// ([`Kernel::outwait`]; taking every lock does), and the last of those
+    /// that is done. Changed under `cdt_lock` or every lock.
+    pub(crate) begun: Cell<u64>,
+    pub(crate) settled: Cell<u64>,
     /// The key of the identities `Inspect` shows (`ident.rs`), set at boot.
     pub(crate) ident_key: [Cell<u64>; 2],
     /// The last ticket given to an Unmap of a range that stopped part way
@@ -93,6 +98,8 @@ impl<H: Hal> Kernel<H> {
             structure: crate::lock::Lock::new(),
             cdt_lock: crate::lock::Lock::new(),
             globals: Cell::new(0),
+            begun: Cell::new(0),
+            settled: Cell::new(0),
             ident_key: [Cell::new(0), Cell::new(0)],
             sweep_tickets: core::sync::atomic::AtomicU64::new(0),
             reap: Cell::new(0),
@@ -157,11 +164,16 @@ impl<H: Hal> Kernel<H> {
             return false;
         }
         let (Some(src), Some(dst)) = (self.ipc_buffer(from), self.ipc_buffer(to)) else { return true };
-        (0..ncaps as u64).all(|i| {
+        let locked = self.lock_cdt();
+        let local = (0..ncaps as u64).all(|i| {
             let named = self.phys.word(src + silica_abi::IPC_CAPS as u64 + i * 8).get();
             let into = self.phys.word(dst + silica_abi::IPC_RECV as u64 + i * 8).get();
-            named >> 60 != silica_abi::IPC_CAP_MOVE && self.cslot(to, into).map_or(true, |d| self.may_fill(d))
-        })
+            let stays = |s: Paddr| self.slot(s).cap().is_some_and(|c| !self.is_loose(s, &c));
+            self.cslot(to, into).map_or(true, |d| self.may_fill(d))
+                && !(named >> 60 == silica_abi::IPC_CAP_MOVE && self.cslot(from, named & silica_abi::IPC_CAP_SLOT).is_ok_and(stays))
+        });
+        self.unlock_cdt(locked);
+        local
     }
 
     /// The capability at `index`, which must be of type `ty` and carry `rights`.
@@ -321,7 +333,7 @@ impl<H: Hal> Kernel<H> {
             | Syscall::IrqAck => true,
             // Non-destructive capability creation runs under `Kernel::cdt_lock`
             // without stopping unrelated processors when no reap is pending.
-            Syscall::CapCopy | Syscall::Retype => !self.reap_pending(),
+            Syscall::CapCopy | Syscall::CapMove | Syscall::CapRevoke | Syscall::Retype => !self.reap_pending(),
             // `ThreadRegs` touches only the target thread (and caller's RAM
             // frame), running locally/under pair lock when its home CPU is held.
             Syscall::ThreadRegs => match self.cslot(t, a[0]).ok().and_then(|s| self.slot(s).cap()) {
@@ -344,7 +356,7 @@ impl<H: Hal> Kernel<H> {
                     _ => false,
                 },
             },
-            // What `delete_copy` can do, and it says if this is not that.
+            // What `delete_beside` can do, and it says if this is not that.
             Syscall::CapDelete => {
                 !self.reap_pending()
                     && match self.cslot(t, a[0]).ok().and_then(|s| self.slot(s).cap()) {
@@ -617,6 +629,14 @@ impl<H: Hal> Kernel<H> {
         // Before any other processor's lock is taken: a processor that
         // has used its share of that time takes none of them.
         if self.throttled(me, t) {
+            return false;
+        }
+        if me.unsettled.replace(false) {
+            // It needs no more than that nobody is in the kernel since.
+            let r = &self.thread(t).regs[H::IP];
+            r.set(r.get().wrapping_sub(H::SYSCALL_LEN));
+            self.spent_looking(t);
+            self.outwait(me);
             return false;
         }
         self.go_global();
@@ -949,14 +969,16 @@ impl<H: Hal> Kernel<H> {
                     let (_, src) = self.ccap(t, a[3], ObjectType::CapSpace, Rights::WRITE)?;
                     self.slot_in(&src, a[2])?
                 };
-                if self.slot(s).is_empty() {
-                    return Err(Error::BadCap);
-                }
-                if !self.slot(d).is_empty() {
-                    return Err(Error::SlotFull);
-                }
-                self.move_slot(s, d);
-                Ok(Exit::Done)
+                let locked = self.lock_cdt();
+                let r = if self.slot(s).is_empty() {
+                    Err(Error::BadCap)
+                } else if !self.slot(d).is_empty() {
+                    Err(Error::SlotFull)
+                } else {
+                    Ok(if self.move_cap(s, d) { Exit::Done } else { Exit::Global })
+                };
+                self.unlock_cdt(locked);
+                r
             }
             Syscall::CapDelete => {
                 let s = self.cslot(t, a[0])?;
@@ -969,7 +991,7 @@ impl<H: Hal> Kernel<H> {
                     return Ok(Exit::Done);
                 }
                 if self.ncpu() > 1 && !self.global.get() {
-                    return Ok(if self.delete_copy(s) { Exit::Done } else { Exit::Global });
+                    return Ok(self.delete_or_revoke(t, s, false));
                 }
                 if !self.revoke(s) {
                     return Ok(Exit::Preempted);
@@ -987,6 +1009,9 @@ impl<H: Hal> Kernel<H> {
                 let s = self.cslot(t, a[0])?;
                 if self.slot(s).is_empty() {
                     return Err(Error::BadCap);
+                }
+                if self.ncpu() > 1 && !self.global.get() {
+                    return Ok(self.delete_or_revoke(t, s, true));
                 }
                 Ok(if self.revoke(s) { Exit::Done } else { Exit::Preempted })
             }
@@ -1361,7 +1386,12 @@ impl<H: Hal> Kernel<H> {
                                 // range is its holder's to know.
                                 if v.cap.ty == ObjectType::Hw { v.cap.obj } else { self.identity(v.cap.obj) },
                                 // Never expose packed `CapNotice` bits on Frame slots.
-                                if v.cap.ty == ObjectType::Frame { v.cap.badge & 0x0000_FFFF_FFFF_FFFF } else { v.cap.badge },
+                                match v.cap.ty {
+                                    ObjectType::Frame => v.cap.badge & 0x0000_FFFF_FFFF_FFFF,
+                                    // With nothing made from it left, it begins afresh.
+                                    ObjectType::Untyped if !self.has_children(s) => 0,
+                                    _ => v.cap.badge,
+                                },
                                 v.depth as u64 | isolated(&v.cap) | derived(s),
                             ],
                             None => [0; 6],

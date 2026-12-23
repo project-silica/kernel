@@ -416,7 +416,9 @@ fn compare(m: &Machine, model: &Model, what: &str) {
                 assert_eq!(v.mapped, c.mapped, "{what}: mapping of {s:?}");
                 assert_eq!(v.depth, model.depth(s), "{what}: depth of {s:?}");
                 if c.ty == T::Untyped {
-                    assert_eq!(v.watermark.0, c.free, "{what}: watermark of {s:?}");
+                    // With nothing made from it left it begins afresh.
+                    let used = |bytes: u64| if model.children(s).is_empty() { 0 } else { bytes };
+                    assert_eq!(used(v.watermark.0), used(c.free), "{what}: watermark of {s:?}");
                     assert!(v.watermark.1 <= 1 << c.bits, "{what}: cleared mark of {s:?}");
                 }
                 // The derivation list is consistent around this slot.
@@ -449,8 +451,11 @@ fn compare(m: &Machine, model: &Model, what: &str) {
 
 const VADDRS: [u64; 8] = [0x10000, 0x11000, 0x12000, 0x20_0000, 0x40_0000, 0x4000_0000, 0x80_4020_0000, 0x7FFF_FFE0_0000];
 
+/// On one processor and on more, where most of these calls stop none of the
+/// others (`Kernel::delete_or_revoke`, `Kernel::move_cap`): the answers are
+/// the same.
 fn run(seed: u64, ops: u32) {
-    let m = Machine::new(if cfg!(miri) { 8 } else { 64 });
+    let m = Machine::with_cpus(if cfg!(miri) { 8 } else { 64 }, 1 + (seed % 3) as usize);
     let (ut, d) = m.big_untyped();
     let mut model =
         Model { root_cs: m.cs.obj, slots: BTreeMap::new(), spaces: BTreeMap::new(), capspaces: BTreeMap::new(), threads: BTreeSet::new() };

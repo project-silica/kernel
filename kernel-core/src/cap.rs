@@ -15,9 +15,9 @@
 //! a sibling in the tree, or moves the capability.
 
 use crate::hal::Hal;
-use crate::kernel::Kernel;
+use crate::kernel::{Exit, Kernel};
 use crate::mem::{KObj, Paddr};
-use crate::smp::Word;
+use crate::smp::{Cpu, Word};
 use crate::vm::MAPPING_BUSY;
 use silica_abi::{Error, ObjectType, Rights, SLOT_BITS};
 
@@ -87,6 +87,10 @@ pub(crate) const GROW_CSPACE: u64 = 1 << 2;
 /// after its parent `Untyped` was revoked.
 pub(crate) const REAP_CS_CHUNK: u64 = 5;
 
+/// Capabilities one `CapRevoke` deletes beside other processors before it
+/// takes every lock for the rest: a block of memory has one object or a few.
+const REVOKE_BESIDE: usize = 8;
+
 /// One capability slot.
 ///
 /// Field use by type: `badge` is the endpoint or notification badge, the
@@ -97,13 +101,15 @@ pub(crate) const REAP_CS_CHUNK: u64 = 5;
 pub struct Slot {
     pub(crate) obj: Word,
     /// Bits 0..8 type (0: empty), 8..16 rights, 16..24 size bits, 24..32 flags, 32..48 depth.
-    /// Of an empty slot, the rest says since when ([`Slot::is_settled`]).
+    /// Of an empty slot, the rest says since when ([`Kernel::may_fill`]).
     pub(crate) meta: Word,
     pub(crate) badge: Word,
     pub(crate) aux: Word,
     pub(crate) prev: Word,
     pub(crate) next: Word,
-    /// Links in the list of frames mapped into one address space.
+    /// Links in the list of frames mapped into one address space. Of an
+    /// Untyped, `mprev` says since when its memory is free
+    /// ([`Slot::memory_stamp`]).
     pub(crate) mprev: Word,
     pub(crate) mnext: Word,
 }
@@ -145,8 +151,9 @@ impl Slot {
         })
     }
     /// The capability in an embedded Thread slot (`aspace`, `ipcbuf`,
-    /// `fault_ep`) which is only mutated under `go_global()`, so plain relaxed
-    /// loads suffice without inhibiting compiler optimizations on hot paths.
+    /// `fault_ep`), filled only under `go_global()` and emptied with what it
+    /// held left in it ([`Kernel::empty`]), so plain relaxed loads suffice
+    /// without inhibiting compiler optimizations on hot paths.
     #[inline(always)]
     pub(crate) fn cap_local(&self) -> Option<Cap> {
         let m = self.meta.get();
@@ -224,10 +231,18 @@ impl Slot {
             self.mnext.set(notice);
         }
     }
-    /// Whether every processor has left the kernel since the slot was
-    /// emptied ([`Kernel::delete_copy`]): `globals` entries took every lock.
-    pub(crate) fn is_settled(&self, globals: u64) -> bool {
-        self.meta.get() >> 8 <= globals
+    /// Memory made from the capability in this slot was let go of beside
+    /// other processors, if it is an Untyped's: `stamp` ([`Kernel::stamp`]).
+    /// What was let go of last is what its reuse waits for, the first of its
+    /// children then, which follows it in the tree.
+    fn memory_let_go(&self, stamp: u64) {
+        if self.meta.get() & 0xFF == ObjectType::Untyped as u64 {
+            self.mprev.set(stamp);
+        }
+    }
+    /// The last such stamp of an Untyped's slot (0: none).
+    pub(crate) fn memory_stamp(&self) -> u64 {
+        self.mprev.get()
     }
     /// Whether the slot holds no capability.
     pub fn is_empty(&self) -> bool {
@@ -734,8 +749,7 @@ impl<H: Hal> Kernel<H> {
     pub(crate) fn lock_cdt(&self) -> bool {
         let lock = self.ncpu() > 1 && !self.global.get();
         if lock {
-            let me = self.me();
-            self.cdt_lock.lock_while(|began| self.lock_wait_turn(me, &self.cdt_lock, began));
+            self.take(&self.cdt_lock);
         }
         lock
     }
@@ -747,71 +761,159 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// Whether the empty slot `s` may be filled in this entry. Other
-    /// processors read slots under their own lock alone, a word at a time.
-    /// One emptied by [`Kernel::delete_copy`] may be half read: what it held
-    /// is left in it, for that reader to find whole, until every processor
-    /// has left the kernel since. An entry that takes every lock shows that
-    /// for all slots emptied before it, so one in as many deletions as a
-    /// program has slots to go round pays for one.
-    pub(crate) fn may_fill(&self, s: Paddr) -> bool {
-        self.slot(s).is_settled(self.globals.get())
+    /// Whether this entry shares the machine with others: it holds its
+    /// processor's lock, maybe one more, not every one.
+    fn shares(&self) -> bool {
+        self.ncpu() > 1 && !self.global.get()
     }
 
-    /// `CapDelete` of the capability in `s` holding this processor's lock,
-    /// and its queue's owner's if it has one: done if it is one of several to
-    /// a frame it does not map, or to an endpoint or notification nothing
-    /// waits on through it, and nothing derives from or watches it. The
-    /// object lives on, so whoever has just looked the capability up uses it
-    /// as if before the deletion; destroying the object takes every lock,
-    /// and so comes after. Else nothing is changed: `false`, and the
-    /// deletion takes every lock.
-    #[inline(never)]
-    pub(crate) fn delete_copy(&self, s: Paddr) -> bool {
-        let locked = self.lock_cdt();
-        let done = self.delete_copy_locked(s);
-        self.unlock_cdt(locked);
-        done
+    /// When what is let go of in this entry, holding the capability tree's
+    /// lock, is settled ([`Kernel::settled`]): slots emptied, and memory
+    /// nothing names any more.
+    fn stamp(&self) -> u64 {
+        self.begun.get() + self.shares() as u64
     }
 
-    fn delete_copy_locked(&self, s: Paddr) -> bool {
-        let slot = self.slot(s);
-        let Some(cap) = slot.cap() else { return true };
-        let (p, n) = (slot.prev.get(), slot.next.get());
-        if slot.meta.get() & (META_WATCHED | META_NOTICE) != 0
-            || self.has_children(s)
-            || !(self.same_obj(p, &cap) || self.same_obj(n, &cap))
-        {
-            return false;
+    /// Whether every processor has left the kernel since what `stamp` says
+    /// ([`Kernel::stamp`]): others read slots under their own lock alone, a
+    /// word at a time, and use what they find until they leave. If not, the
+    /// call that asks is to take every lock, and waits for that instead
+    /// ([`Kernel::outwait`]).
+    pub(crate) fn is_settled(&self, stamp: u64) -> bool {
+        let settled = stamp <= self.settled.get();
+        if !settled {
+            self.me().unsettled.set(true);
         }
-        match cap.ty {
-            // Claimed as `Map` claims it, so that no processor maps it now.
-            ObjectType::Frame => {
-                let b = slot.badge.get();
-                if b & (MAPPED | MAPPING_BUSY | GROW_ASPACE | GROW_CSPACE) != 0 || !slot.badge.swap_if(b, b | MAPPING_BUSY) {
-                    return false;
-                }
+        settled
+    }
+
+    /// Whether the empty slot `s` may be filled in this entry, which holds
+    /// the capability tree's lock. One emptied beside other processors
+    /// ([`Kernel::empty`]) may be half read: what it held is left in it, for
+    /// that reader to find whole, until it is settled.
+    pub(crate) fn may_fill(&self, s: Paddr) -> bool {
+        self.is_settled(self.slot(s).meta.get() >> 8)
+    }
+
+    /// Wait until every other processor has been out of the kernel, holding
+    /// no lock meanwhile: whoever is in it holds its own, so each is taken
+    /// once and let go. All that was let go of before is settled then. Stops
+    /// nobody; the caller looks everything up again.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn outwait(&self, me: &Cpu) {
+        let begin = || {
+            self.begun.set(self.begun.get() + 1);
+            self.begun.get()
+        };
+        let with_tree = |f: &dyn Fn() -> u64| {
+            let locked = self.lock_cdt();
+            let n = f();
+            self.unlock_cdt(locked);
+            n
+        };
+        let pass = with_tree(&begin);
+        let others = self.cpus.iter(self.ncpu()).map(|c| &c.lock).filter(|l| !core::ptr::eq(*l, &me.lock));
+        crate::lock::outwait(&me.lock, others, |l| self.take(l));
+        with_tree(&|| self.settled.replace(self.settled.get().max(pass)));
+        me.dirty.set(true);
+    }
+
+    /// Slot `s`, unlinked, holds nothing any more.
+    fn empty(&self, s: Paddr) {
+        let slot = self.slot(s);
+        for link in [&slot.prev, &slot.next, &slot.mprev, &slot.mnext] {
+            link.set(0);
+        }
+        slot.meta.publish(self.stamp() << 8);
+    }
+
+    /// Whether the capability `cap` in `s` can be taken out of its slot
+    /// beside other processors, holding the capability tree's lock: nothing
+    /// watches it, and it is no part of what another processor is doing.
+    pub(crate) fn is_loose(&self, s: Paddr, cap: &Cap) -> bool {
+        let slot = self.slot(s);
+        slot.meta.get() & (META_WATCHED | META_NOTICE) == 0
+            && match cap.ty {
+                ObjectType::Frame => slot.badge.get() & (MAPPING_BUSY | GROW_ASPACE | GROW_CSPACE) == 0,
+                // Zeroing its memory needs no lock but the processor's.
+                ObjectType::Untyped => !crate::untyped::is_zeroing(slot.aux.load_acquire()),
+                // Whoever begins to wait looks its capability up under the
+                // queue's owner's lock.
+                ObjectType::Endpoint | ObjectType::Notification => self.owned(self.held(), cap.obj) && !self.is_waited_through(s, cap),
+                _ => false,
             }
-            // Whoever begins to wait looks its capability up under the
-            // queue's owner's lock.
-            ObjectType::Endpoint | ObjectType::Notification if self.owned(self.held(), cap.obj) => {
-                if self.is_waited_through(s, &cap) {
-                    return false;
-                }
+    }
+
+    /// [`Kernel::is_loose`], and so it stays: a frame is claimed as `Map`
+    /// claims it, mapped in the address space `space` (0: in none).
+    fn claim(&self, s: Paddr, cap: &Cap, space: Paddr) -> bool {
+        let slot = self.slot(s);
+        let b = slot.badge.load_acquire();
+        self.is_loose(s, cap)
+            && (cap.ty != ObjectType::Frame
+                || (space == if b & MAPPED != 0 { slot.frame_aspace() } else { 0 }) && slot.badge.swap_if(b, b | MAPPING_BUSY))
+    }
+
+    /// Delete the capability in `s` for thread `t` beside other processors,
+    /// holding the capability tree's lock, if nothing derives from it, it
+    /// [is loose](Kernel::is_loose), and it is a frame's or an Untyped's or
+    /// not the last to its object: a frame is unmapped first, as `Unmap`
+    /// does it. An object that lives on is used by whoever has just looked
+    /// the capability up as if before the deletion. Memory that nothing
+    /// names any more is not used again before every processor has left the
+    /// kernel ([`Slot::memory_stamp`]). `Global` when it takes every lock.
+    fn delete_beside(&self, t: Paddr, s: Paddr) -> Exit {
+        let slot = self.slot(s);
+        let Some(cap) = slot.cap() else { return Exit::Done };
+        if self.has_children(s) {
+            return Exit::Global;
+        }
+        if cap.ty == ObjectType::Frame && slot.badge.get() & MAPPED != 0 {
+            let exit = self.unmap_frame(t, s);
+            if exit != Exit::Done {
+                return exit;
             }
-            _ => return false,
+        }
+        let (p, n) = (slot.prev.get(), slot.next.get());
+        let memory = matches!(cap.ty, ObjectType::Frame | ObjectType::Untyped);
+        if !(memory || self.same_obj(p, &cap) || self.same_obj(n, &cap)) || !self.claim(s, &cap, 0) {
+            return Exit::Global;
         }
         if p != 0 {
             self.slot(p).next.set(n);
+            if memory {
+                self.slot(p).memory_let_go(self.stamp());
+            }
         }
         if n != 0 {
             self.slot(n).prev.set(p);
         }
-        for link in [&slot.prev, &slot.next, &slot.mprev, &slot.mnext] {
-            link.set(0);
+        self.empty(s);
+        Exit::Done
+    }
+
+    /// `CapDelete` of slot `s`, or `CapRevoke` (`below`) of what derives from
+    /// it, for thread `t` beside other processors, as far as
+    /// [`Kernel::delete_beside`] goes. `Global`: the rest takes every lock.
+    #[inline(never)]
+    pub(crate) fn delete_or_revoke(&self, t: Paddr, s: Paddr, below: bool) -> Exit {
+        for _ in 0..REVOKE_BESIDE {
+            let locked = self.lock_cdt();
+            let children = self.has_children(s);
+            let exit = match (below, children) {
+                (true, true) => self.delete_beside(t, self.slot(s).next.get()),
+                // Moved away meanwhile: made again, which finds that.
+                (true, false) if self.slot(s).is_empty() => Exit::Preempted,
+                (true, false) => Exit::Done,
+                (false, _) => self.delete_beside(t, s),
+            };
+            self.unlock_cdt(locked);
+            if !(below && children) || exit != Exit::Done {
+                return exit;
+            }
         }
-        slot.meta.publish((self.globals.get() + 1) << 8);
-        true
+        Exit::Global
     }
 
     /// Whether a thread waits, or listens, through slot `s` on the endpoint
@@ -869,18 +971,50 @@ impl<H: Hal> Kernel<H> {
         true
     }
 
+    /// Move the capability in `s` to the empty slot `d`, holding the
+    /// capability tree's lock or every one. `false`, and nothing is changed,
+    /// when it takes every one.
+    pub(crate) fn move_cap(&self, s: Paddr, d: Paddr) -> bool {
+        if !self.shares() {
+            self.move_slot(s, d);
+            return true;
+        }
+        let slot = self.slot(s);
+        let Some(cap) = slot.cap() else { return false };
+        if !self.may_fill(d) {
+            return false;
+        }
+        // A mapped frame is on its address space's list, by its slot.
+        let mapped = cap.ty == ObjectType::Frame && slot.badge.load_acquire() & MAPPED != 0;
+        let space = if mapped { slot.frame_aspace() } else { 0 };
+        if mapped {
+            self.take(&self.aspace(space).lock);
+        }
+        let claimed = self.claim(s, &cap, space);
+        if claimed {
+            self.move_slot(s, d);
+        }
+        if mapped {
+            self.aspace(space).lock.unlock();
+        }
+        claimed
+    }
+
     /// Move the capability in `src` to the empty slot `dst`, keeping its
     /// place in the derivation tree and its mapping.
     pub(crate) fn move_slot(&self, src: Paddr, dst: Paddr) {
         let (s, d) = (self.slot(src), self.slot(dst));
-        for (a, b) in [(&s.obj, &d.obj), (&s.meta, &d.meta), (&s.badge, &d.badge), (&s.aux, &d.aux)] {
-            b.set(a.get());
-        }
+        let (m, frame) = (s.meta.get(), s.meta.get() & 0xFF == ObjectType::Frame as u64);
+        let badge = s.badge.get() & !if frame { MAPPING_BUSY } else { 0 };
+        d.obj.set(s.obj.get());
+        d.badge.set(badge);
+        d.aux.set(s.aux.get());
         let (p, n, mp, mn) = (s.prev.get(), s.next.get(), s.mprev.get(), s.mnext.get());
         d.prev.set(p);
         d.next.set(n);
         d.mprev.set(mp);
         d.mnext.set(mn);
+        d.meta.publish(m);
         if p != 0 {
             self.slot(p).next.set(dst);
         }
@@ -888,7 +1022,6 @@ impl<H: Hal> Kernel<H> {
             self.slot(n).prev.set(dst);
         }
         // A watch follows its slots (`CapNotice`): each names the other.
-        let m = s.meta.get();
         if m & META_WATCHED != 0 {
             let notice = s.watch_notice();
             self.slot(notice).mprev.set(dst);
@@ -900,7 +1033,7 @@ impl<H: Hal> Kernel<H> {
             }
         }
         if let Some(c) = s.cap().filter(|c| c.ty == ObjectType::Frame)
-            && s.badge.get() & MAPPED != 0
+            && badge & MAPPED != 0
         {
             if mp != 0 {
                 self.slot(mp).mnext.set(dst);
@@ -920,6 +1053,10 @@ impl<H: Hal> Kernel<H> {
             }
             self.revoke_waiters(src, c.obj);
         }
-        s.wipe();
+        if frame {
+            // Whoever reads it finds it mapped nowhere, and not to be mapped.
+            s.badge.publish(MAPPING_BUSY);
+        }
+        self.empty(src);
     }
 }

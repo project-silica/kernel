@@ -55,7 +55,8 @@ impl Lock {
     /// take it again as [`Lock::lock_while`] does. Whoever lets a lock go
     /// and takes it back at once is there first every time: the one that
     /// waits has yet to see it free. It is given a few of its turns.
-    pub fn give_way(&self, waiting: impl FnMut(bool)) {
+    /// `take` takes it.
+    pub fn give_way(&self, take: impl FnOnce(&Lock)) {
         self.unlock();
         for _ in 0..GIVE_WAY {
             if self.0.load(Ordering::Relaxed) {
@@ -63,7 +64,7 @@ impl Lock {
             }
             spin();
         }
-        self.lock_while(waiting);
+        take(self);
     }
 }
 
@@ -74,29 +75,37 @@ impl Lock {
 const GIVE_WAY: usize = 32;
 
 /// From holding `mine` to holding every lock in `all` (which includes
-/// `mine`), taken in order so two processors doing this cannot deadlock.
-/// `waiting` is called on every turn of a wait with the lock waited for, as
-/// in [`Lock::lock_while`]: `mine` is let go first.
-pub fn go_global<'a>(mine: &Lock, all: impl Iterator<Item = &'a Lock>, mut waiting: impl FnMut(&Lock, bool)) {
+/// `mine`), taken by `take` in order so two processors doing this cannot
+/// deadlock: `mine` is let go first.
+pub fn go_global<'a>(mine: &Lock, all: impl Iterator<Item = &'a Lock>, take: impl FnMut(&'a Lock)) {
     mine.unlock();
-    for l in all {
-        l.lock_while(|began| waiting(l, began));
+    all.for_each(take);
+}
+
+/// Wait until every processor whose lock is in `others` has been out of
+/// what it does holding it, `mine` let go of meanwhile: each is had once,
+/// for a moment. Two processors doing this never wait for each other, as
+/// neither holds a lock while it waits.
+pub fn outwait<'a>(mine: &'a Lock, others: impl Iterator<Item = &'a Lock>, mut take: impl FnMut(&'a Lock)) {
+    mine.unlock();
+    for l in others {
+        take(l);
+        l.unlock();
     }
+    take(mine);
 }
 
 /// From holding `mine` to holding `mine` and `other`, taken in index order
 /// (the order [`go_global`] uses), so no two of these transitions deadlock.
 /// When `other` comes first `mine` is let go on the way: the caller then
-/// re-examines everything it looked at before, and `waiting` is called on
-/// every turn of the waits that follow ([`Lock::lock_while`]), given the lock
-/// waited for.
-pub fn go_pair(mine: &Lock, other: &Lock, other_first: bool, mut waiting: impl FnMut(&Lock, bool)) {
+/// re-examines everything it looked at before. `take` takes a lock.
+pub fn go_pair(mine: &Lock, other: &Lock, other_first: bool, take: impl Fn(&Lock)) {
     if other_first {
         mine.unlock();
-        other.lock_while(|began| waiting(other, began));
-        mine.lock_while(|began| waiting(mine, began));
+        take(other);
+        take(mine);
     } else {
-        other.lock_while(|began| waiting(other, began));
+        take(other);
     }
 }
 

@@ -856,7 +856,8 @@ fn a_flood_of_lock_taking_calls_holds_back_its_own_context_only() {
     m.ok(S::ThreadControl, [FREE + 2, 2, FREE, 0, 0, 0]);
     let victim = m.spawn(ut, FREE + 3);
     m.ok(S::ThreadControl, [FREE + 3, 2, FREE + 1, 0, 0, 0]);
-    m.retype(ut, T::Endpoint, 0, FREE + 4, 1);
+    // (Deleting or moving a scheduling context's takes every lock.)
+    m.retype(ut, T::SchedContext, 0, FREE + 4, 1);
     // Every reading of the clock is 10 us later than the last (250 us under
     // Miri to exhaust GLOBAL_BURST_NS in ~8 calls instead of ~200).
     let step = if cfg!(miri) { 250_000 } else { 10_000 };
@@ -918,7 +919,8 @@ fn a_flood_beside_idle_processors_pays_the_whole_time_it_holds_every_lock() {
     m.ok(S::SchedConfigure, [FREE, SCHED_FAIR, SCHED_DEFAULT_WEIGHT, 0, 0, SLOT_SCHED]);
     let flood = m.spawn(ut, FREE + 2);
     m.ok(S::ThreadControl, [FREE + 2, 2, FREE, 0, 0, 0]);
-    m.retype(ut, T::Endpoint, 0, FREE + 4, 1);
+    // (Deleting or moving a scheduling context's takes every lock.)
+    m.retype(ut, T::SchedContext, 0, FREE + 4, 1);
     m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 5, FREE + 4, 15, 0, 0]);
     // Every reading of the clock is 10 us later than the last, so a call
     // that takes every lock holds them at least that long.
@@ -954,7 +956,8 @@ fn check_flood_before_dispatch(policy: u64, sleeping: bool) {
     use silica_abi::{SCHED_DEFAULT_WEIGHT, SCHED_FAIR};
     let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
-    m.retype(ut, T::Endpoint, 0, FREE, 1);
+    // Moving a scheduling context takes every lock.
+    m.retype(ut, T::SchedContext, 0, FREE, 1);
     m.retype(ut, T::SchedContext, 0, FREE + 2, 2);
     let (budget, period) = if policy == SCHED_FAIR { (SCHED_DEFAULT_WEIGHT, 0) } else { (1_000_000, 10_000_000) };
     m.ok(S::SchedConfigure, [FREE + 2, policy, budget, period, 1, SLOT_SCHED]);
@@ -1090,7 +1093,8 @@ fn an_entry_a_stopped_processor_held_up_costs_what_an_entry_can() {
     m.ok(S::SchedConfigure, [FREE, SCHED_FAIR, SCHED_DEFAULT_WEIGHT, 0, 0, SLOT_SCHED]);
     let slow = m.spawn(ut, FREE + 2);
     m.ok(S::ThreadControl, [FREE + 2, 2, FREE, 0, 0, 0]);
-    m.retype(ut, T::Endpoint, 0, FREE + 4, 1);
+    // (Deleting or moving a scheduling context's takes every lock.)
+    m.retype(ut, T::SchedContext, 0, FREE + 4, 1);
     m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 6, FREE + 4, 15, 0, 0]);
     let (there, back) = ([SLOT_CAPSPACE, FREE + 5, FREE + 6, 0, 0, 0], [SLOT_CAPSPACE, FREE + 6, FREE + 5, 0, 0, 0]);
     // A call that takes every lock, each reading of the clock during it
@@ -1743,7 +1747,8 @@ fn every_timeout_that_takes_every_lock_is_paid_for_by_its_own_context() {
     m.on(0);
     // The flood uses up its context's share of time holding every lock.
     m.k.hal.now_step.set(if cfg!(miri) { 250_000 } else { 10_000 });
-    m.retype(ut, T::Endpoint, 0, FREE + 6, 1);
+    // (Deleting or moving a scheduling context's takes every lock.)
+    m.retype(ut, T::SchedContext, 0, FREE + 6, 1);
     let mut calls = 0;
     while m.k.thread_view(flood).state != THROTTLED {
         let call = if m.cap(FREE + 7).is_none() {
@@ -1780,7 +1785,9 @@ fn a_fault_that_does_not_recur_is_sent_when_its_context_has_no_share_left() {
     m.on(0);
     m.retype(ut, T::SchedContext, 0, FREE, 1);
     m.ok(S::SchedConfigure, [FREE, SCHED_FAIR, SCHED_DEFAULT_WEIGHT, 0, 0, SLOT_SCHED]);
-    m.retype(ut, T::Endpoint, 0, FREE + 1, 2);
+    m.retype(ut, T::Endpoint, 0, FREE + 1, 1);
+    // (Deleting or moving a scheduling context's takes every lock.)
+    m.retype(ut, T::SchedContext, 0, FREE + 2, 1);
     let bind = |slot: u64| {
         let t = m.spawn(ut, slot);
         m.ok(S::ThreadControl, [slot, 2, FREE, 0, 0, 0]);
@@ -2322,6 +2329,109 @@ fn wave1_cap_copy_and_retype_avoid_go_global() {
     m.ok(S::Retype, [ut, T::Frame as u64, 12, SLOT_CAPSPACE, FREE + 2, 1]);
     let took = m.k.global_entries() - before;
     assert_eq!(took, 0, "CapCopy/Retype took go_global() {took} times");
+}
+
+/// What a program does all the time with memory stops no other processor: it
+/// takes a block, makes a frame of it, maps it, lends it (a derived
+/// capability, moved in a message or by `CapMove`), and everything goes
+/// again, mapped still. Neither does the reuse of the slots or of the block.
+/// Four compilers at once spent more of their time waiting to be allowed to
+/// stop the machine for this than compiling.
+#[test]
+fn memory_taken_lent_and_given_back_never_stops_the_machine() {
+    const AT: u64 = 0x3000_0000;
+    let m = Machine::with_cpus(HOSTILE_MIB, 4);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Untyped, 16, FREE, 1);
+    m.retype(ut, T::CapSpace, 4, FREE + 1, 1);
+    m.retype(ut, T::Endpoint, 0, FREE + 2, 1);
+    m.retype(ut, T::Frame, 13, FREE + 3, 1); // the server's IPC buffer
+    let srv = m.spawn(ut, FREE + 4);
+    m.ok(S::ThreadConfigure, [FREE + 4, silica_abi::SAME, silica_abi::SAME, 0, FREE + 3, 0]);
+    m.move_to(FREE + 4, 1);
+    m.settle(1);
+    m.on(1);
+    let (srv_buf, cli_buf) = (m.cap(FREE + 3).unwrap().obj, m.cap(SLOT_IPCBUF).unwrap().obj);
+    m.k.phys.write_val(srv_buf + silica_abi::IPC_RECV as u64, &(FREE + 10));
+    assert!(m.sys_as(srv, S::Recv, [FREE + 2, 0, 0, 0, 0, 0]).blocked);
+    m.on(0);
+    let globals = m.k.global_entries();
+    for round in 0..4 {
+        let first = round % 2 == 0;
+        m.ok(S::Retype, [FREE, T::Untyped as u64, 14, SLOT_CAPSPACE, FREE + 5, 1]);
+        m.ok(S::Retype, [FREE + 5, T::Frame as u64, 13, SLOT_CAPSPACE, FREE + 6, 1]);
+        m.ok(S::Map, [SLOT_ASPACE, FREE + 6, AT, 3, 0, 0]);
+        let frame = m.cap(FREE + 6).unwrap().obj;
+        m.k.phys.write_val(frame, &round);
+        // Lent in a message, to a server that maps it and lets it go.
+        m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 7, FREE + 6, Rights::READ.0 as u64, 0, 0]);
+        m.k.phys.write_val(cli_buf + silica_abi::IPC_CAPS as u64, &((silica_abi::IPC_CAP_MOVE << 60) | (FREE + 7)));
+        assert!(m.sys(S::Call, [FREE + 2, MsgInfo::with_caps(0, 0, 1).0, 0, 0, 0, 0]).blocked);
+        assert!(m.cap(FREE + 7).is_none(), "the moved capability is still here");
+        m.on(1);
+        m.settle(1);
+        assert_eq!(m.cap(FREE + 10).unwrap().obj, frame);
+        assert_eq!(m.sys_as(srv, S::Map, [SLOT_ASPACE, FREE + 10, AT + 0x10_0000, 1, 0, 0]).status, 0);
+        assert_eq!(m.sys_as(srv, S::CapDelete, [FREE + 10, 0, 0, 0, 0, 0]).status, 0);
+        assert_eq!(m.k.translate(m.cap(SLOT_ASPACE).unwrap().obj, AT + 0x10_0000), None, "deleted and still mapped");
+        assert!(m.sys_as(srv, S::ReplyRecv, [FREE + 2, 0, 0, 0, 0, 0]).blocked);
+        m.on(0);
+        m.settle(0);
+        // Moved, mapped, to another CapSpace; and a copy lent and taken back.
+        m.ok(S::CapMove, [FREE + 1, 1 + round, FREE + 6, 0, 0, 0]);
+        assert_eq!(m.k.translate(m.cap(SLOT_ASPACE).unwrap().obj, AT), Some(frame), "a move ended the mapping");
+        m.ok(S::CapMove, [SLOT_CAPSPACE, FREE + 6, 1 + round, FREE + 1, 0, 0]);
+        m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 7, FREE + 6, Rights::READ.0 as u64, 0, 0]);
+        m.ok(S::Map, [SLOT_ASPACE, FREE + 7, AT + 0x20_0000, 1, 0, 0]);
+        m.ok(S::CapRevoke, [FREE + 6, 0, 0, 0, 0, 0]);
+        assert_eq!((m.cap(FREE + 7), m.k.translate(m.cap(SLOT_ASPACE).unwrap().obj, AT + 0x20_0000)), (None, None));
+        // Given back: the frame first, or with its block.
+        if first {
+            m.ok(S::CapDelete, [FREE + 6, 0, 0, 0, 0, 0]);
+        } else {
+            m.ok(S::CapRevoke, [FREE + 5, 0, 0, 0, 0, 0]);
+        }
+        assert_eq!((m.cap(FREE + 6), m.k.translate(m.cap(SLOT_ASPACE).unwrap().obj, AT)), (None, None));
+        m.ok(S::CapDelete, [FREE + 5, 0, 0, 0, 0, 0]);
+        assert_eq!(m.stale(), None);
+        // The next round's frame has the same memory, zero.
+        m.ok(S::Retype, [FREE, T::Frame as u64, 13, SLOT_CAPSPACE, FREE + 8, 1]);
+        assert_eq!((m.cap(FREE + 8).unwrap().obj, m.k.phys.read_word(frame)), (frame, 0));
+        m.ok(S::CapRevoke, [FREE, 0, 0, 0, 0, 0]);
+    }
+    assert_eq!(m.k.global_entries() - globals, 0, "it took every lock");
+}
+
+/// Waiting for the other processors to leave the kernel takes each one's
+/// lock for a moment: a program that does nothing else is held back for it
+/// as one that takes them all at once is.
+#[test]
+fn a_flood_of_calls_that_wait_for_every_processor_is_held_back() {
+    use kernel_core::thread::THROTTLED;
+    use silica_abi::{SCHED_DEFAULT_WEIGHT, SCHED_FAIR};
+    let m = Machine::with_cpus(HOSTILE_MIB, 4);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::SchedContext, 0, FREE, 1);
+    m.ok(S::SchedConfigure, [FREE, SCHED_FAIR, SCHED_DEFAULT_WEIGHT, 0, 0, SLOT_SCHED]);
+    let flood = m.spawn(ut, FREE + 1);
+    m.ok(S::ThreadControl, [FREE + 1, 2, FREE, 0, 0, 0]);
+    m.retype(ut, T::Endpoint, 0, FREE + 2, 1);
+    let globals = m.k.global_entries();
+    // Time passes as slowly as such a call takes at the least.
+    let mut calls = 0;
+    while m.k.thread_view(flood).state != THROTTLED {
+        let call = if m.cap(FREE + 3).is_none() {
+            (S::CapCopy, [SLOT_CAPSPACE, FREE + 3, FREE + 2, 15, 0, 0])
+        } else {
+            (S::CapDelete, [FREE + 3, 0, 0, 0, 0, 0])
+        };
+        let r = m.sys_as(flood, call.0, call.1);
+        assert!(r.blocked || r.status == 0, "{:?}", Error::result(r.status));
+        m.k.hal.now.set(m.k.hal.now.get() + 300);
+        calls += 1;
+        assert!(calls < 100_000, "{calls} calls and never held back");
+    }
+    assert_eq!(m.k.global_entries(), globals);
 }
 
 /// 3. `FAULT_CONTINUE` must support optional `SP` (word 2) and `ARG[0]` (word 3)
