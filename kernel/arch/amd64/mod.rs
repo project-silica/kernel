@@ -684,7 +684,7 @@ impl Hal for AMD64 {
         // sixteenth time: callers poll once per small step of a long loop.
         let n = me.polls.get().wrapping_add(1);
         me.polls.set(n);
-        n % 16 == 0 && (1..8).any(|i| rdmsr(MSR_X2APIC_IRR0 + i) != 0)
+        n.is_multiple_of(16) && (1..8).any(|i| rdmsr(MSR_X2APIC_IRR0 + i) != 0)
     }
 
     fn watch_active(&self) -> bool {
@@ -2844,12 +2844,9 @@ fn collect_amd64_topology(
     }
     if smt_shift > 0 {
         for i in 0..cpus {
-            let core_i = apic[i] >> smt_shift;
-            for j in 0..cpus {
-                if i != j && (apic[j] >> smt_shift) == core_i {
-                    cpu_smt_sibling[i] = j as u16;
-                    break;
-                }
+            let shares = |&j: &usize| j != i && apic[j] >> smt_shift == apic[i] >> smt_shift;
+            if let Some(j) = (0..cpus).find(shares) {
+                cpu_smt_sibling[i] = j as u16;
             }
         }
     }
