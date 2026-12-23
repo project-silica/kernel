@@ -192,8 +192,7 @@ impl Model {
                         return Err(Error::SlotFull);
                     }
                 }
-                let mut free = if self.children(us).is_empty() { 0 } else { ut.free };
-                self.slots.get_mut(&us).unwrap().free = free;
+                let free = if self.children(us).is_empty() { 0 } else { ut.free };
                 let size = 1u64 << obits;
                 let start = (free + size - 1) & !(size - 1);
                 let end = start + (a[5] << obits);
@@ -212,8 +211,7 @@ impl Model {
                         _ => {}
                     }
                 }
-                free = end;
-                self.slots.get_mut(&us).unwrap().free = free;
+                self.slots.get_mut(&us).unwrap().free = end;
                 Ok(())
             }
             S::CapCopy => {
@@ -593,11 +591,25 @@ fn run(seed: u64, ops: u32) {
 
 #[test]
 fn kernel_matches_reference_model() {
-    let (seeds, ops) = if cfg!(miri) { (1, 60) } else { (48, 3000) };
     if let Some(seed) = std::env::var("MODEL_SEED").ok().and_then(|s| s.parse().ok()) {
-        return run(seed, ops);
+        return run(seed, 3000);
     }
-    for seed in 1..=seeds {
-        run(seed, ops);
+    if cfg!(miri) {
+        return run(1, 60);
     }
+    // Every processor takes the next one.
+    let next = std::sync::atomic::AtomicU64::new(1);
+    let one = || {
+        loop {
+            match next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                seed @ ..=600 => run(seed, 3000),
+                _ => return,
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
+            s.spawn(one);
+        }
+    });
 }

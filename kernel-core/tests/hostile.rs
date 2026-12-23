@@ -2566,6 +2566,26 @@ fn wave2_multi_cpu_work_stealing_balances_idle_cpu() {
     assert_eq!(m.k.global_entries(), before, "idle-pull work stealing must not call go_global()");
 }
 
+/// An unmap of a range takes every frame it touches, the one right behind a
+/// large frame that begins before the range too.
+#[test]
+fn an_unmap_takes_what_lies_right_behind_a_large_frame() {
+    const LARGE: u64 = 1 << 21;
+    let m = Machine::new(HOSTILE_MIB);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::AddressSpace, 16, FREE, 1);
+    m.retype(ut, T::Frame, 21, FREE + 1, 1);
+    m.retype(ut, T::Frame, 12, FREE + 2, 1);
+    m.ok(S::Map, [FREE, FREE + 1, LARGE, 3, 0, 0]);
+    m.ok(S::Map, [FREE, FREE + 2, 2 * LARGE, 3, 0, 0]);
+    let space = m.cap(FREE).unwrap().obj;
+    assert_ne!(m.leaf(space, 2 * LARGE), 0);
+    let r = m.sys(S::Unmap, [FREE, LARGE + 4096, LARGE, 0, 0, 0]);
+    assert_eq!(r.status, 0);
+    assert_eq!(m.leaf(space, 2 * LARGE), 0, "a page in the range is mapped after its unmap returned");
+    assert_eq!(m.leaf(space, LARGE), 0);
+}
+
 /// A thread given its time first and its address space second may run on
 /// every processor of that time, not only the one it is on when it gets the
 /// space: once an idle processor has taken it, an unmap by the processor it

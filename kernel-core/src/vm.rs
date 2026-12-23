@@ -1336,20 +1336,18 @@ impl<H: Hal> Kernel<H> {
             let (p, at) = self.walk_to(a, va, 0);
             let val = self.phys.word(p).get();
             let span = 1u64 << (PAGE_BITS as u32 + 9 * at as u32);
-            if !H::pte_present(val) {
-                let Some(next) = (va & !(span - 1)).checked_add(span) else { break };
-                va = next;
-            } else if let Some((fs, fend)) = self.find_mapped_slot(h, va) {
+            let next = (va & !(span - 1)).checked_add(span);
+            if let Some((fs, fend)) = H::pte_present(val).then(|| self.find_mapped_slot(h, va)).flatten() {
                 batch[k] = fs;
                 k += 1;
                 n += 1;
-                va = fend.max(va.saturating_add(span));
+                va = fend;
                 if k == UNMAP_BATCH {
                     self.unmap_batch(a, h, &batch);
                     k = 0;
                 }
             } else {
-                let Some(next) = va.checked_add(span) else { break };
+                let Some(next) = next else { break };
                 va = next;
             }
             steps += 1;
