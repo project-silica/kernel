@@ -1705,6 +1705,29 @@ fn a_device_reaches_exactly_what_is_mapped_in_the_address_space_it_is_attached_t
     assert_eq!(m.err(S::Inspect, [SLOT_DEVICES, SLOT_ASPACE, 0, 0, 0, 0]), Error::WrongType);
 }
 
+/// A page table freed with the last page in it is said to be: its memory is
+/// used again, and an IOMMU keeps pointers to page tables as well as pages.
+#[test]
+fn an_iommu_is_told_of_the_page_tables_freed_with_a_mapping() {
+    use silica_abi::ASPACE_IO;
+    let m = Machine::new(16);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::AddressSpace, 16 | ASPACE_IO, FREE, 1);
+    m.retype(ut, T::Frame, 12, FREE + 1, 3);
+    m.ok(S::DeviceAttach, [SLOT_DEVICES, 0x18, FREE, 0, 0, 0]);
+    // Two pages under one table, a third under others of its own.
+    m.ok(S::Map, [FREE, FREE + 1, 0x10_0000, 3, 0, 0]);
+    m.ok(S::Map, [FREE, FREE + 2, 0x10_5000, 3, 0, 0]);
+    m.ok(S::Map, [FREE, FREE + 3, 0x80_0000_0000, 3, 0, 0]);
+    let unmapped = |frame| {
+        m.ok(S::Unmap, [frame, 0, 0, 0, 0, 0]);
+        m.k.hal.io_forgot.get()
+    };
+    assert_eq!(unmapped(FREE + 1), (0x10_0000, 12, 0), "the table still maps the other page");
+    assert_eq!(unmapped(FREE + 2), (0x10_5000, 12, 30), "and the table above it");
+    assert_eq!(unmapped(FREE + 3), (0x80_0000_0000, 12, 39));
+}
+
 /// An IOMMU without large pages maps a 2 MiB frame page by page, and the
 /// frame is unmapped the same way.
 #[test]

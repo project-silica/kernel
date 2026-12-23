@@ -15,6 +15,10 @@
 /// when that memory cannot be read.
 pub type Read<'a> = &'a mut dyn FnMut(u64, &mut [u8]) -> bool;
 
+fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
@@ -625,232 +629,348 @@ pub fn srat_mem(srat: &[u8]) -> impl Iterator<Item = SratMem> + '_ {
     })
 }
 
-/// One AMD-Vi IOMMU hardware unit parsed from an ACPI IVRS IVHD subtable
-/// (types `0x10`, `0x11`, `0x40`; AMD I/O Virtualization Technology Spec §5.2).
+/// One AMD-Vi IOMMU unit, as an IVHD block of an ACPI IVRS table describes it
+/// (types `0x10`, `0x11` and `0x40`: AMD I/O Virtualization Technology
+/// specification, 48882, section 5.2.2.1). Firmware may describe one unit in
+/// blocks of several types; they have the same `base`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IvrsIvhd {
-    /// IVHD subtable type (`0x10`, `0x11`, or `0x40`).
+pub struct Ivhd {
+    /// `0x10`, or a later type, which a unit has only if it has an extended
+    /// feature register.
     pub kind: u8,
-    /// PCI segment group covered by this IOMMU.
+    /// How firmware recommends the unit be set: bit 0 HtTunEn, 1 PassPW,
+    /// 2 ResPassPW, 3 Isoc, 5 Coherent.
+    pub flags: u8,
+    /// The PCI segment whose devices it translates for.
     pub segment: u16,
-    /// PCI requester ID of the IOMMU PCI device itself.
-    pub device_id: u16,
-    /// Physical MMIO base address of the IOMMU registers.
+    /// Its own PCI function, and where its capability is in that function's
+    /// configuration space.
+    pub device: u16,
+    pub capability: u16,
+    /// Physical address of its registers.
     pub base: u64,
-    /// True when the IVHD carries the Extended Feature Register (`0x11`/`0x40`).
-    pub efr_sup: bool,
 }
 
-/// One AMD-Vi IVMD reserved memory region (types `0x20`, `0x21`, `0x22`).
+/// What a device entry of an IVHD block says ([`ivhd_devices`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IvrsIvmd {
-    /// `0x20` = all devices, `0x21` = single `device_id`, `0x22` = range `device_id..=aux_data`.
-    pub kind: u8,
-    /// IVMD flags (bit 0: Unity, bit 1: IR, bit 2: IW, bit 3: ExclusionRange).
-    pub flags: u8,
-    pub device_id: u16,
-    pub aux_data: u16,
+pub enum IvhdDevice {
+    /// The unit translates for devices `first..=last`, each under its own
+    /// identity. `settings` is what they need let through (Table 103).
+    Own { first: u16, last: u16, settings: u8 },
+    /// It translates for devices `first..=last`, whose requests all arrive
+    /// under the identity `source` (a bridge's).
+    Alias { first: u16, last: u16, source: u16 },
+    /// The I/O APIC with identifier `id` (as in the MADT) sends its
+    /// interrupts under the identity `source`.
+    IoApic { id: u8, source: u16 },
+}
+
+/// One IVMD block of an ACPI IVRS table: memory firmware or its devices use,
+/// which devices `first..=last` must go on reaching at the same addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ivmd {
+    /// `None`: every segment (the block is for all devices).
+    pub segment: Option<u16>,
+    pub first: u16,
+    pub last: u16,
+    pub read: bool,
+    pub write: bool,
     pub start: u64,
     pub len: u64,
 }
 
-/// Every valid IVHD subtable (`0x10`, `0x11`, `0x40`) in an ACPI `IVRS` table.
-/// Malformed or truncated subtables end iteration cleanly without panicking.
-pub fn ivrs_ivhds(ivrs: &[u8]) -> impl Iterator<Item = IvrsIvhd> + '_ {
-    let mut o = if ivrs.len() >= 48 && &ivrs[..4] == b"IVRS" { 48usize } else { ivrs.len() };
+/// The blocks of an IVRS table: each its type and its bytes. A block that is
+/// malformed, or runs past the table, ends them.
+fn ivrs_blocks(ivrs: &[u8]) -> impl Iterator<Item = &[u8]> + '_ {
+    let mut rest = if ivrs.starts_with(b"IVRS") { ivrs.get(48..).unwrap_or(&[]) } else { &[] };
     core::iter::from_fn(move || {
-        while o + 4 <= ivrs.len() {
-            let kind = ivrs[o];
-            let len = u16::from_le_bytes([ivrs[o + 2], ivrs[o + 3]]) as usize;
-            if len < 4 || o.checked_add(len).is_none_or(|e| e > ivrs.len()) {
-                o = ivrs.len();
-                return None;
-            }
-            let e = &ivrs[o..o + len];
-            o += len;
-            let min_hdr = match kind {
-                0x10 => 24,
-                0x11 | 0x40 => 40,
-                _ => continue,
+        let len = u16_at(rest, 2)? as usize;
+        let block = rest.get(..len).filter(|b| b.len() >= 4)?;
+        rest = &rest[len..];
+        Some(block)
+    })
+}
+
+/// Every IOMMU an ACPI IVRS table describes, each with the bytes of its
+/// device entries.
+pub fn ivrs_ivhds(ivrs: &[u8]) -> impl Iterator<Item = (Ivhd, &[u8])> + '_ {
+    ivrs_blocks(ivrs).filter_map(|b| {
+        let header = match b[0] {
+            0x10 => 24,
+            0x11 | 0x40 => 40,
+            _ => return None,
+        };
+        let entries = b.get(header..)?;
+        let base = u64_at(b, 8)?;
+        let unit = Ivhd { kind: b[0], flags: b[1], segment: u16_at(b, 16)?, device: u16_at(b, 4)?, capability: u16_at(b, 6)?, base };
+        (base != 0 && base.is_multiple_of(4096)).then_some((unit, entries))
+    })
+}
+
+/// The device entries of an IVHD block, in the table's order (a later one is
+/// about the devices it names again). An entry cut short, or an end of range
+/// without its start, ends them.
+pub fn ivhd_devices(entries: &[u8]) -> impl Iterator<Item = IvhdDevice> + '_ {
+    let mut rest = entries;
+    // The start of a range whose end has not been read yet: its first device,
+    // its settings, and whose identity its devices use.
+    let mut range: Option<(u16, u8, Option<u16>)> = None;
+    core::iter::from_fn(move || {
+        loop {
+            let kind = *rest.first()?;
+            let len = match kind {
+                0x00..=0x3F => 4,
+                0x40..=0x7F => 8,
+                // An ACPI device by name: 22 bytes and its unique identifier.
+                0xF0 => 22 + *rest.get(21)? as usize,
+                _ => return None,
             };
-            if e.len() < min_hdr {
-                continue;
-            }
-            let device_id = u16::from_le_bytes([e[4], e[5]]);
-            let base = u64::from_le_bytes([e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]]);
-            let segment = u16::from_le_bytes([e[16], e[17]]);
-            if base != 0 && base.is_multiple_of(4096) {
-                return Some(IvrsIvhd { kind, segment, device_id, base, efr_sup: kind != 0x10 });
-            }
-        }
-        None
-    })
-}
-
-/// Every valid IVMD reserved-memory subtable (`0x20`, `0x21`, `0x22`) in an ACPI `IVRS` table.
-pub fn ivrs_ivmds(ivrs: &[u8]) -> impl Iterator<Item = IvrsIvmd> + '_ {
-    let mut o = if ivrs.len() >= 48 && &ivrs[..4] == b"IVRS" { 48usize } else { ivrs.len() };
-    core::iter::from_fn(move || {
-        while o + 4 <= ivrs.len() {
-            let kind = ivrs[o];
-            let flags = ivrs[o + 1];
-            let len = u16::from_le_bytes([ivrs[o + 2], ivrs[o + 3]]) as usize;
-            if len < 4 || o.checked_add(len).is_none_or(|e| e > ivrs.len()) {
-                o = ivrs.len();
-                return None;
-            }
-            let e = &ivrs[o..o + len];
-            o += len;
-            if matches!(kind, 0x20..=0x22) && e.len() >= 32 {
-                let device_id = u16::from_le_bytes([e[4], e[5]]);
-                let aux_data = u16::from_le_bytes([e[6], e[7]]);
-                let start = u64::from_le_bytes([e[16], e[17], e[18], e[19], e[20], e[21], e[22], e[23]]);
-                let mem_len = u64::from_le_bytes([e[24], e[25], e[26], e[27], e[28], e[29], e[30], e[31]]);
-                if mem_len != 0 && start.checked_add(mem_len).is_some() {
-                    return Some(IvrsIvmd { kind, flags, device_id, aux_data, start, len: mem_len });
+            let e = rest.get(..len)?;
+            rest = &rest[len..];
+            let (device, settings) = (u16_at(e, 1)?, e[3]);
+            match kind {
+                0x01 => return Some(IvhdDevice::Own { first: 0, last: u16::MAX, settings }),
+                0x02 | 0x46 | 0xF0 => return Some(IvhdDevice::Own { first: device, last: device, settings }),
+                0x03 | 0x47 => range = Some((device, settings, None)),
+                0x04 => {
+                    let (first, settings, source) = range.take()?;
+                    if first > device {
+                        return None;
+                    }
+                    return Some(match source {
+                        None => IvhdDevice::Own { first, last: device, settings },
+                        Some(source) => IvhdDevice::Alias { first, last: device, source },
+                    });
                 }
+                0x42 => return Some(IvhdDevice::Alias { first: device, last: device, source: u16_at(e, 5)? }),
+                0x43 => range = Some((device, settings, Some(u16_at(e, 5)?))),
+                0x48 if e[7] == 1 => return Some(IvhdDevice::IoApic { id: e[4], source: u16_at(e, 5)? }),
+                _ => {}
             }
         }
-        None
     })
 }
 
-/// One ARM SMMUv3 node parsed from an ACPI `IORT` table (Node Type 4).
+/// Every IVMD block of an ACPI IVRS table (types `0x20` to `0x22`) whose
+/// devices may reach its memory. An exclusion range is memory they reach
+/// untranslated, whatever the block's permissions say.
+pub fn ivrs_ivmds(ivrs: &[u8]) -> impl Iterator<Item = Ivmd> + '_ {
+    ivrs_blocks(ivrs).filter(|b| b.len() >= 32).filter_map(|b| {
+        let (flags, device) = (b[1], u16_at(b, 4)?);
+        let (segment, first, last) = match b[0] {
+            0x20 => (None, 0, u16::MAX),
+            0x21 => (Some(u16_at(b, 8)?), device, device),
+            0x22 => (Some(u16_at(b, 8)?), device, u16_at(b, 6)?),
+            _ => return None,
+        };
+        let excluded = flags & 8 != 0;
+        let (start, len) = (u64_at(b, 16)?, u64_at(b, 24)?);
+        let m = Ivmd { segment, first, last, read: excluded || flags & 2 != 0, write: excluded || flags & 4 != 0, start, len };
+        ((m.read || m.write) && first <= last && len != 0 && start.checked_add(len).is_some()).then_some(m)
+    })
+}
+
+/// An SMMUv3 of an ACPI `IORT` table (a node of type 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IortSmmuv3 {
-    /// Physical MMIO base address of the SMMUv3 registers.
+    /// Physical address of its registers.
     pub base: u64,
-    /// Flags (bit 0 = COHACC coherent table walks).
-    pub flags: u32,
-    /// Event queue interrupt GSIV (0 when polling/absent).
+    /// It reads tables through the processors' caches whatever its own
+    /// registers say.
+    pub coherent: bool,
+    /// The interrupts it raises for events and for its own errors (0: none).
     pub event_gsiv: u32,
-    /// Global error interrupt GSIV.
-    pub gerr_gsiv: u32,
-    /// Byte offset of this node inside the IORT table (used to match ID mappings).
-    pub node_offset: u32,
+    pub error_gsiv: u32,
 }
 
-/// Every valid SMMUv3 node (Type 4) in an ACPI `IORT` table.
-pub fn iort_smmuv3_nodes(iort: &[u8]) -> impl Iterator<Item = IortSmmuv3> + '_ {
-    let (count, first) = if iort.len() >= 48 && &iort[..4] == b"IORT" {
-        (u32_at(iort, 36).unwrap_or(0) as usize, u32_at(iort, 40).unwrap_or(0) as usize)
-    } else {
-        (0, iort.len())
-    };
-    let mut at = first;
-    let mut seen = 0usize;
-    let max_nodes = count.min(1024);
+/// The nodes of an ACPI `IORT` table: where each starts, and its bytes.
+fn iort_nodes(iort: &[u8]) -> impl Iterator<Item = (usize, &[u8])> + '_ {
+    let known = iort.len() >= 48 && iort.starts_with(b"IORT");
+    let mut left = if known { u32_at(iort, 36).unwrap_or(0).min(1024) } else { 0 };
+    let mut at = u32_at(iort, 40).unwrap_or(0) as usize;
     core::iter::from_fn(move || {
-        while seen < max_nodes && at + 4 <= iort.len() {
-            seen += 1;
-            let ty = iort[at];
-            let len = u16::from_le_bytes([iort[at + 1], iort[at + 2]]) as usize;
-            if len < 16 || at.checked_add(len).is_none_or(|e| e > iort.len()) {
-                seen = max_nodes;
-                return None;
-            }
-            let here = at;
-            let e = &iort[here..here + len];
-            at += len;
-            if ty == 4 && e.len() >= 60 {
-                let base = u64_at(e, 16)?;
-                let flags = u32_at(e, 24)?;
-                let event_gsiv = u32_at(e, 44)?;
-                let gerr_gsiv = u32_at(e, 52)?;
-                if base != 0 && base.is_multiple_of(4096) {
-                    return Some(IortSmmuv3 { base, flags, event_gsiv, gerr_gsiv, node_offset: here as u32 });
-                }
-            }
-        }
-        None
+        left = left.checked_sub(1)?;
+        let (here, len) = (at, u16_at(iort, at.checked_add(1)?)? as usize);
+        at = here.checked_add(len)?;
+        (len >= 16).then_some((here, iort.get(here..at)?))
     })
 }
 
-/// Map a PCI function `(segment, rid)` through an ACPI `IORT` Root Complex node
-/// (Type 2) to its covering SMMUv3 node's `(base, stream_id)`.
-pub fn iort_smmuv3_stream(iort: &[u8], segment: u32, rid: u32) -> Option<(u64, u32)> {
-    if iort.len() < 48 || &iort[..4] != b"IORT" {
+/// The SMMUv3 a node is.
+fn iort_smmuv3(node: &[u8]) -> Option<IortSmmuv3> {
+    if node[0] != 4 || node.len() < 60 {
         return None;
     }
-    let count = u32_at(iort, 36)? as usize;
-    let first = u32_at(iort, 40)? as usize;
-    let node = |at: usize| -> Option<(u8, usize, usize, usize)> {
-        let len = u16::from_le_bytes(iort.get(at + 1..at + 3)?.try_into().ok()?) as usize;
-        if len < 16 || at.checked_add(len)? > iort.len() {
-            return None;
-        }
-        Some((iort[at], len, u32_at(iort, at + 12)? as usize, u32_at(iort, at + 8)? as usize))
+    let smmu = IortSmmuv3 {
+        base: u64_at(node, 16)?,
+        coherent: u32_at(node, 24)? & 1 != 0,
+        event_gsiv: u32_at(node, 44)?,
+        error_gsiv: u32_at(node, 52)?,
     };
-    let mut at = first;
-    for _ in 0..count.min(1024) {
-        let (ty, len, maps, n) = node(at)?;
-        if ty == 2 && len >= 32 && u32_at(iort, at + 28) == Some(segment) {
-            for i in 0..n.min(4096) {
-                let m = at.checked_add(maps)?.checked_add(i * 20)?;
-                let (base, ids, out, to, flags) =
-                    (u32_at(iort, m)?, u32_at(iort, m + 4)?, u32_at(iort, m + 8)?, u32_at(iort, m + 12)? as usize, u32_at(iort, m + 16)?);
-                if flags & 1 == 0 && rid >= base && rid - base <= ids {
-                    let (tty, tlen, _, _) = node(to)?;
-                    if tty == 4 && tlen >= 60 {
-                        let smmu_base = u64_at(iort, to + 16)?;
-                        if smmu_base != 0 && smmu_base.is_multiple_of(4096) {
-                            return Some((smmu_base, out.checked_add(rid - base)?));
-                        }
-                    }
-                }
+    (smmu.base != 0 && smmu.base.is_multiple_of(4096)).then_some(smmu)
+}
+
+/// Every SMMUv3 an ACPI `IORT` table describes.
+pub fn iort_smmuv3_nodes(iort: &[u8]) -> impl Iterator<Item = IortSmmuv3> + '_ {
+    iort_nodes(iort).filter_map(|(_, node)| iort_smmuv3(node))
+}
+
+/// PCI functions that are behind an SMMUv3: those of `segment` from requester
+/// ID `first` to `last`, the first of which is stream `stream` of the unit at
+/// `base`, the next the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IortStreams {
+    pub segment: u16,
+    pub first: u16,
+    pub last: u16,
+    pub base: u64,
+    pub stream: u32,
+}
+
+/// Every mapping of PCI functions to an SMMUv3's streams in an ACPI `IORT`
+/// table (those of its root complex nodes, type 2).
+pub fn iort_streams(iort: &[u8]) -> impl Iterator<Item = IortStreams> + '_ {
+    iort_nodes(iort).filter(|(_, node)| node[0] == 2 && node.len() >= 32).flat_map(move |(at, node)| {
+        let (n, maps) = (u32_at(node, 8).unwrap_or(0).min(4096) as usize, u32_at(node, 12).unwrap_or(0) as usize);
+        let segment = u32_at(node, 28).and_then(|s| u16::try_from(s).ok());
+        (0..n).filter_map(move |i| {
+            // Input base, how many follow it, output base, the node, flags
+            // (bit 0: one identity, for the node itself).
+            let m = at.checked_add(maps)?.checked_add(i * 20)?;
+            let field = |f: usize| u32_at(iort, m + f * 4);
+            let (first, more, stream) = (u16::try_from(field(0)?).ok()?, field(1)?, field(2)?);
+            if field(4)? & 1 != 0 {
+                return None;
             }
-        }
-        at = at.checked_add(len)?;
-    }
-    None
+            let more = more.min((u16::MAX - first) as u32);
+            stream.checked_add(more)?;
+            let to = field(3)? as usize;
+            let len = u16_at(iort, to.checked_add(1)?)? as usize;
+            let smmu = iort_smmuv3(iort.get(to..to.checked_add(len)?).filter(|_| len >= 16)?)?;
+            Some(IortStreams { segment: segment?, first, last: first + more as u16, base: smmu.base, stream })
+        })
+    })
+}
+
+/// The SMMUv3 (its registers' address) that the PCI function `rid` of
+/// `segment` is behind, and its stream there.
+pub fn iort_stream_of(iort: &[u8], segment: u16, rid: u16) -> Option<(u64, u32)> {
+    let m = iort_streams(iort).find(|m| m.segment == segment && (m.first..=m.last).contains(&rid))?;
+    Some((m.base, m.stream + (rid - m.first) as u32))
+}
+
+/// The PCI function, segment and requester ID, that is stream `stream` of the
+/// SMMUv3 at `base`; `None` when none is, or more than one.
+pub fn iort_device_of(iort: &[u8], base: u64, stream: u32) -> Option<(u16, u16)> {
+    let mut who = iort_streams(iort).filter(|m| m.base == base).filter_map(|m| {
+        let i = stream.checked_sub(m.stream).filter(|i| *i <= (m.last - m.first) as u32)?;
+        Some((m.segment, m.first + i as u16))
+    });
+    let one = who.next()?;
+    who.all(|other| other == one).then_some(one)
 }
 
 #[cfg(test)]
 mod iommu_acpi_tests {
     use super::*;
 
+    fn ivrs(blocks: &[&[u8]]) -> std::vec::Vec<u8> {
+        let mut t = std::vec![0u8; 48];
+        t[..4].copy_from_slice(b"IVRS");
+        blocks.iter().for_each(|b| t.extend_from_slice(b));
+        t
+    }
+
+    fn ivhd(kind: u8, base: u64, entries: &[u8]) -> std::vec::Vec<u8> {
+        let header = if kind == 0x10 { 24 } else { 40 };
+        let mut b = std::vec![0u8; header];
+        (b[0], b[1]) = (kind, 0x25);
+        b[2..4].copy_from_slice(&((header + entries.len()) as u16).to_le_bytes());
+        b[4..6].copy_from_slice(&2u16.to_le_bytes());
+        b[6..8].copy_from_slice(&0x40u16.to_le_bytes());
+        b[8..16].copy_from_slice(&base.to_le_bytes());
+        b[16..18].copy_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(entries);
+        b
+    }
+
     #[test]
-    fn parses_ivrs_ivhd_and_ivmd_and_rejects_truncation() {
-        let mut ivrs = [0u8; 48 + 40 + 32 + 24];
-        ivrs[..4].copy_from_slice(b"IVRS");
-        let tlen = ivrs.len() as u32;
-        ivrs[4..8].copy_from_slice(&tlen.to_le_bytes());
-        // IVHD 0x11 at offset 48 (len 40)
-        let mut o = 48;
-        ivrs[o] = 0x11;
-        ivrs[o + 2..o + 4].copy_from_slice(&40u16.to_le_bytes());
-        ivrs[o + 4..o + 6].copy_from_slice(&0x0002u16.to_le_bytes());
-        ivrs[o + 8..o + 16].copy_from_slice(&0xFEB0_0000u64.to_le_bytes());
-        ivrs[o + 16..o + 18].copy_from_slice(&1u16.to_le_bytes());
-        o += 40;
-        // IVMD 0x21 at offset 88 (len 32)
-        ivrs[o] = 0x21;
-        ivrs[o + 1] = 0x07;
-        ivrs[o + 2..o + 4].copy_from_slice(&32u16.to_le_bytes());
-        ivrs[o + 4..o + 6].copy_from_slice(&0x0108u16.to_le_bytes());
-        ivrs[o + 16..o + 24].copy_from_slice(&0x2000_0000u64.to_le_bytes());
-        ivrs[o + 24..o + 32].copy_from_slice(&0x0010_0000u64.to_le_bytes());
-        o += 32;
-        // IVHD 0x10 at offset 120 (len 24)
-        ivrs[o] = 0x10;
-        ivrs[o + 2..o + 4].copy_from_slice(&24u16.to_le_bytes());
-        ivrs[o + 4..o + 6].copy_from_slice(&0x0002u16.to_le_bytes());
-        ivrs[o + 8..o + 16].copy_from_slice(&0xFEC0_0000u64.to_le_bytes());
-
-        let mut ih = ivrs_ivhds(&ivrs);
-        assert_eq!(ih.next(), Some(IvrsIvhd { kind: 0x11, segment: 1, device_id: 2, base: 0xFEB0_0000, efr_sup: true }));
-        assert_eq!(ih.next(), Some(IvrsIvhd { kind: 0x10, segment: 0, device_id: 2, base: 0xFEC0_0000, efr_sup: false }));
-        assert_eq!(ih.next(), None);
-
-        let mut im = ivrs_ivmds(&ivrs);
+    fn an_ivrs_names_its_units_and_the_devices_behind_them() {
+        let entries = [
+            &[3, 0x00, 0x00, 0x10][..],               // 00:00.0 on, which send system management messages,
+            &[4, 0xFF, 0x00, 0],                      // to 00:1f.7
+            &[0, 0, 0, 0],                            // padding
+            &[0x42, 0x08, 0x01, 0, 0, 0x00, 0x01, 0], // 01:01.0, which uses 01:00.0's identity
+            &[0x43, 0x10, 0x01, 0, 0, 0x00, 0x01, 0], // and 01:02.0
+            &[4, 0x1F, 0x01, 0],                      // to 01:03.7
+            &[0x48, 0, 0, 0xD7, 0x21, 0xA0, 0x00, 1], // I/O APIC 0x21 is 00:14.0
+            &[0x48, 0, 0, 0, 0, 0xA0, 0x00, 2],       // (an HPET)
+            &[0xF0, 0xA5, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, b'A', b'B', b'C'],
+            &[2, 0x00, 0x02, 0], // 02:00.0
+        ]
+        .concat();
+        let t = ivrs(&[&ivhd(0x10, 0xFEB8_0000, &[1, 0, 0, 0]), &ivhd(0x40, 0xFEB8_0000, &entries), &ivhd(0x11, 0xFEB8_0001, &[])]);
+        let units: std::vec::Vec<_> = ivrs_ivhds(&t).collect();
+        let unit = Ivhd { kind: 0x10, flags: 0x25, segment: 1, device: 2, capability: 0x40, base: 0xFEB8_0000 };
+        assert_eq!(units[0].0, unit);
+        assert_eq!(units[1].0, Ivhd { kind: 0x40, ..unit });
+        assert_eq!(units.len(), 2, "registers not at a page are no unit's");
+        let all: std::vec::Vec<_> = ivhd_devices(units[0].1).collect();
+        assert_eq!(all, [IvhdDevice::Own { first: 0, last: 0xFFFF, settings: 0 }]);
+        let named: std::vec::Vec<_> = ivhd_devices(units[1].1).collect();
         assert_eq!(
-            im.next(),
-            Some(IvrsIvmd { kind: 0x21, flags: 7, device_id: 0x0108, aux_data: 0, start: 0x2000_0000, len: 0x0010_0000 })
+            named,
+            [
+                IvhdDevice::Own { first: 0, last: 0xFF, settings: 0x10 },
+                IvhdDevice::Alias { first: 0x108, last: 0x108, source: 0x100 },
+                IvhdDevice::Alias { first: 0x110, last: 0x11F, source: 0x100 },
+                IvhdDevice::IoApic { id: 0x21, source: 0xA0 },
+                IvhdDevice::Own { first: 0xA5, last: 0xA5, settings: 0 },
+                IvhdDevice::Own { first: 0x200, last: 0x200, settings: 0 },
+            ]
         );
-        assert_eq!(im.next(), None);
+        // Cut anywhere, it says no more than it did whole.
+        for cut in 0..entries.len() {
+            assert!(ivhd_devices(&entries[..cut]).zip(&named).all(|(a, b)| a == *b), "{cut}");
+        }
+        for cut in 0..t.len() {
+            assert!(ivrs_ivhds(&t[..cut]).zip(&units).all(|(a, b)| a == *b), "{cut}");
+        }
+        // An end without a start, and a range that ends before it starts.
+        assert_eq!(ivhd_devices(&[4, 0, 0, 0, 1, 0, 0, 0]).next(), None);
+        assert_eq!(ivhd_devices(&[3, 8, 0, 0, 4, 0, 0, 0]).next(), None);
+    }
 
-        // Truncated table yields empty without panicking.
-        assert_eq!(ivrs_ivhds(&ivrs[..52]).next(), None);
+    #[test]
+    fn an_ivrs_names_the_memory_devices_must_keep_reaching() {
+        let block = |kind: u8, flags: u8, first: u16, last: u16, start: u64, len: u64| {
+            let mut b = std::vec![0u8; 32];
+            (b[0], b[1], b[2]) = (kind, flags, 32);
+            b[4..6].copy_from_slice(&first.to_le_bytes());
+            b[6..8].copy_from_slice(&last.to_le_bytes());
+            b[8] = 1;
+            b[16..24].copy_from_slice(&start.to_le_bytes());
+            b[24..32].copy_from_slice(&len.to_le_bytes());
+            b
+        };
+        let t = ivrs(&[
+            &block(0x21, 0b0011, 0x108, 7, 0x2000_0000, 0x1000),
+            &block(0x22, 0b1000, 0x10, 0x1F, 0x3000_0000, 0x2000),
+            &block(0x20, 0b0111, 9, 9, 0x4000_0000, 0x3000),
+            &block(0x20, 0b0001, 0, 0, 0x5000_0000, 0x1000), // nobody may reach it
+            &block(0x21, 0b0111, 0, 0, u64::MAX, 2),
+            &block(0x22, 0b0111, 2, 1, 0x1000, 0x1000),
+        ]);
+        let all: std::vec::Vec<_> = ivrs_ivmds(&t).collect();
+        let one = Ivmd { segment: Some(1), first: 0x108, last: 0x108, read: true, write: false, start: 0x2000_0000, len: 0x1000 };
+        assert_eq!(
+            all,
+            [
+                one,
+                Ivmd { first: 0x10, last: 0x1F, write: true, start: 0x3000_0000, len: 0x2000, ..one },
+                Ivmd { segment: None, first: 0, last: 0xFFFF, write: true, start: 0x4000_0000, len: 0x3000, ..one },
+            ]
+        );
     }
 
     #[test]
@@ -886,11 +1006,29 @@ mod iommu_acpi_tests {
         iort[m + 8..m + 12].copy_from_slice(&0x1000u32.to_le_bytes());
         iort[m + 12..m + 16].copy_from_slice(&(smmu as u32).to_le_bytes());
 
-        let mut nodes = iort_smmuv3_nodes(&iort);
-        assert_eq!(nodes.next(), Some(IortSmmuv3 { base: 0x0905_0000, flags: 1, event_gsiv: 106, gerr_gsiv: 108, node_offset: 48 }));
-        assert_eq!(nodes.next(), None);
-        assert_eq!(iort_smmuv3_stream(&iort, 0, 0x0018), Some((0x0905_0000, 0x1018)));
-        assert_eq!(iort_smmuv3_stream(&iort, 1, 0x0018), None);
+        let unit = IortSmmuv3 { base: 0x0905_0000, coherent: true, event_gsiv: 106, error_gsiv: 108 };
+        assert!(iort_smmuv3_nodes(&iort).eq([unit]));
+        let streams = IortStreams { segment: 0, first: 0, last: 0xFFFF, base: unit.base, stream: 0x1000 };
+        assert!(iort_streams(&iort).eq([streams]));
+        assert_eq!(iort_stream_of(&iort, 0, 0x0018), Some((0x0905_0000, 0x1018)));
+        assert_eq!(iort_stream_of(&iort, 1, 0x0018), None);
+        assert_eq!(iort_device_of(&iort, unit.base, 0x1018), Some((0, 0x18)));
+        assert_eq!(iort_device_of(&iort, unit.base, 0xFFF), None);
+        assert_eq!(iort_device_of(&iort, unit.base, 0x1_1000), None);
+        assert_eq!(iort_device_of(&iort, 0x0906_0000, 0x1018), None);
+
+        // A second mapping to the same streams: whose they are is not known.
+        let mut twice = iort.to_vec();
+        let again = twice[m..m + 20].to_vec();
+        twice.extend_from_slice(&again);
+        twice[rc + 1..rc + 3].copy_from_slice(&76u16.to_le_bytes());
+        twice[rc + 8..rc + 12].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(iort_device_of(&twice, unit.base, 0x1018), Some((0, 0x18)), "the same function twice is one");
+        twice[m + 20..m + 24].copy_from_slice(&0x100u32.to_le_bytes());
+        assert_eq!(iort_device_of(&twice, unit.base, 0x1018), None);
+        for cut in 0..iort.len() {
+            assert!(iort_streams(&iort[..cut]).count() <= 1);
+        }
     }
 }
 

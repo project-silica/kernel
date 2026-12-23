@@ -107,13 +107,13 @@ pub fn percpu_of(i: usize) -> Option<&'static PerCpu> {
 /// Once per processor, early, with interrupts masked; `p` lives for ever.
 pub unsafe fn install(p: &'static PerCpu) {
     CPUS[p.index].store(core::ptr::from_ref(p).cast_mut(), Ordering::Release);
+    let (isar0, isar1, pfr0, pfr1): (u64, u64, u64, u64);
     // SAFETY: guaranteed by the caller. CNTKCTL_EL1.EL0VCTEN lets user code
     // read the virtual counter (the monotonic clock without a system call);
     // SCTLR_EL1.SPAN = 0 sets PSTATE.PAN on every exception, so the kernel
     // cannot touch user memory even by accident; FP/SIMD starts trapped for EL0
     // (`CPACR_EL1.FPEN = 0b01`) for lazy context switching; user code may
     // maintain the caches for code it writes.
-    let (isar0, isar1, pfr0, pfr1): (u64, u64, u64, u64);
     unsafe {
         core::arch::asm!(
             "msr tpidr_el1, {p}",

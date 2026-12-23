@@ -348,11 +348,11 @@ impl Hal for AMD64 {
     }
 
     fn io_pte_table(&self, table: Paddr, child_level: u8) -> u64 {
-        if iommu::is_amd_vi() { amd_vi::io_pte_table(table, child_level) } else { table | PTE_P | PTE_W }
+        if amd_vi::active() { amd_vi::io_pte_table(table, child_level) } else { table | PTE_P | PTE_W }
     }
     fn io_pte_leaf(&self, frame: Paddr, rights: Rights, level: u8) -> u64 {
-        if iommu::is_amd_vi() {
-            amd_vi::io_pte_leaf(frame, rights)
+        if amd_vi::active() {
+            amd_vi::io_pte_leaf(frame, rights, level == 1)
         } else {
             frame | PTE_P | if rights.has(Rights::WRITE) { PTE_W } else { 0 } | if level == 1 { PTE_PS } else { 0 }
         }
@@ -369,14 +369,11 @@ impl Hal for AMD64 {
     fn io_flush(&self, phys: &Phys, root: Paddr) {
         iommu::flush(phys, root);
     }
-    fn io_flush_range(&self, phys: &Phys, root: Paddr, vaddr: u64, bits: u8) {
-        iommu::flush_range(phys, root, vaddr, bits);
+    fn io_flush_range(&self, phys: &Phys, root: Paddr, vaddr: u64, bits: u8, tables: u8) {
+        iommu::flush_range(phys, root, vaddr, bits, tables);
     }
     fn io_clean(&self, phys: &Phys, pa: Paddr, len: usize) {
         iommu::clean(phys, pa, len);
-    }
-    fn io_mapped(&self, phys: &Phys, root: Paddr) {
-        iommu::mapped(phys, root);
     }
     fn io_mapped_range(&self, phys: &Phys, root: Paddr, vaddr: u64, bits: u8) {
         iommu::mapped_range(phys, root, vaddr, bits);
@@ -437,15 +434,14 @@ impl Hal for AMD64 {
             // ECAP.IR == 0) would misinterpret a remappable MSI (data == 0)
             // as vector 0 (#DE), and granting an unremapped MSI while IR is
             // active would violate interrupt isolation: fail closed.
-            if !iommu::unit_remaps(source) {
+            if !iommu::unit_remaps(&kernel().phys, source) {
                 return None;
             }
             // The message names the line's remapping entry, which delivers
             // it only from `source` (segment 0: the units remap no other).
             let sid = u16::try_from(source).ok()?;
-            let handle = iommu::remap(&kernel().phys, line, apic, vector as u8, false, Some(sid))? as u64;
-            // Remappable format: handle bits 14..0 at 19..5, bit 15 at 2.
-            return Some((0xFEE0_0000 | (handle & 0x7FFF) << 5 | 1 << 4 | (handle >> 15 & 1) << 2, 0));
+            let handle = iommu::remap(&kernel().phys, line, apic, vector as u8, false, Some(sid))?;
+            return Some(iommu::message(handle));
         }
         // The message a device writes to raise the line: to one processor,
         // edge-triggered, at the line's vector. Without interrupt remapping
@@ -1434,16 +1430,16 @@ pub fn irq(vector: u64, locked: bool) {
         }
         iommu::FAULT_VECTOR => {
             let refused = iommu::fault(&k.phys, k.hal.now());
-            if refused.n != 0 {
+            if !refused.devices().is_empty() {
                 // Whoever attached each device hears of it, through the
                 // kernel (which the idle wait has not entered).
                 let space_of = |sid| iommu::space_of(&k.phys, sid);
                 if locked {
-                    k.device_faults(&refused.sids[..refused.n], space_of);
+                    k.device_faults(refused.devices(), space_of);
                 } else {
                     percpu().mode.enter_kernel();
                     k.enter();
-                    k.device_faults(&refused.sids[..refused.n], space_of);
+                    k.device_faults(refused.devices(), space_of);
                     percpu().mode.idle();
                     k.leave();
                 }

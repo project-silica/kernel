@@ -713,12 +713,10 @@ impl<H: Hal> Kernel<H> {
         } else {
             false
         };
-        if !still_used {
-            self.prune(a, vaddr, vaddr + size, level, true);
-        }
+        let tables = if still_used { 0 } else { self.prune(a, vaddr, vaddr + size, level, true) };
         // Nothing is cached of an address space no device uses.
         if h.attached.get() != 0 {
-            self.hal.io_flush_range(&self.phys, a + PAGE, vaddr, bits);
+            self.hal.io_flush_range(&self.phys, a + PAGE, vaddr, bits, tables);
         }
         self.unlink_mapping(h, fs, vaddr, bits);
     }
@@ -1440,9 +1438,12 @@ impl<H: Hal> Kernel<H> {
     /// any more is unlinked from its parent and given back, lowest first so
     /// that its parent may be empty in turn. A device space's first table,
     /// under the root's entry 0 from its making, stays (`init_io_space`).
+    /// Returns what the highest table given back translated, as a power of
+    /// two of bytes; 0 when none was.
     #[cold]
     #[inline(never)]
-    fn prune(&self, a: Paddr, start: u64, end: u64, level: u8, io: bool) {
+    fn prune(&self, a: Paddr, start: u64, end: u64, level: u8, io: bool) -> u8 {
+        let mut freed = 0;
         let h = self.aspace(a);
         // One table of leaves at a time: the walk to it gives every table
         // above it, and the first that still holds something ends the look
@@ -1490,9 +1491,11 @@ impl<H: Hal> Kernel<H> {
                 self.phys.word(table).set(link);
                 h.free.set(table);
                 h.nfree.set(h.nfree.get() + 1);
+                freed = freed.max(PAGE_BITS + 9 * (l + 1));
             }
             v = chunk_end;
         }
+        freed
     }
 
     /// Whether the page at `p` is all zero: eight words at a time, so a

@@ -1,6 +1,8 @@
 //! The processor features Silica requires (`kernel_core::amd64::check`),
 //! decided from CPUID tables of processors it must refuse and accept.
 
+mod support;
+
 use kernel_core::amd64::{Leaf, check};
 use std::collections::HashMap;
 
@@ -326,6 +328,66 @@ fn rmrr_slpt_pages_bounds_table_allocation() {
     assert_eq!(rmrr_slpt_pages(&[(0x7A00_1000, 0x7A02_1000)], true, true), 4);
     // Without 2 MiB superpages, 4 MiB needs 1 PML4 + 1 PDPT + 1 PD + 2 PTs = 5 pages.
     assert_eq!(rmrr_slpt_pages(&[(0x7A00_0000, 0x7A40_0000)], true, false), 5);
+}
+
+/// Ranges mapped to themselves, in both vendors' formats, walked back: every
+/// page of them translates to itself, no page beside them translates, and the
+/// tables taken are never more than were planned.
+#[test]
+fn an_identity_map_holds_the_ranges_and_nothing_else() {
+    use kernel_core::amd_vi;
+    use kernel_core::amd64::{identity_map, rmrr_slpt_pages};
+    use silica_abi::Rights;
+    const PAGE: u64 = 4096;
+    const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
+    let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+    let ranges = [(0x7A00_1000, 0x7A02_1000), (0x7A20_0000, 0x7A60_3000), (0x7A3F_F000, 0x7A41_0000), (0xFF_FFFF_F000, 0x100_0000_1000)];
+    for (amd, top) in [(false, 3u8), (true, 3), (false, 2)] {
+        // Three levels reach 512 GiB.
+        let ranges = if top == 3 { &ranges[..] } else { &ranges[..3] };
+        for large in [false, true] {
+            let planned = rmrr_slpt_pages(ranges, top == 3, large);
+            support::with_memory(planned as usize + 1, |phys| {
+                let mut used = 1;
+                let mut take = |limit: u64| {
+                    used += 1;
+                    (used <= limit).then_some(used * PAGE)
+                };
+                let table = |t: u64, level: u8| if amd { amd_vi::table_entry(t, level) } else { t | 3 };
+                let page = |f: u64, l: bool| if amd { amd_vi::page_entry(f, rw, l) } else { f | 3 | (l as u64) << 7 };
+                for &range in ranges {
+                    assert!(identity_map(phys, (PAGE, top), range, large, table, page, || take(planned)));
+                }
+                let walk = |va: u64| {
+                    let mut t = PAGE;
+                    for level in (0..=top).rev() {
+                        let e = phys.read_word(t + (va >> (12 + 9 * level as u32) & 511) * 8);
+                        if e & 1 == 0 {
+                            return None;
+                        }
+                        if amd {
+                            // What the unit itself reads of the entry.
+                            let next = if level == 0 || e & 1 << 7 != 0 { 0 } else { level as u64 };
+                            assert_eq!(e >> 9 & 7, next);
+                        }
+                        if level == 0 || e & 1 << 7 != 0 {
+                            let within = (1u64 << (12 + 9 * level as u32)) - 1;
+                            return Some(e & ADDRESS | va & within);
+                        }
+                        t = e & ADDRESS;
+                    }
+                    None
+                };
+                for &(lo, hi) in ranges {
+                    for va in (lo - 4 * PAGE..hi + 4 * PAGE).step_by(PAGE as usize) {
+                        let mapped = ranges.iter().any(|&(lo, hi)| (lo..hi).contains(&va));
+                        assert_eq!(walk(va), mapped.then_some(va), "amd {amd} large {large} {va:#x}");
+                    }
+                }
+                assert!(!identity_map(phys, (PAGE, top), (1 << 32, (1 << 32) + PAGE), large, table, page, || None));
+            });
+        }
+    }
 }
 
 #[test]

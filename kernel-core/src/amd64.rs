@@ -611,6 +611,45 @@ pub fn rmrr_slpt_pages(ranges: &[(u64, u64)], four_levels: bool, large: bool) ->
     pages
 }
 
+/// Map page-aligned `[lo, hi)` to itself in the I/O page tables at `root`,
+/// whose entries are of level `top` (3: four levels, 2: three), with 2 MiB
+/// entries where `large` and it is aligned. `table(page, level)` and
+/// `page(frame, large)` make the IOMMU's entries, in which bits 0 and 7 and
+/// the address are where the processor has them. What an earlier range mapped
+/// 2 MiB of stays. `false`: `alloc`, which gives zeroed pages, ran out.
+pub fn identity_map(
+    phys: &crate::mem::Phys,
+    (root, top): (u64, u8),
+    (lo, hi): (u64, u64),
+    large: bool,
+    table: impl Fn(u64, u8) -> u64,
+    page: impl Fn(u64, bool) -> u64,
+    mut alloc: impl FnMut() -> Option<u64>,
+) -> bool {
+    let mut at = lo;
+    while at < hi {
+        let (mut t, mut level) = (root, top);
+        at = loop {
+            let span = 1u64 << (12 + 9 * level as u32);
+            let entry = phys.word(t + ((at / span) & 511) * 8);
+            let whole = large && level == 1 && at.is_multiple_of(span) && hi - at >= span;
+            if level == 0 || (whole && entry.get() & 1 == 0) {
+                entry.set(page(at, level == 1));
+                break at + span;
+            }
+            if entry.get() & 1 == 0 {
+                let Some(new) = alloc() else { return false };
+                entry.set(table(new, level - 1));
+            } else if entry.get() & 1 << 7 != 0 {
+                break (at & !(span - 1)) + span;
+            }
+            t = entry.get() & 0x000F_FFFF_FFFF_F000;
+            level -= 1;
+        };
+    }
+    true
+}
+
 /// Static boot-time limits for DMAR RMRR identity-mapped second-level page
 /// tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
