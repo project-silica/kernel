@@ -926,12 +926,12 @@ impl<H: Hal> Kernel<H> {
         pkey: u8,
         guarded: bool,
     ) -> Result<Exit, Error> {
-        // Validate rights: NONE (PROT_NONE), READ, READ|WRITE, or READ|EXEC (W^X).
-        if new_rights.0 & !Rights::ALL.0 != 0
-            || new_rights.has(Rights(Rights::WRITE.0 | Rights::EXEC.0))
-            || (new_rights.0 != 0 && !new_rights.has(Rights::READ))
-            || new_rights.has(Rights::GRANT)
-        {
+        // No access, or to read, and then to write or to execute, but not both.
+        const NONE: u8 = Rights::NONE.0;
+        const READ: u8 = Rights::READ.0;
+        const WRITE: u8 = READ | Rights::WRITE.0;
+        const EXEC: u8 = READ | Rights::EXEC.0;
+        if !matches!(new_rights.0, NONE | READ | WRITE | EXEC) {
             return Err(Error::BadArg);
         }
         if pkey != 0 {
@@ -980,7 +980,7 @@ impl<H: Hal> Kernel<H> {
         // Pass 1: validate every page is mapped, frame capability rights subsume
         // `new_rights`, and enough table pages exist for any partial large-leaf splits.
         let mut needed_tables = 0u64;
-        let mut tightened = false;
+        let mut changes = false;
         let mut va = start;
         while va < end {
             let (p, at) = self.walk_to(a, va, 0);
@@ -994,20 +994,15 @@ impl<H: Hal> Kernel<H> {
             if !max_rights.has(new_rights) {
                 return Err(Error::NoRights);
             }
-            // Removing any granted right or changing pkey / BTI guard requires TLB flush.
-            if (cur_rights.0 & !new_rights.0) != 0 || cur_pkey != pkey || cur_guarded != guarded {
-                tightened = true;
-            }
+            changes |= cur_rights != new_rights || cur_pkey != pkey || cur_guarded != guarded;
             let span = 1u64 << (PAGE_BITS as u32 + 9 * at as u32);
             let leaf_start = va & !(span - 1);
             let leaf_end = leaf_start + span;
             if at > 0 && (va > leaf_start || end < leaf_end) {
                 // Splitting this large leaf: need 1 table for 2 MiB; for 1 GiB
                 // need 1 L1 table plus 1 L0 table per partially covered 2 MiB slice.
-                if at == 1 {
-                    needed_tables += 1;
-                } else {
-                    needed_tables += 1;
+                needed_tables += 1;
+                if at > 1 {
                     let sub_start = va.max(leaf_start);
                     let sub_end = end.min(leaf_end);
                     let l1_span = 1u64 << LARGE_BITS;
@@ -1026,8 +1021,10 @@ impl<H: Hal> Kernel<H> {
         if needed_tables > Self::available_tables(h) {
             return Err(Error::NoMemory);
         }
-        // Tightening, or splitting a leaf, is for every processor to hear of.
-        let tell = tightened || needed_tables > 0;
+        // Every change is for every processor to hear of: one that kept a
+        // right taken away would let a thread use the page, and one without
+        // a right given would have it fault there.
+        let tell = changes || needed_tables > 0;
         let elsewhere = self.used_elsewhere(h);
         if tell && elsewhere && self.must_wait_to_ask(t) {
             return Ok(Exit::Blocked);

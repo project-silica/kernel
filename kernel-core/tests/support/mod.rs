@@ -633,17 +633,17 @@ impl Machine {
         e
     }
 
-    /// A translation some processor has cached that allows what the address
-    /// space does not: a page it no longer has there, or a right it took
-    /// away. (One given since may still fault, and is then looked up again.)
+    /// A translation some processor has cached that is not the address
+    /// space's: a page it no longer has there, a right it took away, or one
+    /// it gave, for want of which a thread that may use the page would fault.
     pub fn stale(&self) -> Option<(usize, Paddr, u64)> {
-        let allows_more = |cached: u64, now: u64| {
+        let differs = |cached: u64, now: u64| {
             !TestHal::pte_present(now)
                 || TestHal::pte_addr(cached) != TestHal::pte_addr(now)
-                || !TestHal::pte_meta(now).0.has(TestHal::pte_meta(cached).0)
+                || TestHal::pte_meta(now).0 != TestHal::pte_meta(cached).0
         };
         let tlb = self.k.hal.tlb.borrow();
-        tlb.iter().find(|((_, root, va), e)| allows_more(**e, self.leaf(root - 4096, *va))).map(|(k, _)| *k)
+        tlb.iter().find(|((_, root, va), e)| differs(**e, self.leaf(root - 4096, *va))).map(|(k, _)| *k)
     }
 
     /// A machine with a device-memory region up to `device_top` (exposing

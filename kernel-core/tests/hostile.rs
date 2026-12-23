@@ -2600,10 +2600,11 @@ fn an_unmap_reaches_a_thread_stolen_with_the_address_space_it_got_last() {
 /// Three processors run threads of two address spaces and use their pages
 /// while frames are mapped, unmapped one at a time or by range, and
 /// protected from any of them: when a call returns no processor holds a
-/// translation it removed or a right it took away, not even for its next
-/// time in a space it does not have loaded now. No call takes every lock.
+/// translation it removed or changed, neither with a right it took away nor
+/// without one it gave, not even for its next time in a space it does not
+/// have loaded now. No call takes every lock.
 #[test]
-fn no_processor_keeps_a_translation_a_call_removed() {
+fn no_processor_keeps_a_translation_a_call_changed() {
     const AT: u64 = 0x3000_0000;
     const PAGES: u64 = 24;
     let m = Machine::with_cpus(HOSTILE_MIB, 3);
