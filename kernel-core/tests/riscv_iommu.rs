@@ -69,7 +69,7 @@ fn a_line_is_what_a_device_raises_whatever_it_writes() {
 fn every_device_has_a_place_of_its_own() {
     for wide in [true, false] {
         let mut seen = std::collections::BTreeSet::new();
-        for id in (0..0x100_0000u32).step_by(97) {
+        for id in (0..0x100_0000u32).step_by(if cfg!(miri) { 6_211 } else { 97 }) {
             let place = [2, 1, 0].map(|level| index(id, level, wide));
             let size = if wide { 64 } else { 32 };
             assert!(place[0] < 4096 && place[1] < 4096 && place[2] <= 4096 - size && place[2] % size == 0);

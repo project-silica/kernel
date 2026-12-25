@@ -35,7 +35,7 @@ fn comparing_counters_requires_a_fresh_sample_and_a_bounded_interval() {
         let ticks = Cell::new(0u64);
         counters_agree(
             || {
-                ticks.set(ticks.get() + 1);
+                ticks.set(ticks.get() + if stalled == u64::MAX { 1_000 } else { 1 });
                 ticks.get()
             },
             || if ticks.get() < stalled { 0 } else { ticks.get().wrapping_add_signed(offset) },
