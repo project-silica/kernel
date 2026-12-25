@@ -681,12 +681,17 @@ impl Machine {
             self.k.enter();
             self.k.syscall();
             self.k.leave();
-            if r[TestHal::IP].get() != 0x40_0000 || self.k.current() != t {
+            if r[TestHal::IP].get() != 0x40_0000 || self.k.current() != t || self.k.thread_view(t).state != 1 {
                 break;
             }
         }
         r[TestHal::BY_SYSCALL].set(0);
-        let out = SysResult { thread: t, status: r[TestHal::SYS].get(), blocked: self.k.thread_view(t).state != 1 };
+        let out = SysResult {
+            thread: t,
+            status: r[TestHal::SYS].get(),
+            blocked: self.k.thread_view(t).state != 1,
+            unfinished: r[TestHal::IP].get() == 0x40_0000,
+        };
         if self.k.can_run() {
             self.k.enter();
             self.k.schedule();
@@ -697,6 +702,23 @@ impl Machine {
 
     pub fn sys(&self, n: Syscall, a: [u64; 6]) -> SysResult {
         self.sys_as(self.root, n, a)
+    }
+
+    pub fn finish(&self, n: Syscall, a: [u64; 6]) -> SysResult {
+        for _ in 0..1000 {
+            let r = self.sys(n, a);
+            if !r.unfinished {
+                return r;
+            }
+            let mut waits = 0;
+            while self.k.thread_view(self.root).state != 1 {
+                self.k.hal.now.set(self.k.hal.now.get().saturating_add(1_000_000));
+                self.tick();
+                waits += 1;
+                assert!(waits < 1000, "{n:?}{a:x?} was held back for ever");
+            }
+        }
+        panic!("{n:?}{a:x?} never finished");
     }
 
     pub fn ok(&self, n: Syscall, a: [u64; 6]) {
@@ -758,6 +780,7 @@ pub struct SysResult {
     pub thread: Paddr,
     pub status: u64,
     pub blocked: bool,
+    pub unfinished: bool,
 }
 
 pub struct Rng(pub u64);
