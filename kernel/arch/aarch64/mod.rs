@@ -792,12 +792,14 @@ impl Hal for Arm {
             let me = percpu();
             let area = |t: Paddr| phys.ptr(t + kernel_core::thread::FPU_OFFSET as u64);
             unsafe {
-                if from != 0 && me.fpu_active.get() {
-                    let regs = k.regs(from);
-                    if regs[cpu::REG_BY_SVC].get() == 0 {
-                        cpu::silica_simd_save(area(from));
+                if me.fpu_active.get() {
+                    if from != 0 {
+                        let regs = k.regs(from);
+                        if regs[cpu::REG_BY_SVC].get() == 0 {
+                            cpu::silica_simd_save(area(from));
+                        }
+                        regs[cpu::REG_FPCTL].set(cpu::silica_fp_control());
                     }
-                    regs[cpu::REG_FPCTL].set(cpu::silica_fp_control());
                     me.fpu_active.set(false);
                     cpu::fpu_trap_el0();
                 } else if from != 0 && me.fpu_need_clear.get() && k.regs(from)[cpu::REG_BY_SVC].get() == 0 {

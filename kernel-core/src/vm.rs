@@ -409,6 +409,7 @@ impl<H: Hal> Kernel<H> {
         let mut entry = self.phys.word(entry_pa);
         for child in (0..at).rev() {
             let page = self.take_table(a, h);
+            fence(Ordering::Release);
             entry.set(H::pte_table(page));
             entry_pa = page + ((vaddr >> (PAGE_BITS + 9 * child)) & 511) * 8;
             entry = self.phys.word(entry_pa);
@@ -512,6 +513,7 @@ impl<H: Hal> Kernel<H> {
                 if io {
                     self.hal.io_clean(&self.phys, page, PAGE as usize);
                 }
+                fence(Ordering::Release);
                 entry.set(if io { self.hal.io_pte_table(page, child) } else { H::pte_table(page) });
                 if io {
                     self.hal.io_clean(&self.phys, entry_pa, 8);
@@ -1367,6 +1369,7 @@ impl<H: Hal> Kernel<H> {
             self.me().shoot_lo.set(0);
             self.me().shoot_hi.set(0);
         }
+        self.hal.tlb_forget(root, self.hal.cpu());
         if self.ncpu() == 1 {
             return;
         }
