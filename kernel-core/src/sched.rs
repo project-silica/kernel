@@ -286,6 +286,63 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
+    fn serves(&self, t: Paddr) -> Paddr {
+        let th = self.thread(t);
+        if th.state.get() == crate::thread::REPLY && th.ipc_flags.get() & crate::thread::IPC_PARKED == 0 { th.blocked_on.get() } else { 0 }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unboost(&self, first: Paddr) {
+        let lent = self.thread(first).eff_sc.get();
+        if lent == 0 {
+            return;
+        }
+        let mut t = first;
+        let mut lowered = 0;
+        while lowered < 8 && t != 0 && self.holds(self.thread(t).cpu.get()) && self.thread(t).eff_sc.get() == lent {
+            self.clear_boost_slow(t);
+            t = self.serves(t);
+            lowered += 1;
+        }
+        t = first;
+        for _ in 1..lowered {
+            let next = self.serves(t);
+            self.propagate_boost(t, next);
+            t = next;
+        }
+        self.propagate_boost(t, self.serves(t));
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn take_back_boost(&self, gone: Paddr, q: &crate::thread::Queue) {
+        let answered = q.pend_head.get();
+        let server = if answered == 0 { 0 } else { self.serves(answered) };
+        if server == 0 || !self.holds(self.thread(server).cpu.get()) || self.thread(server).eff_sc.get() != self.active_sc(gone) {
+            return;
+        }
+        let mut waits = q.head.get();
+        for _ in 0..8 {
+            if waits == 0 {
+                break;
+            }
+            waits = self.thread(waits).rq.right.get();
+        }
+        if waits != 0 {
+            return;
+        }
+        self.unboost(server);
+        self.propagate_boost(answered, server);
+        waits = q.head.get();
+        while waits != 0 {
+            if self.thread(waits).ipc_flags.get() & crate::thread::IPC_CALL != 0 {
+                self.propagate_boost(waits, server);
+            }
+            waits = self.thread(waits).rq.right.get();
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn clear_boost(&self, t: Paddr) {
         if self.thread(t).eff_sc.get() != 0 {
