@@ -286,6 +286,49 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn boost_again(&self, waits: Paddr) {
+        let mut c = waits;
+        for _ in 0..8 {
+            if c == 0 {
+                return;
+            }
+            let ct = self.thread(c);
+            let t = ct.blocked_on.get();
+            if ct.state.get() != crate::thread::REPLY || ct.ipc_flags.get() & crate::thread::IPC_PARKED != 0 {
+                return;
+            }
+            let th = self.thread(t);
+            if th.eff_sc.get() == 0 || !self.holds(th.cpu.get()) {
+                return;
+            }
+            let via = ct.via.get();
+            let first = if via != 0 { self.queue(via).head.get() } else { 0 };
+            let mut w = first;
+            for _ in 0..8 {
+                if w != 0 {
+                    w = self.thread(w).rq.right.get();
+                }
+            }
+            if w != 0 {
+                return;
+            }
+            self.clear_boost_slow(t);
+            if th.caller.get() == c {
+                self.propagate_boost(c, t);
+                w = first;
+            }
+            while w != 0 {
+                if self.thread(w).ipc_flags.get() & crate::thread::IPC_CALL != 0 {
+                    self.propagate_boost(w, t);
+                }
+                w = self.thread(w).rq.right.get();
+            }
+            c = t;
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn clear_boost(&self, t: Paddr) {
         if self.thread(t).eff_sc.get() != 0 {
@@ -306,6 +349,9 @@ impl<H: Hal> Kernel<H> {
         self.unlink_eff_sc(t);
         if queued {
             self.enqueue(home, t);
+        } else {
+            home.resched.set(true);
+            home.dirty.set(true);
         }
     }
 

@@ -3,6 +3,7 @@ mod support;
 use kernel_core::hal::Hal;
 use silica_abi::root::{SLOT_CAPSPACE, SLOT_SCHED, SLOT_THREAD};
 use silica_abi::{Error, ObjectType as T, SCHED_DEADLINE, SCHED_FAIR, Syscall as S};
+use std::cell::Cell;
 use std::collections::HashMap;
 use support::*;
 
@@ -313,6 +314,97 @@ fn thread_control_pi_donate_preempts_medium_and_clears_on_destroy() {
     let until3 = m.k.hal.now.get() + 5 * MS;
     let _ = run(&m, until3);
     m.k.check_runqueues().unwrap();
+}
+
+struct Weighted {
+    m: Machine,
+    ut: u64,
+    slot: Cell<u64>,
+}
+
+impl Weighted {
+    fn new() -> Weighted {
+        let (m, ut) = machine();
+        Weighted { m, ut, slot: Cell::new(FREE + 1) }
+    }
+
+    fn thread(&self, class: u64, a: u64, b: u64) -> (u64, u64) {
+        let at = self.slot.replace(self.slot.get() + 2);
+        self.m.retype(self.ut, T::SchedContext, 0, at, 1);
+        self.m.ok(S::SchedConfigure, [at, class, a, b, 0, SLOT_SCHED]);
+        let t = self.m.spawn(self.ut, at + 1);
+        self.m.ok(S::ThreadControl, [at + 1, 2, at, 0, 0, 0]);
+        (t, at + 1)
+    }
+
+    fn endpoint(&self) -> u64 {
+        let at = self.slot.replace(self.slot.get() + 1);
+        self.m.retype(self.ut, T::Endpoint, 0, at, 1);
+        at
+    }
+
+    fn ran(&self, ns: u64) -> HashMap<u64, u64> {
+        run(&self.m, self.m.k.hal.now.get() + ns)
+    }
+}
+
+#[test]
+fn a_server_that_sleeps_wakes_as_urgent_as_its_caller() {
+    let w = Weighted::new();
+    let (ep, bell) = (w.endpoint(), w.slot.replace(w.slot.get() + 1));
+    w.m.retype(w.ut, T::Notification, 0, bell, 1);
+    let (server, _) = w.thread(SCHED_FAIR, 10, 0);
+    assert!(w.m.sys_as(server, S::Recv, [ep, 0, 0, 0, 0, 0]).blocked);
+    let (between, _) = w.thread(SCHED_FAIR, 1000, 0);
+    let (caller, _) = w.thread(SCHED_DEADLINE, 4 * MS, 10 * MS);
+    assert!(w.m.sys_as(caller, S::Call, [ep, 0, 0, 0, 0, 0]).blocked);
+    let wakes = w.m.k.hal.now.get() + MS / 5;
+    assert!(w.m.sys_as(server, S::Recv, [bell, wakes, 0, 0, 0, 0]).blocked);
+    let ran = w.ran(3 * MS);
+    let of = |t: u64| ran.get(&t).copied().unwrap_or(0);
+    assert!(of(server) > 2 * MS, "the server ran {} ns, one less urgent than its caller {} ns", of(server), of(between));
+    w.m.k.check_runqueues().unwrap();
+}
+
+#[test]
+fn a_caller_that_ends_takes_its_urgency_from_the_whole_chain() {
+    let w = Weighted::new();
+    let (first, second) = (w.endpoint(), w.endpoint());
+    let (middle, _) = w.thread(SCHED_FAIR, 10, 0);
+    assert!(w.m.sys_as(middle, S::Recv, [first, 0, 0, 0, 0, 0]).blocked);
+    let (last, _) = w.thread(SCHED_FAIR, 10, 0);
+    assert!(w.m.sys_as(last, S::Recv, [second, 0, 0, 0, 0, 0]).blocked);
+    let (other, _) = w.thread(SCHED_FAIR, 1000, 0);
+    let (caller, caller_slot) = w.thread(SCHED_DEADLINE, 4 * MS, 10 * MS);
+    let second_long = 1_000_000 << silica_abi::CALL_TIMEOUT_SHIFT;
+    assert!(w.m.sys_as(caller, S::Call, [first | second_long, 0, 0, 0, 0, 0]).blocked);
+    assert!(w.m.sys_as(middle, S::Call, [second | second_long, 0, 0, 0, 0, 0]).blocked);
+    assert_eq!(w.m.sys_as(last, S::CapDelete, [caller_slot, 0, 0, 0, 0, 0]).status, 0);
+    let ran = w.ran(20 * MS);
+    let of = |t: u64| ran.get(&t).copied().unwrap_or(0);
+    assert!(of(other) > of(last) * 5, "the last server ran {} ns, a weightier thread {} ns", of(last), of(other));
+    w.m.k.check_runqueues().unwrap();
+}
+
+#[test]
+fn a_caller_that_gives_up_waiting_takes_its_urgency_back() {
+    let w = Weighted::new();
+    let ep = w.endpoint();
+    let (server, _) = w.thread(SCHED_FAIR, 10, 0);
+    assert!(w.m.sys_as(server, S::Recv, [ep, 0, 0, 0, 0, 0]).blocked);
+    let (plain, _) = w.thread(SCHED_FAIR, 10, 0);
+    assert!(w.m.sys_as(plain, S::Call, [ep, 0, 0, 0, 0, 0]).blocked);
+    let (other, _) = w.thread(SCHED_FAIR, 1000, 0);
+    let (caller, caller_slot) = w.thread(SCHED_DEADLINE, 4 * MS, 10 * MS);
+    let timeout = 100 << silica_abi::CALL_TIMEOUT_SHIFT;
+    assert!(w.m.sys_as(caller, S::Call, [ep | timeout, 0, 0, 0, 0, 0]).blocked);
+    w.ran(MS / 5);
+    assert_eq!(w.m.status(caller), Error::Timeout as u64);
+    assert!(w.m.sys_as(caller, S::ThreadControl, [caller_slot, 0, 0, 0, 0, 0]).blocked);
+    let ran = w.ran(20 * MS);
+    let of = |t: u64| ran.get(&t).copied().unwrap_or(0);
+    assert!(of(other) > of(server) * 5, "the server ran {} ns, a weightier thread {} ns", of(server), of(other));
+    w.m.k.check_runqueues().unwrap();
 }
 
 struct Busy<'a> {
