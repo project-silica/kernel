@@ -1,30 +1,10 @@
-//! Booting an installed disk: one of its two system slots
-//! (`silica_formats::slots`).
-//!
-//! The loader was started from a partition (the firmware's, which holds
-//! the loader alone); the disk it lies on is found through the firmware's
-//! device paths. When that disk's partition table has a boot state, the
-//! system boots from a slot: the state says which, the slot is read whole
-//! and boots only as the boot signature in it states (`trust`), and a slot
-//! that does not is refused and the other one boots instead. A disk with no
-//! boot state (an install medium, a test image) boots from the files on the
-//! loader's own volume, as before.
-//!
-//! The state is written before the slot it chooses is tried: a slot on
-//! trial has one boot fewer left before it is booted, so a system that
-//! never comes up is given up on however it fails (a hang, a reset, a
-//! power cut). It is not believed for more than which of two signed
-//! systems to try (`silica_formats::slots`).
-
 use crate::{Boot, PAGE, efi, fail, print, print_u64, trust};
 use core::ptr;
 use silica_formats::gpt;
 use silica_formats::slots::{self, Layout, State};
 
-/// The most bytes of device path the loader walks.
 const MAX_PATH: usize = 4096;
 
-/// A whole disk, through the firmware's Block I/O.
 struct Disk {
     io: *mut efi::BlockIo,
     media: u32,
@@ -33,17 +13,12 @@ struct Disk {
 }
 
 impl Disk {
-    /// Read whole blocks from `lba` into `buf` (a multiple of a block).
     fn read(&self, lba: u64, buf: &mut [u8]) -> bool {
-        // SAFETY: the protocol is valid while boot services run; `buf` is
-        // as long as said, in pages (the firmware's alignment).
         (buf.len() as u64).is_multiple_of(self.block)
             && unsafe { ((*self.io).read_blocks)(self.io, self.media, lba, buf.len(), buf.as_mut_ptr()) } == efi::SUCCESS
     }
 
-    /// Write whole blocks at `lba`, then make them durable.
     fn write(&self, lba: u64, buf: &[u8]) -> bool {
-        // SAFETY: as in `read`.
         unsafe {
             (buf.len() as u64).is_multiple_of(self.block)
                 && ((*self.io).write_blocks)(self.io, self.media, lba, buf.len(), buf.as_ptr()) == efi::SUCCESS
@@ -52,57 +27,43 @@ impl Disk {
     }
 }
 
-/// Zeroed loader pages of at least `len` bytes, as a slice.
 fn buffer(boot: &Boot, len: u64) -> &'static mut [u8] {
     let len = len.max(1).div_ceil(PAGE) * PAGE;
     let at = boot.pages(efi::MEM_LOADER_DATA, len, "out of memory reading the disk");
-    // SAFETY: just allocated, `len` bytes, the loader's alone.
     unsafe { core::slice::from_raw_parts_mut(at as *mut u8, len as usize) }
 }
 
-/// Give back what [`buffer`] took.
 fn free(boot: &Boot, buf: &mut [u8]) {
-    // SAFETY: pages from `buffer`, not used again.
     let _ = unsafe { ((*boot.bs).free_pages)(buf.as_mut_ptr() as u64, buf.len() / PAGE as usize) };
 }
 
-/// The whole disk whose partition `device` is: its device path up to the
-/// partition's node, and the device with Block I/O there.
 fn disk_of(boot: &Boot, device: efi::Handle) -> Option<Disk> {
     let path: *const u8 = boot.protocol(device, &efi::DEVICE_PATH)?;
     let copy = buffer(boot, MAX_PATH as u64);
     let mut at = 0;
     loop {
-        // SAFETY: the firmware's device path, read node by node; each node
-        // says its length, and no more than MAX_PATH bytes are read.
         let (kind, sub, len) =
             unsafe { (*path.add(at), *path.add(at + 1), u16::from_le_bytes([*path.add(at + 2), *path.add(at + 3)]) as usize) };
         if (kind, sub) == efi::PATH_END || len < 4 || at + len + 4 > MAX_PATH {
-            // No partition on the way: the loader is not on a disk's partition.
             free(boot, copy);
             return None;
         }
         if (kind, sub) == efi::PATH_PARTITION {
             break;
         }
-        // SAFETY: as above.
         unsafe { ptr::copy_nonoverlapping(path.add(at), copy.as_mut_ptr().add(at), len) };
         at += len;
     }
     copy[at..at + 4].copy_from_slice(&[efi::PATH_END.0, efi::PATH_END.1, 4, 0]);
     let mut rest = copy.as_ptr();
     let mut handle: efi::Handle = ptr::null_mut();
-    // SAFETY: valid boot services; the path ends with an end node.
     let found = unsafe { ((*boot.bs).locate_device_path)(&efi::BLOCK_IO, &mut rest, &mut handle) } == efi::SUCCESS;
-    // The device found must be the whole path: the disk itself.
-    // SAFETY: `rest` points into `copy`, at a node.
     let whole = found && unsafe { (*rest, *rest.add(1)) } == efi::PATH_END;
     free(boot, copy);
     if !whole {
         return None;
     }
     let io: *mut efi::BlockIo = boot.protocol(handle, &efi::BLOCK_IO)?;
-    // SAFETY: the protocol and its media are valid while boot services run.
     let m = unsafe { &*(*io).media };
     let block = m.block_size as u64;
     if m.present == 0 || m.logical_partition != 0 || !(512..=PAGE).contains(&block) || !block.is_power_of_two() {
@@ -111,32 +72,23 @@ fn disk_of(boot: &Boot, device: efi::Handle) -> Option<Disk> {
     Some(Disk { io, media: m.media_id, block, blocks: m.last_block.checked_add(1)? })
 }
 
-/// An installed disk: its boot state and its two slots.
 pub struct Installed {
     disk: Disk,
-    /// The state's partition: its first block.
     state_at: u64,
-    /// Each slot's first block and length in bytes.
     slots: [(u64, u64); 2],
     state: State,
-    /// The disk's GUID (its GPT header's).
     guid: [u8; 16],
-    /// The copy of the state a change is written over.
     copy: usize,
 }
 
-/// What a slot holds, read and verified.
 pub struct Loaded {
     pub cmdline: (u64, u64),
     pub kernel: (u64, u64),
     pub archive: (u64, u64),
-    /// The statement the signature made, to be measured.
     pub statement: &'static [u8],
-    /// The slot it came from, whether it is on trial, and its disk.
     pub booted: slots::Booted,
 }
 
-/// The installed disk the loader was started from, if it was.
 pub fn find(boot: &Boot, device: efi::Handle) -> Option<Installed> {
     let disk = disk_of(boot, device)?;
     let block = buffer(boot, disk.block);
@@ -185,7 +137,6 @@ pub fn find(boot: &Boot, device: efi::Handle) -> Option<Installed> {
 }
 
 impl Installed {
-    /// Write `s` over the older copy of the state; the newer is then it.
     fn write(&mut self, boot: &Boot, s: State) -> bool {
         let at = slots::COPIES[self.copy];
         let buf = buffer(boot, self.disk.block);
@@ -200,8 +151,6 @@ impl Installed {
         ok
     }
 
-    /// The slot the state chooses, read and verified; when it does not
-    /// verify, the other one. Stops when neither boots.
     pub fn boot(mut self, boot: &Boot, rt: *const efi::RuntimeServices) -> Loaded {
         let decision = self.state.boot();
         let (mut slot, mut trial) = (decision.slot, decision.trial);
@@ -214,7 +163,6 @@ impl Installed {
             && !self.write(boot, next)
             && trial
         {
-            // A trial whose boot was not counted could be tried for ever.
             print("WARNING: loader: the boot state cannot be written: the slot on trial is not tried\r\n");
             (slot, trial) = (self.state.active, false);
         }
@@ -249,7 +197,6 @@ impl Installed {
         }
     }
 
-    /// Read slot `slot` and verify it: what boots, and its epoch.
     fn load(&self, boot: &Boot, rt: *const efi::RuntimeServices, slot: u8) -> Result<(Loaded, u64), &'static str> {
         let (first, len) = self.slots[slot as usize];
         let block = self.disk.block;

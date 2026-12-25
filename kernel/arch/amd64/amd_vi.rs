@@ -1,33 +1,3 @@
-//! AMD's IOMMU, AMD-Vi: what a device reaches by DMA, and which interrupts it
-//! raises, on the machines that have it instead of Intel's (`iommu.rs`, which
-//! every call comes through). References are to the AMD I/O Virtualization
-//! Technology specification, 48882; what is written in memory for the units
-//! is made by `kernel_core::amd_vi`.
-//!
-//! The ACPI IVRS table names the units and the devices behind each. A large
-//! machine has several to a PCI segment; those of one segment share one device
-//! table, and each device is known by the unit it is behind, which alone is
-//! told when the device's entry changes. A device no unit has, or whose
-//! requests arrive under another's identity (one behind a bridge to
-//! conventional PCI), is not attached: `Unsupported`, and the device manager
-//! starts no driver that does DMA for it.
-//!
-//! From boot on every device's entry ends its accesses, until `DeviceAttach`
-//! points it at the page tables of an address space made for devices. Only
-//! the devices firmware names in an IVMD block start, and end up again when
-//! detached, with the memory those blocks list, at its own addresses. That
-//! memory is withheld from the system, and one set of tables maps all of it.
-//!
-//! Interrupts: a unit looks a device's message up in the interrupt table of
-//! that device, so each device has its own, holding only the lines its driver
-//! bound (`kernel_core::amd_vi::Tables`). Every other message is refused, and
-//! so are the messages of a device that has none.
-//!
-//! A refusal is written in the unit's event log and raises its interrupt. A
-//! device is reported once and then kept out of the log until whoever attached
-//! it has looked ([`taken`]). A unit whose log keeps filling for another reason
-//! is left unheard until then.
-
 use core::cell::{Cell, UnsafeCell};
 use core::sync::atomic::{AtomicBool, Ordering};
 use kernel_core::amd_vi::{self as format, Event};
@@ -44,15 +14,10 @@ const PAGE: u64 = 4096;
 const MAX_UNITS: usize = 32;
 const MAX_SEGMENTS: usize = 8;
 const MAX_IOAPICS: usize = 8;
-/// Address spaces devices can be attached to at one time, and one more.
 const DOMAINS: usize = 256;
-/// Memory ranges firmware may ask to be kept for devices.
 const MAX_KEPT: usize = 32;
-/// One past the highest address a device is given. From here to 1 TiB the
-/// addresses are the fabric's own (Table 3): interrupts, configuration space.
 pub const TOP: u64 = 0xFD_0000_0000;
 
-// Registers (section 3.4).
 const DEVICE_TABLE: u64 = 0x0000;
 const COMMANDS: u64 = 0x0008;
 const EVENTS: u64 = 0x0010;
@@ -67,10 +32,8 @@ const STATUS: u64 = 0x2020;
 const ENABLE: u64 = 1 << 0;
 const EVENT_LOG: u64 = 1 << 2;
 const EVENT_INTERRUPT: u64 = 1 << 3;
-/// The device table is read through the processors' caches.
 const COHERENT: u64 = 1 << 10;
 const COMMAND_BUFFER: u64 = 1 << 12;
-/// Interrupt table entries of 128 bits, and the 32-bit destinations they hold.
 const WIDE_ENTRIES: u64 = 1 << 17;
 const X2APIC: u64 = 1 << 50;
 const X2APIC_OWN: u64 = 1 << 51;
@@ -85,33 +48,24 @@ const LOGGED: u64 = 1 << 1;
 const LOG_RUNS: u64 = 1 << 3;
 const COMMANDS_RUN: u64 = 1 << 4;
 
-/// Commands and events are 16 bytes, and there is a page of each.
 const RING: u64 = 256;
 const RING_BASE: u64 = 8 << 56;
-/// The longest a unit may take to do what it is told: it takes microseconds.
 const ANSWER_NS: u64 = 10_000_000;
-/// The longest an event may take to follow the log's tail into memory.
 const EVENT_NS: u64 = 100_000;
 
 #[derive(Clone, Copy)]
 struct Unit {
-    /// Physical address of the registers, and where they are mapped.
     base: u64,
     mmio: u64,
     size: u64,
     segment: u8,
-    /// Its PCI function and capability.
     device: u16,
     capability: u16,
-    /// What its control register holds.
     control: u64,
     commands: u64,
     events: u64,
-    /// The next command's place and the next event's. The registers say the
-    /// same, but reading one costs more than the command.
     tail: u64,
     head: u64,
-    /// It has an interrupt to report events with.
     heard: bool,
 }
 
@@ -119,17 +73,12 @@ struct Unit {
 struct Segment {
     id: u16,
     buses: u64,
-    /// The device table: 32 bytes a device.
     table: u64,
-    /// A byte a device ([`BEHIND`], [`KEEPS`]).
     known: u64,
-    /// Devices attached, by bus: 16 bits each.
     attached: u64,
 }
 
-/// In a device's byte: the unit it is behind, plus one (0: none).
 const BEHIND: u8 = 0x3F;
-/// In a device's byte: firmware's memory stays mapped for it.
 const KEEPS: u8 = 0x80;
 
 struct State {
@@ -137,25 +86,19 @@ struct State {
     n: usize,
     segments: [Segment; MAX_SEGMENTS],
     nsegments: usize,
-    /// A page of status words, one a unit.
     status: u64,
     domains: [u64; DOMAINS / 64],
-    /// The page tables that map firmware's memory, and their domain.
     kept: u64,
     kept_domain: u64,
-    /// The pages interrupt tables are in, one a line, and who has each.
     interrupt_tables: u64,
     tables: format::Tables,
     x2apic: bool,
     ioapics: [(u8, u16); MAX_IOAPICS],
     nioapics: usize,
-    /// A unit remembers that an address was not mapped.
     remembers_missing: bool,
 }
 
 struct Racy(UnsafeCell<State>);
-// SAFETY: filled by the boot processor before any other runs; afterwards
-// only touched holding `LOCK`.
 unsafe impl Sync for Racy {}
 static STATE: Racy = Racy(UnsafeCell::new(State {
     units: [Unit {
@@ -189,45 +132,32 @@ static STATE: Racy = Racy(UnsafeCell::new(State {
 static LOCK: Lock = Lock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// The units translate: this machine's IOMMU is this one.
 #[inline(always)]
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
-/// `f` on the state, holding its lock.
 fn locked<R>(f: impl FnOnce(&mut State) -> R) -> R {
     LOCK.lock();
-    // SAFETY: under `LOCK`.
     let r = f(unsafe { &mut *STATE.0.get() });
     LOCK.unlock();
     r
 }
 
 fn r64(u: &Unit, reg: u64) -> u64 {
-    // SAFETY: a register of a unit, mapped uncached in `init`.
     unsafe { ((u.mmio + reg) as *const u64).read_volatile() }
 }
 fn w64(u: &Unit, reg: u64, v: u64) {
-    // SAFETY: as for `r64`.
     unsafe { ((u.mmio + reg) as *mut u64).write_volatile(v) }
 }
 
-/// A word of the memory carved for the units, or of an address space's header
-/// page, in the half that is the architecture's: the kernel's alone, under
-/// `LOCK`, but for the units, which read and write it as they please.
 fn get(phys: &Phys, at: u64) -> u64 {
-    // SAFETY: as above.
     unsafe { phys.ptr(at).cast::<u64>().read_volatile() }
 }
 fn set(phys: &Phys, at: u64, v: u64) {
-    // SAFETY: as above.
     unsafe { phys.ptr(at).cast::<u64>().write_volatile(v) }
 }
 
-/// Spin until `done`, which a working unit makes true within microseconds. One
-/// that stopped reading commands, or does not answer, has failed: the kernel
-/// can no longer say what the devices behind it reach, so the machine stops.
 fn wait(u: &Unit, what: &str, done: impl Fn() -> bool) {
     let start = super::kernel().hal.now();
     while !done() {
@@ -239,8 +169,6 @@ fn wait(u: &Unit, what: &str, done: impl Fn() -> bool) {
 }
 
 impl State {
-    /// Tell the units in `units` (a bit each) `commands`, all at once, and
-    /// return when every one has done them.
     fn tell(&mut self, phys: &Phys, units: u64, commands: &[[u64; 2]]) {
         for i in (0..self.n).filter(|i| units >> i & 1 != 0) {
             let u = &mut self.units[i];
@@ -258,27 +186,19 @@ impl State {
         }
     }
 
-    /// Where the device table entry of device `id` (`segment << 16 | bus << 8
-    /// | devfn`) is, and what is known of the device.
     fn device(&self, phys: &Phys, id: u32) -> Option<(u64, u8)> {
         let (segment, device) = ((id >> 16) as u16, id as u64 & 0xFFFF);
         let s = self.segments[..self.nsegments].iter().find(|s| s.id == segment && device < s.buses * 256)?;
-        // SAFETY: the device's byte of the table carved for this.
         let known = unsafe { phys.ptr(s.known + device).read() };
         (known & BEHIND != 0).then_some((s.table + device * 32, known))
     }
 
-    /// The first two words of a device's entry: `root` in domain `did`, or,
-    /// with no `root`, what the device reaches while attached to nothing. The
-    /// device is blocked before this and until the entry's last write.
     fn point(&self, phys: &Phys, (entry, known): (u64, u8), root: Paddr, did: u64) {
         let (root, did) = if root == 0 && known & KEEPS != 0 { (self.kept, self.kept_domain) } else { (root, did) };
         set(phys, entry + 8, format::in_domain(get(phys, entry + 8), did));
         set(phys, entry, if root != 0 { format::translated(root) } else { format::BLOCKED });
     }
 
-    /// Point device `id` at `root` (0: at nothing), which is in domain `did`.
-    /// Returns when its unit holds nothing of the entry before.
     fn repoint(&mut self, phys: &Phys, id: u32, device: (u64, u8), root: Paddr, did: u64) {
         let unit = 1 << ((device.1 & BEHIND) - 1);
         let had = get(phys, device.0 + 8) & 0xFFFF;
@@ -288,23 +208,18 @@ impl State {
         self.tell(phys, unit, &[format::forget_device(id as u16)]);
     }
 
-    /// One more device on `id`'s bus is attached, or one fewer.
     fn count(&self, phys: &Phys, id: u32, by: i16) {
         let s = self.segments[..self.nsegments].iter().find(|s| s.id == (id >> 16) as u16);
         if let Some(s) = s {
             let at = phys.ptr(s.attached + (id as u64 >> 8 & 0xFF) * 2).cast::<u16>();
-            // SAFETY: the bus's count in the table carved for this.
             unsafe { at.write(at.read().wrapping_add_signed(by)) }
         }
     }
 
-    /// `f` for every device attached to `root`: its identity and its entry.
-    /// Only buses with a device attached are looked through.
     fn each(&mut self, phys: &Phys, root: Paddr, mut f: impl FnMut(&mut State, u32, (u64, u8))) {
         for i in 0..self.nsegments {
             let s = self.segments[i];
             for bus in 0..s.buses {
-                // SAFETY: as in `count`.
                 if unsafe { phys.ptr(s.attached + bus * 2).cast::<u16>().read() } == 0 {
                     continue;
                 }
@@ -319,8 +234,6 @@ impl State {
         }
     }
 
-    /// Hear again from the units that were left unheard. What they logged
-    /// meanwhile is dropped: it is old, and may have filled the log.
     fn listen(&mut self) {
         for u in &mut self.units[..self.n] {
             if u.heard && u.control & EVENT_INTERRUPT == 0 {
@@ -333,9 +246,6 @@ impl State {
     }
 }
 
-/// The two words kept for an address space with devices attached, and the
-/// third, the units its devices are behind: its domain (0: none yet), and how
-/// many devices are attached to it.
 fn header(root: Paddr) -> [u64; 3] {
     let at = root - PAGE + 2048;
     [at, at + 8, at + 16]
@@ -348,8 +258,6 @@ pub fn io_pte_leaf(frame: Paddr, rights: Rights, large: bool) -> u64 {
     format::page_entry(frame, rights, large)
 }
 
-/// Withhold the memory the IVRS table keeps for devices from `table`, before
-/// anything is carved from it.
 #[cold]
 #[inline(never)]
 pub fn reserve_kept(bi: &BootInfo, phys: &Phys, table: &mut RegionTable) {
@@ -362,19 +270,15 @@ pub fn reserve_kept(bi: &BootInfo, phys: &Phys, table: &mut RegionTable) {
     }
 }
 
-/// The pages of the memory `m` keeps.
 fn pages(m: &silica_formats::acpi::Ivmd) -> (u64, u64) {
     (m.start & !(PAGE - 1), (m.start + m.len).saturating_add(PAGE - 1) & !(PAGE - 1))
 }
 
-/// Find the units and make every one translate. Boot processor, once, before
-/// the root task gets the rest of memory. Says whether interrupts are remapped.
 #[cold]
 #[inline(never)]
 pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut [(u64, u64)]) -> bool {
     let Some(ivrs) = super::acpi_table(bi, phys, b"IVRS") else { return false };
     let k = super::kernel();
-    // SAFETY: boot processor, alone.
     let s = unsafe { &mut *STATE.0.get() };
     if let Err(why) = find(bi, phys, table, ivrs, s) {
         klog!(k, "kernel: {why}: devices are not confined");
@@ -385,7 +289,6 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
         return false;
     }
     let features = s.units[..s.n].iter().fold(!0, |all, u| all & r64(u, FEATURES));
-    // Four levels of page tables (10b would be more, 11b none).
     if features & HAS_INVALIDATE_ALL == 0 || s.units[..s.n].iter().any(|u| r64(u, FEATURES) >> 10 & 3 == 3) {
         klog!(k, "kernel: this machine's IOMMU is of a kind Silica does not drive; devices are not confined");
         s.n = 0;
@@ -399,7 +302,6 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
     };
     s.units[..s.n].iter().for_each(|u| keep(u.base, u.base + u.size));
 
-    // The memory firmware keeps for devices, and page tables for it.
     let mut kept = [(0u64, 0u64); MAX_KEPT];
     let mut nkept = 0;
     for m in ivrs_ivmds(ivrs) {
@@ -416,7 +318,6 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
     let kept_pages = if nkept != 0 { kernel_core::amd64::rmrr_slpt_pages(&kept[..nkept], true, true) } else { 0 };
 
     let interrupt_pages = if remaps { IRQ_LINES } else { 0 };
-    // A device table (two pages a bus), a byte a device, a count a bus.
     let of_segment = |s: &Segment| s.buses * 2 + (s.buses * (256 + 2)).div_ceil(PAGE);
     let total = 1 + kept_pages + interrupt_pages + s.n as u64 * 2 + s.segments[..s.nsegments].iter().map(of_segment).sum::<u64>();
     let Some(memory) = table.carve(total * PAGE, PAGE, 1 << 20, bi.phys_map_len) else {
@@ -471,8 +372,6 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
     remaps
 }
 
-/// The units the IVRS table names, their registers mapped, and the segments
-/// they translate for.
 fn find(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, ivrs: &[u8], s: &mut State) -> Result<(), &'static str> {
     let mcfg = super::acpi_table(bi, phys, b"MCFG");
     for (unit, _) in ivrs_ivhds(ivrs) {
@@ -503,10 +402,8 @@ fn find(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, ivrs: &[u8], s: &mu
         let Some(mmio) = map(16 << 10) else { return Err("an IOMMU is out of reach") };
         let mut u = Unit { base: unit.base, mmio, size: 16 << 10, segment: segment as u8, ..s.units[s.n] };
         (u.device, u.capability) = (unit.device, unit.capability);
-        // Bits 0 to 3 of the flags are HtTunEn, PassPW, ResPassPW and Isoc.
         let flags = unit.flags as u64;
         u.control = (flags & 1) << 1 | (flags >> 1 & 3) << 8 | (flags >> 3 & 1) << 11;
-        // The registers of its counters follow the others.
         let header = if unit.segment == 0 { config(u.device, u.capability) } else { 0 };
         if unit.kind == 0x10 && header >> 27 & 1 == 0 {
             return Err("this machine's IOMMU is of a kind Silica does not drive");
@@ -521,15 +418,10 @@ fn find(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, ivrs: &[u8], s: &mu
     Ok(())
 }
 
-/// What the IVRS table says of each device, in the tables: the unit it is
-/// behind, whether it keeps reaching firmware's memory, and an entry that
-/// refuses it everything else. And the I/O APICs' identities.
 fn describe(phys: &Phys, ivrs: &[u8], s: &mut State, remaps: bool) {
     let every = |s: &State, segment: Option<u16>, first: u16, last: u16, f: &mut dyn FnMut(&Cell<u8>, u64)| {
         for sg in s.segments[..s.nsegments].iter().filter(|g| segment.is_none_or(|id| id == g.id)) {
             for device in first as u64..=(last as u64).min(sg.buses * 256 - 1) {
-                // SAFETY: the device's byte of the table carved for this; the
-                // boot processor, alone.
                 f(unsafe { &*phys.ptr(sg.known + device).cast() }, sg.table + device * 32);
             }
         }
@@ -549,7 +441,6 @@ fn describe(phys: &Phys, ivrs: &[u8], s: &mut State, remaps: bool) {
                 IvhdDevice::Alias { first, last, .. } => {
                     every(s, Some(unit.segment), first, last, &mut |known, _| known.set(0));
                 }
-                // Interrupt lines are of segment 0's devices.
                 IvhdDevice::IoApic { id, source } if unit.segment == 0 => {
                     every(s, Some(0), source, source, &mut |known, _| {
                         if known.get() == 0 {
@@ -573,8 +464,6 @@ fn describe(phys: &Phys, ivrs: &[u8], s: &mut State, remaps: bool) {
     }
 }
 
-/// Point unit `i` at the tables and make it translate, with nothing left of
-/// what firmware had it do.
 fn start(phys: &Phys, s: &mut State, i: usize, remaps: bool, boot_apic: u32) {
     let segment = s.segments[s.units[i].segment as usize];
     let x2apic = s.x2apic;
@@ -583,16 +472,12 @@ fn start(phys: &Phys, s: &mut State, i: usize, remaps: bool, boot_apic: u32) {
     wait(u, "switching it off", || r64(u, STATUS) & (LOG_RUNS | COMMANDS_RUN) == 0);
     w64(u, STATUS, OVERFLOWED | LOGGED);
     w64(u, DEVICE_TABLE, segment.table | (segment.buses * 2 - 1));
-    // Writing a ring's base empties it.
     w64(u, COMMANDS, u.commands | RING_BASE);
     w64(u, EVENTS, u.events | RING_BASE);
     u.control |= ENABLE | EVENT_LOG | COHERENT | COMMAND_BUFFER;
     if remaps {
         u.control |= WIDE_ENTRIES | if x2apic { X2APIC } else { 0 };
     }
-    // Its own interrupt, which it does not remap, to the boot processor. A unit
-    // may say it has x2APIC support and have no such register: QEMU's until
-    // version 11.
     let to = boot_apic as u64;
     let own = (to >> 24) << 56 | super::iommu::FAULT_VECTOR << 32 | (to & 0xFF_FFFF) << 8;
     u.heard = if r64(u, FEATURES) & HAS_X2APIC != 0 && {
@@ -613,8 +498,6 @@ fn start(phys: &Phys, s: &mut State, i: usize, remaps: bool, boot_apic: u32) {
     s.tell(phys, 1 << i, &[format::FORGET_ALL]);
 }
 
-/// A dword of the configuration space of `device` of segment 0, by the ports
-/// every machine has. Boot processor, before anything else uses them.
 fn config(device: u16, at: u16) -> u32 {
     let hal = &super::kernel().hal;
     hal.port_io(0xCF8, 4, true, 1 << 31 | (device as u32) << 8 | at as u32 & 0xFC);
@@ -626,11 +509,8 @@ fn set_config(device: u16, at: u16, v: u32) {
     hal.port_io(0xCFC, 4, true, v);
 }
 
-/// Have `device` signal with the message `data` at `address`: its first, and
-/// only one. `false`: it has no message capability.
 fn message(device: u16, address: u32, data: u32) -> bool {
     let mut at = config(device, 0x34) as u16 & 0xFC;
-    // A list is no longer than the space it is in.
     for _ in 0..48 {
         if at == 0 {
             return false;
@@ -651,7 +531,6 @@ fn message(device: u16, address: u32, data: u32) -> bool {
     false
 }
 
-/// `Hal::io_attach`.
 pub fn attach(phys: &Phys, id: u64, root: Paddr) -> Result<Paddr, Error> {
     let id = u32::try_from(id).map_err(|_| Error::Unsupported)?;
     locked(|s| {
@@ -665,7 +544,6 @@ pub fn attach(phys: &Phys, id: u64, root: Paddr) -> Result<Paddr, Error> {
         if root != 0 {
             let [domain, devices, units] = header(root);
             did = get(phys, domain);
-            // What can fail comes before anything changes.
             if did == 0 {
                 did = (1..DOMAINS).find(|d| s.domains[d / 64] & 1 << (d % 64) == 0).ok_or(Error::NoMemory)? as u64;
                 s.domains[did as usize / 64] |= 1 << (did % 64);
@@ -688,8 +566,6 @@ pub fn attach(phys: &Phys, id: u64, root: Paddr) -> Result<Paddr, Error> {
 }
 
 impl State {
-    /// One device fewer is attached to `root`; with the last, its domain is
-    /// free for another address space.
     fn leave(&mut self, phys: &Phys, root: Paddr) {
         let [domain, devices, _] = header(root);
         set(phys, devices, get(phys, devices) - 1);
@@ -700,8 +576,6 @@ impl State {
         }
     }
 
-    /// Keep what device `id` is refused out of the event log, or let it in
-    /// again. Says whether that was not so already.
     fn hush(&mut self, phys: &Phys, id: u32, device: (u64, u8), quiet: bool) -> bool {
         let (domain, interrupts) = (get(phys, device.0 + 8), get(phys, device.0 + 16));
         if (domain & format::QUIET != 0) == quiet {
@@ -714,15 +588,12 @@ impl State {
     }
 }
 
-/// The domain of `root` and the units its devices are behind; `None` while no
-/// device is attached to it.
 fn domain(phys: &Phys, root: Paddr) -> Option<(u64, u64)> {
     let [domain, _, units] = header(root);
     let did = get(phys, domain);
     (did != 0).then(|| (did, get(phys, units)))
 }
 
-/// `Hal::io_flush`.
 pub fn flush(phys: &Phys, root: Paddr) {
     locked(|s| {
         if let Some((did, units)) = domain(phys, root) {
@@ -731,7 +602,6 @@ pub fn flush(phys: &Phys, root: Paddr) {
     });
 }
 
-/// `Hal::io_flush_range`.
 pub fn flush_range(phys: &Phys, root: Paddr, vaddr: u64, bits: u8, tables: u8) {
     locked(|s| {
         if let Some((did, units)) = domain(phys, root) {
@@ -740,15 +610,12 @@ pub fn flush_range(phys: &Phys, root: Paddr, vaddr: u64, bits: u8, tables: u8) {
     });
 }
 
-/// `Hal::io_mapped_range`: a unit that remembers missing translations is told.
 pub fn mapped_range(phys: &Phys, root: Paddr, vaddr: u64, bits: u8) {
-    // SAFETY: set at boot and only read afterwards.
     if unsafe { (*STATE.0.get()).remembers_missing } {
         flush_range(phys, root, vaddr, bits, 0);
     }
 }
 
-/// `Hal::io_release`.
 pub fn release(phys: &Phys, root: Paddr) {
     locked(|s| {
         if domain(phys, root).is_some() {
@@ -762,7 +629,6 @@ pub fn release(phys: &Phys, root: Paddr) {
     });
 }
 
-/// `Hal::io_taken`.
 pub fn taken(phys: &Phys, root: Paddr) {
     locked(|s| {
         s.each(phys, root, |s, id, device| {
@@ -772,29 +638,21 @@ pub fn taken(phys: &Phys, root: Paddr) {
     });
 }
 
-/// The device address space device `id` is attached to now.
 pub fn space_of(phys: &Phys, id: u32) -> Paddr {
     locked(|s| s.device(phys, id).map(|(entry, _)| format::root_of(get(phys, entry))).filter(|&r| r != s.kept).unwrap_or(0))
 }
 
-/// Start a unit's event log again (section 2.5.1), which stopped when it was
-/// full, with whatever its head now makes room for.
 fn restart_log(u: &Unit) {
     w64(u, CONTROL, u.control & !EVENT_LOG);
     w64(u, STATUS, OVERFLOWED | LOGGED);
     w64(u, CONTROL, u.control);
 }
 
-/// The units' interrupt: read their logs.
 pub fn fault(phys: &Phys, now: u64, out: &mut Refused) {
     locked(|s| {
         for i in 0..s.n {
-            // Before the log is looked at: an event after this raises the
-            // interrupt again.
             w64(&s.units[i], STATUS, LOGGED);
             let segment = (s.segments[s.units[i].segment as usize].id as u32) << 16;
-            // As many as the log holds: a device that logs as fast as this
-            // reads does not keep the processor.
             let mut left = RING;
             let mut unheard = false;
             loop {
@@ -808,8 +666,6 @@ pub fn fault(phys: &Phys, now: u64, out: &mut Refused) {
                 }
                 left -= 1;
                 let at = u.events + u.head * 16;
-                // The tail may move before the event is there to read. One
-                // that never comes is skipped: it is only a report.
                 let from = super::kernel().hal.now();
                 while get(phys, at) >> 60 == 0 && super::kernel().hal.now().saturating_sub(from) < EVENT_NS {
                     core::hint::spin_loop();
@@ -834,8 +690,6 @@ pub fn fault(phys: &Phys, now: u64, out: &mut Refused) {
 }
 
 impl State {
-    /// Report `event`, and keep its device out of the log until its attacher
-    /// has looked. `false`: nothing keeps events like this one out.
     fn refused(&mut self, phys: &Phys, segment: u32, event: Event, why: u64, now: u64, out: &mut Refused) -> bool {
         let (device, quieted) = match event {
             Event::Access { device, .. } | Event::Interrupt { device } => (device, true),
@@ -848,7 +702,6 @@ impl State {
         let id = segment | device as u32;
         let known = self.device(phys, id);
         if quieted && known.is_some_and(|d| !self.hush(phys, id, d, true)) {
-            // Logged before the unit was told to be quiet about it.
             return true;
         }
         out.add(id);
@@ -867,31 +720,23 @@ impl State {
     }
 }
 
-/// The identity I/O APIC `id` sends its interrupts under.
 pub fn ioapic_source(id: u8) -> Option<u16> {
     locked(|s| s.ioapics[..s.nioapics].iter().find(|(i, _)| *i == id).map(|(_, source)| *source))
 }
 
-/// Whether device `source` is behind a unit, all of which remap.
 pub fn has(phys: &Phys, source: u64) -> bool {
     u32::try_from(source).is_ok_and(|id| locked(|s| s.device(phys, id).is_some()))
 }
 
-/// Where line `line` is in its device's interrupt table. A wire's entry is at
-/// its vector: that is what the I/O APIC's entry then holds, and the end of a
-/// level-triggered interrupt finds that entry by the processor's vector.
 fn index(line: usize) -> u64 {
     line as u64 + if line < super::ioapic::lines() { super::ioapic::FIRST_VECTOR } else { 0 }
 }
 
 impl State {
-    /// The entry of line `line`, and the device it is of.
     fn line(&self, line: usize) -> Option<(u64, u16)> {
         self.tables.of(line).map(|(table, device)| (self.interrupt_tables + table as u64 * PAGE + index(line) * 16, device))
     }
 
-    /// Change a word of the entry of line `line`, which a unit reads whole:
-    /// the old or the new. `false`: the line has no entry.
     fn change(&mut self, phys: &Phys, line: usize, word: u64, value: u64) -> bool {
         let Some((entry, device)) = self.line(line) else { return false };
         set(phys, entry + word * 8, value);
@@ -905,8 +750,6 @@ impl State {
         }
     }
 
-    /// Device `device` finds its interrupts in `table` (0: it has none). Its
-    /// unit holds nothing of the table before when this returns.
     fn give_table(&mut self, phys: &Phys, device: u16, table: u64) {
         if let Some((entry, known)) = self.device(phys, device as u32) {
             let quiet = get(phys, entry + 16) & format::QUIET_INTERRUPTS;
@@ -917,9 +760,6 @@ impl State {
     }
 }
 
-/// As `iommu::remap`: line `line` is `source`'s, to processor `apic_id` at
-/// `vector`. The handle is what the device's message, or the I/O APIC's entry,
-/// holds.
 pub fn remap(phys: &Phys, line: usize, apic_id: u32, vector: u8, source: u16) -> Option<u16> {
     locked(|s| {
         if line >= IRQ_LINES as usize || !format::nameable(apic_id, s.x2apic) {
@@ -940,7 +780,6 @@ pub fn remap(phys: &Phys, line: usize, apic_id: u32, vector: u8, source: u16) ->
         if new {
             phys.zero(table, PAGE);
         }
-        // Not present while it changes: a unit reads no half of each.
         let entry = table + index(line) * 16;
         set(phys, entry, 0);
         set(phys, entry + 8, vector as u64);
@@ -954,13 +793,10 @@ pub fn remap(phys: &Phys, line: usize, apic_id: u32, vector: u8, source: u16) ->
     })
 }
 
-/// As `iommu::retarget`.
 pub fn retarget(phys: &Phys, line: usize, apic_id: u32) -> bool {
     locked(|s| format::nameable(apic_id, s.x2apic) && s.change(phys, line, 0, format::delivers_to(apic_id)))
 }
 
-/// Line `line` arrives at `vector` from now on: how it is held off, and let go
-/// when it is nobody's.
 pub fn deliver_at(phys: &Phys, line: usize, vector: u64) {
     locked(|s| s.change(phys, line, 1, vector));
 }

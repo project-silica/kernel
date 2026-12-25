@@ -1,17 +1,6 @@
-//! The ChaCha20 key stream (RFC 8439 section 2.3), eight blocks at a time.
-//!
-//! Written once, in the lanes of the architecture (`arch/`): each step is
-//! one operation on eight words, which is one instruction with AVX2 and two
-//! with NEON. Loops over arrays were left to the compiler to turn into the
-//! same thing, and at the size-first settings the system is built with it did
-//! not. (For the same reason the entry points are never inlined: a loop
-//! inlined in a caller built for size is built for size.)
-
 use crate::arch::Words;
 
-/// Blocks in one step.
 pub const BLOCKS: usize = 8;
-/// Bytes in one step.
 pub const LEN: usize = 64 * BLOCKS;
 
 #[inline(always)]
@@ -26,8 +15,6 @@ fn quarter(s: &mut [Words; 16], a: usize, b: usize, c: usize, d: usize) {
     s[b] = s[b].xor(s[c]).rotate::<7, 25>();
 }
 
-/// Add the key stream of the eight blocks from `state` (its word 12 is
-/// their first counter, which wraps) on to `data`.
 #[inline(never)]
 pub fn xor(state: &[u32; 16], data: &mut [u8; LEN]) {
     let mut init = state.map(|w| Words::new([w; 8]));
@@ -54,13 +41,11 @@ pub fn xor(state: &[u32; 16], data: &mut [u8; LEN]) {
             rows[half][block].add_to(bytes);
         }
     }
-    // Both hold the key, and the state the key stream is from.
     init.fill(Words::new([0; 8]));
     s.fill(Words::new([0; 8]));
     core::hint::black_box((&mut init, &mut s));
 }
 
-/// Add `key` on to `data`, as far as the shorter goes.
 #[inline(never)]
 pub fn add(data: &mut [u8], key: &[u8]) {
     for (d, k) in data.iter_mut().zip(key) {
@@ -68,14 +53,11 @@ pub fn add(data: &mut [u8], key: &[u8]) {
     }
 }
 
-/// The key stream of the one block `state` names, for what is too short for
-/// eight.
 #[inline(never)]
 pub fn block(state: &[u32; 16]) -> [u8; 64] {
     crate::arch::chacha20_block(state)
 }
 
-/// [`block`] in general registers.
 #[allow(dead_code, reason = "an architecture may have a faster way")]
 pub fn block_in_words(state: &[u32; 16]) -> [u8; 64] {
     #[inline(always)]
@@ -113,8 +95,6 @@ pub fn block_in_words(state: &[u32; 16]) -> [u8; 64] {
 mod tests {
     use super::*;
 
-    /// Eight at once are the eight one at a time, where the counter wraps
-    /// too.
     #[test]
     fn eight_blocks_are_one_block_eight_times() {
         for first in [0, 1, 77, u32::MAX - 3] {

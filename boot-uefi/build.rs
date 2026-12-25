@@ -1,8 +1,3 @@
-//! The keys a loader verifies what it boots with: the file
-//! `SILICA_BOOT_KEYS` names (Ed25519's public key, then ML-DSA-87's, as
-//! the image build's `bootsign keys` writes them), built into the loader.
-//! Built without, a loader has no keys and boots nothing: there is no
-//! unsigned boot to fall back to.
 use std::{env, fs, path::PathBuf};
 
 fn main() {

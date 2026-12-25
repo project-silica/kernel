@@ -1,13 +1,6 @@
-//! 32 bytes, eight words and four double words worked on at once, in arrays: what an
-//! architecture without its own (`arch/`) uses, and what the others are
-//! tested against. Arithmetic wraps.
-
-/// Thirty-two bytes. What is asked of lanes (`or`, `any`, `first`) is
-/// asked of those that are not zero.
 #[derive(Clone, Copy)]
 pub struct Bytes([u8; 32]);
 
-/// The first or the second sixteen of them.
 pub type Half = [u64; 2];
 
 impl Bytes {
@@ -18,34 +11,21 @@ impl Bytes {
     pub fn splat(b: u8) -> Bytes {
         Bytes([b; 32])
     }
-    /// The first sixteen.
     #[inline(always)]
     pub fn half(self) -> Half {
         let word = |i: usize| u64::from_ne_bytes(core::array::from_fn(|b| self.0[i * 8 + b]));
         [word(0), word(1)]
     }
-    /// # Safety
-    /// `p` is readable for 32 bytes.
     #[inline(always)]
     pub unsafe fn load(p: *const u8) -> Bytes {
-        // SAFETY: the caller's contract; bytes need no alignment.
         unsafe { Bytes(p.cast::<[u8; 32]>().read()) }
     }
-    /// [`Bytes::load`] of a whole aligned vector only some of which is the
-    /// program's.
-    ///
-    /// # Safety
-    /// `p` is a multiple of 32, and one of the bytes can be read.
     #[inline(always)]
     pub unsafe fn load_whole(p: *const u8) -> Bytes {
-        // SAFETY: the page that holds one of them holds all.
         unsafe { Bytes(p.cast::<[u8; 32]>().read_volatile()) }
     }
-    /// # Safety
-    /// `p` is writable for 32 bytes.
     #[inline(always)]
     pub unsafe fn store(self, p: *mut u8) {
-        // SAFETY: the caller's contract; bytes need no alignment.
         unsafe { p.cast::<[u8; 32]>().write(self.0) }
     }
     #[inline(always)]
@@ -56,12 +36,10 @@ impl Bytes {
     pub fn and(self, o: Bytes) -> Bytes {
         self.each(o, |a, b| a & b)
     }
-    /// All ones where the two are the same, zero elsewhere.
     #[inline(always)]
     pub fn same(self, o: Bytes) -> Bytes {
         self.each(o, |a, b| if a == b { 0xFF } else { 0 })
     }
-    /// Zero where the two are the same, and nowhere else.
     #[inline(always)]
     pub fn differ(self, o: Bytes) -> Bytes {
         self.each(o, |a, b| a ^ b)
@@ -70,18 +48,15 @@ impl Bytes {
     pub fn any(self) -> bool {
         self.0.iter().any(|b| *b != 0)
     }
-    /// The first lane that is not zero. One is.
     #[inline(always)]
     pub fn first(self) -> usize {
         self.0.iter().position(|b| *b != 0).unwrap_or(32)
     }
 }
 
-/// Eight 32-bit words.
 #[derive(Clone, Copy)]
 pub struct Words([u32; 8]);
 
-/// Four 64-bit words.
 #[derive(Clone, Copy)]
 pub struct Doubles([u64; 4]);
 
@@ -98,17 +73,14 @@ impl Words {
     pub fn xor(self, o: Words) -> Words {
         Words(core::array::from_fn(|i| self.0[i] ^ o.0[i]))
     }
-    /// Every word rotated left by `LEFT`, which with `RIGHT` makes 32.
     #[inline(always)]
     pub fn rotate<const LEFT: i32, const RIGHT: i32>(self) -> Words {
         Words(self.0.map(|w| w.rotate_left(LEFT as u32)))
     }
-    /// Rows to columns.
     #[inline(always)]
     pub fn transpose(r: [Words; 8]) -> [Words; 8] {
         core::array::from_fn(|i| Words(core::array::from_fn(|j| r[j].0[i])))
     }
-    /// Add the words, least significant byte first, on to `b`.
     #[inline(always)]
     pub fn add_to(self, b: &mut [u8; 32]) {
         for (b, w) in b.as_chunks_mut::<4>().0.iter_mut().zip(self.0) {
@@ -146,14 +118,10 @@ impl Doubles {
     pub fn right<const BY: i32>(self) -> Doubles {
         Doubles(self.0.map(|w| w >> BY))
     }
-    /// The low 32 bits of each multiplied to 64.
     #[inline(always)]
     pub fn mul_low(self, o: Doubles) -> Doubles {
         Doubles(core::array::from_fn(|i| u64::from(self.0[i] as u32) * u64::from(o.0[i] as u32)))
     }
-    /// Four blocks of 16 bytes, least significant byte first: the low
-    /// halves and the high halves, of the blocks 0, 2, 1, 3. (The order
-    /// that stays within the halves of a 256-bit vector.)
     #[inline(always)]
     pub fn blocks(b: &[[u8; 16]; 4]) -> (Doubles, Doubles) {
         let b = [b[0], b[2], b[1], b[3]].map(u128::from_le_bytes);
@@ -165,7 +133,6 @@ impl Doubles {
 mod tests {
     use crate::arch;
 
-    /// The architecture's lanes do what the arrays do.
     #[test]
     fn the_architectures_lanes_are_these() {
         let mut x = 0x9E37_79B9_7F4A_7C15u64;

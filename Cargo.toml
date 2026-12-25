@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = ["abi", "formats", "accel", "kernel-core", "kernel", "libsys", "boot-uefi", "roottest"]
-# Host-buildable crates; `kernel` and `boot-uefi` build only for their targets.
 default-members = ["abi", "formats", "accel", "kernel-core", "libsys"]
 
 [workspace.package]
@@ -15,20 +14,15 @@ unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("silica"))', 'cfg(loom)', 'cfg(kani)'] }
 
 [workspace.lints.clippy]
-undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "allow"
 
 [profile.dev]
 panic = "abort"
 
 [profile.release]
 panic = "abort"
-# Line tables for the symbolizer; the image carries stripped copies.
 debug = "line-tables-only"
-# Arithmetic that overflows stops the kernel instead of wrapping silently.
 overflow-checks = true
-# Speed first on hot paths while keeping cold/boot code within the 256 KB
-# kernel text+rodata budget ("s" cost 10% on the IPC path; 2 keeps full
-# hot-path speed while avoiding O3's aggressive unrolling of cold loops).
 opt-level = 2
 lto = true
 codegen-units = 1

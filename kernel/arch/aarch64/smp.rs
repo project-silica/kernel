@@ -1,15 +1,3 @@
-//! The other processors: found in the ACPI MADT, started with PSCI CPU_ON.
-//!
-//! A processor starts at `ap_entry` (its physical address) with its MMU and
-//! caches off, at EL2 or EL1, with x0 the physical address of its context.
-//! It drops to EL1 if need be, installs the boot processor's MAIR, TCR and
-//! TTBR1 and the loader's identity root in TTBR0 (so turning the MMU on
-//! does not move the code under it), and jumps to `ap_main` in the kernel
-//! half on its own stack. Everything it reads before its MMU is on is
-//! cleaned to the point of coherency first.
-//!
-//! Each processor uses a kernel stack alias with an unmapped page below it.
-
 use super::{PHYS_MAP_BASE, acpi_table, cpu, gic, image_phys, kernel, madt_entries, t32, t64};
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,10 +7,8 @@ use kernel_core::smp::MAX_CPUS;
 
 const PAGE: u64 = 4096;
 const STACK: u64 = super::STACK_SIZE as u64;
-/// Per processor: its stack, then a page for its PerCpu and start context.
 const EACH: u64 = STACK + PAGE;
 
-/// What `ap_entry` reads, at the start of the processor's own page.
 #[repr(C)]
 struct Context {
     mair: u64,
@@ -34,13 +20,9 @@ struct Context {
     index: u64,
 }
 
-/// Each started processor's page (physical), by index.
 static PAGES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-/// PSCI through HVC (else SMC).
 static HVC: AtomicBool = AtomicBool::new(true);
-/// The firmware has PSCI.
 static PSCI: AtomicBool = AtomicBool::new(false);
-/// The loader's identity root, used once by each processor to turn its MMU on.
 pub static LOW_ROOT: AtomicU64 = AtomicU64::new(0);
 
 global_asm!(
@@ -119,21 +101,16 @@ unsafe extern "C" {
     static ap_entry_end: u8;
 }
 
-/// Clean `[va, va + len)` to the point of coherency, for a processor that
-/// reads it with its caches off.
 fn clean(va: u64, len: u64) {
     super::clean_poc(va, len);
 }
 
-/// Turn the machine off through PSCI SYSTEM_OFF. Returns only when the
-/// firmware has no PSCI (or refuses).
 pub fn system_off() {
     if PSCI.load(Ordering::Relaxed) {
         psci(0x8400_0008, 0, 0, 0);
     }
 }
 
-/// PSCI SYSTEM_RESET; returns only if the firmware has no PSCI.
 pub fn system_reset() {
     if PSCI.load(Ordering::Relaxed) {
         psci(0x8400_0009, 0, 0, 0);
@@ -142,8 +119,6 @@ pub fn system_reset() {
 
 pub(super) fn psci(f: u64, a: u64, b: u64, c: u64) -> i64 {
     let r: u64;
-    // SAFETY: a PSCI call to the firmware; CPU_ON does not touch this
-    // processor's state beyond the result.
     unsafe {
         if HVC.load(Ordering::Relaxed) {
             asm!("hvc #0", inout("x0") f => r, inout("x1") a => _, inout("x2") b => _, inout("x3") c => _, options(nostack))
@@ -154,7 +129,6 @@ pub(super) fn psci(f: u64, a: u64, b: u64, c: u64) -> i64 {
     r as i64
 }
 
-/// The other enabled processors' MPIDR affinities, from the MADT.
 fn others(rsdp: u64, out: &mut [u64; MAX_CPUS]) -> usize {
     let Some(t) = acpi_table(rsdp, b"APIC") else { return 0 };
     let me = gic::my_affinity();
@@ -163,8 +137,6 @@ fn others(rsdp: u64, out: &mut [u64; MAX_CPUS]) -> usize {
         if n == MAX_CPUS - 1 {
             break;
         }
-        // A GICC entry, enabled (flags bit 0): one online-capable but not
-        // enabled (a hot-plug slot) is not there.
         if kind == 0x0B
             && e.len() >= 76
             && t32(e, 12).is_some_and(|f| f & 1 != 0)
@@ -178,8 +150,6 @@ fn others(rsdp: u64, out: &mut [u64; MAX_CPUS]) -> usize {
     n
 }
 
-/// Whether the firmware has PSCI (and SMCCC with it), from the FADT's Arm
-/// boot flags, which also say its conduit (HVC or SMC). Once, at boot.
 pub fn detect_psci(rsdp: u64) -> bool {
     let Some(fadt) = acpi_table(rsdp, b"FACP") else { return false };
     let flags = fadt.get(129).copied().unwrap_or(0);
@@ -191,14 +161,10 @@ pub fn detect_psci(rsdp: u64) -> bool {
     true
 }
 
-/// Whether `detect_psci` found PSCI.
 pub fn psci_present() -> bool {
     PSCI.load(Ordering::Relaxed)
 }
 
-/// Find the other processors and take memory for each, before the root task
-/// is given the rest. Returns how many processors there will be, this one
-/// included; `launch` starts them.
 pub fn prepare(rsdp: u64, regions: &mut RegionTable, gicr: &[gic::GicrRegion]) -> usize {
     if !detect_psci(rsdp) {
         let _ = core::fmt::Write::write_str(&mut super::Out, "kernel: the firmware has no PSCI: one processor\r\n");
@@ -209,8 +175,6 @@ pub fn prepare(rsdp: u64, regions: &mut RegionTable, gicr: &[gic::GicrRegion]) -
     if found == 0 {
         return 1;
     }
-    // Use the second GiB of the device window for normal-memory stack
-    // aliases. Each 17-page virtual extent starts with an absent PTE.
     const WINDOW: u64 = super::DEVICE_BASE + (1 << 30);
     const _: () = assert!(EACH * MAX_CPUS as u64 <= 1 << 30);
     let bytes = EACH * found as u64;
@@ -227,13 +191,10 @@ pub fn prepare(rsdp: u64, regions: &mut RegionTable, gicr: &[gic::GicrRegion]) -
     for i in 0..found as u64 {
         for offset in (0..STACK).step_by(PAGE as usize) {
             let index = (i * EACH + PAGE + offset) / PAGE;
-            // Normal write-back, inner-shareable, EL1 read/write, no execute.
             let entry = (base + i * EACH + offset) | 3 | (3 << 8) | super::AF | super::PXN | super::UXN;
             phys.write_val(l2 + PAGE + index * 8, &entry);
         }
     }
-    // SAFETY: boot processor only. Slot zero maps the GIC, slot one was
-    // absent. Publish the completed subtree before any secondary starts.
     unsafe {
         (*super::DEVICE_L1.0.get())[1] = l2 | 3;
         asm!("dsb ishst", "isb", options(nostack));
@@ -246,11 +207,9 @@ pub fn prepare(rsdp: u64, regions: &mut RegionTable, gicr: &[gic::GicrRegion]) -
     }
     GICR_COUNT.store(count, Ordering::Release);
     let (mair, tcr, ttbr1): (u64, u64, u64);
-    // SAFETY: reading this processor's translation registers.
     unsafe {
         asm!("mrs {}, mair_el1", "mrs {}, tcr_el1", "mrs {}, ttbr1_el1", out(reg) mair, out(reg) tcr, out(reg) ttbr1, options(nomem, nostack));
     }
-    // SAFETY: both symbols label the trampoline in the kernel image.
     let entry_len = unsafe { (&raw const ap_entry_end).offset_from(&raw const ap_entry) } as u64;
     clean(&raw const ap_entry as u64, entry_len);
     for (i, &mpidr) in ids[..found].iter().enumerate() {
@@ -259,8 +218,6 @@ pub fn prepare(rsdp: u64, regions: &mut RegionTable, gicr: &[gic::GicrRegion]) -
         let page = stack + STACK;
         let stack_top = WINDOW + (i as u64 + 1) * EACH;
         let page_va = PHYS_MAP_BASE + page;
-        // SAFETY: carved memory, the kernel's alone; the PerCpu sits after
-        // the context in the same page and lives for ever.
         unsafe {
             core::ptr::write_bytes(page_va as *mut u8, 0, PAGE as usize);
             (page_va as *mut Context).write(Context {
@@ -280,21 +237,13 @@ pub fn prepare(rsdp: u64, regions: &mut RegionTable, gicr: &[gic::GicrRegion]) -
     found + 1
 }
 
-/// The secondaries that arrived (`kernel_core::smp::Admission`).
 static ADMISSION: kernel_core::smp::Admission = kernel_core::smp::Admission::new();
 
-/// Start the processors `prepare` set up in slots `1..slots`, all at once,
-/// and count those that arrive: the number of processors the machine has,
-/// the boot one included, which is what the root task is told. Waits while
-/// they keep arriving (a second with none arriving ends it); a processor
-/// the firmware refused to start, or one that never arrived, is said and
-/// not counted.
 pub fn launch(slots: usize) -> usize {
     let entry_pa = image_phys(&raw const ap_entry as u64);
     let mut woken = 0;
     for page in PAGES.iter().take(slots).skip(1) {
         let p = page.load(Ordering::Acquire);
-        // SAFETY: `prepare` wrote this processor's PerCpu there.
         let mpidr = unsafe { &*(p as *const cpu::PerCpu) }.mpidr.load(Ordering::Relaxed);
         let r = psci(0xC400_0003, mpidr, entry_pa, p - 256 - PHYS_MAP_BASE);
         if r != 0 {
@@ -324,9 +273,6 @@ pub fn launch(slots: usize) -> usize {
     cpus
 }
 
-/// Finish the hardware startup handshake with the same progress bound
-/// as CPU_ON above. Once admitted, a core cannot safely be removed from
-/// the count or ignored when choosing instructions for the whole machine.
 pub fn wait_online(index: usize) -> &'static cpu::PerCpu {
     let start = super::counter();
     let freq = super::counter_frequency();
@@ -345,9 +291,6 @@ static GICR_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicU
 static GICR_REGIONS: [[AtomicU64; 3]; super::MAX_GICR_REGIONS] =
     [const { [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)] }; super::MAX_GICR_REGIONS];
 
-/// A secondary, in slot `slot` (its page, stack and data), arrives: it
-/// takes the next index, or stops for good if the boot processor has
-/// already closed the count (said by `launch`).
 extern "C" fn ap_main(slot: usize) -> ! {
     let stop = |why: &str| -> ! {
         let _ = core::fmt::Write::write_fmt(
@@ -355,12 +298,9 @@ extern "C" fn ap_main(slot: usize) -> ! {
             format_args!("kernel: a processor ({:#x}) {why}; it stops and is not used\r\n", gic::my_affinity()),
         );
         loop {
-            // SAFETY: stopping this processor, interrupts masked, touching nothing.
             unsafe { asm!("wfe", options(nomem, nostack)) }
         }
     };
-    // Its interrupt controller first: a processor that cannot take
-    // interrupts is not admitted, so it is never counted.
     let gicr_count = GICR_COUNT.load(Ordering::Acquire).min(super::MAX_GICR_REGIONS);
     let mut gicr_regions = [gic::GicrRegion { va: 0, phys: 0, len: 0 }; super::MAX_GICR_REGIONS];
     for (dst, src) in gicr_regions.iter_mut().zip(GICR_REGIONS.iter()).take(gicr_count) {
@@ -378,21 +318,15 @@ extern "C" fn ap_main(slot: usize) -> ! {
     }
     let Some(index) = ADMISSION.admit() else {
         loop {
-            // SAFETY: stopping this processor, interrupts masked, touching nothing.
             unsafe { asm!("wfe", options(nomem, nostack)) }
         }
     };
     let page = PAGES[slot].load(Ordering::Acquire) as *mut cpu::PerCpu;
-    // SAFETY: the page was filled for this processor before it was started
-    // and is this processor's alone; it takes the index it was admitted
-    // with before anything reads its data.
     let p = unsafe {
         let (stack_top, mpidr) = ((*page).kstack_top.load(Ordering::Relaxed), (*page).mpidr.load(Ordering::Relaxed));
         page.write(cpu::PerCpu::new(index, stack_top, mpidr));
         &*page
     };
-    // SAFETY: this processor's own data, on its first and only pass here,
-    // interrupts masked.
     unsafe { cpu::install(p) };
     super::verify_stack(p.kstack_top.load(Ordering::Relaxed));
 
@@ -409,6 +343,5 @@ extern "C" fn ap_main(slot: usize) -> ! {
     }
     let k = kernel();
     k.enter();
-    // SAFETY: vectors, per-processor data and the kernel lock are set up.
     unsafe { cpu::exit_to_user() }
 }

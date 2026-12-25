@@ -1,17 +1,10 @@
-//! The boot archive's validator and readers (`silica_formats::ramdisk`): the
-//! kernel checks the archive from the boot medium before it starts the root
-//! task from it, so whatever the bytes are, `check` decides without
-//! panicking, and an archive it accepts is read only inside itself.
 #![no_main]
 
 use silica_formats::ramdisk;
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
-    // The readers on the bytes as they are: never a panic.
     let _ = ramdisk::check(data, ramdisk::crc32c_update);
     let _ = ramdisk::entries(data).count();
-    // The same bytes with a correct checksum and length field, so the rules
-    // past the checksum are reached too.
     let mut a = data.to_vec();
     if a.len() >= ramdisk::HEADER {
         a[..8].copy_from_slice(&ramdisk::MAGIC);

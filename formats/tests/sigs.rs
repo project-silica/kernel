@@ -1,10 +1,3 @@
-//! The signature schemes against another implementation (OpenSSL, on the
-//! host): what it signs verifies here, what is signed here verifies
-//! there, and neither accepts the other's signature changed. Where the
-//! host has no OpenSSL that knows a scheme the test says so and checks
-//! nothing (the RFC's and the modules' own vectors are checked anyway).
-
-/// Whether the host's OpenSSL signs with `algorithm`.
 fn openssl_knows(algorithm: &str) -> bool {
     let known = std::process::Command::new("openssl")
         .args(["list", "-signature-algorithms"])
@@ -41,8 +34,6 @@ mod mldsa_tests {
             openssl(&["pkey", "-in", &p("k.pem"), "-pubout", "-outform", "DER", "-out", &p("pub.der")]);
             let der = std::fs::read(p("pub.der")).unwrap();
             let key: [u8; mldsa::PUBLIC_KEY] = der[der.len() - mldsa::PUBLIC_KEY..].try_into().unwrap();
-            // Never empty: OpenSSL 3.5's pkeyutl cannot sign an empty file
-            // ("Could not allocate 0 bytes for oneshot sign/verify buffer").
             let msg: Vec<u8> = (0..(1 + round as usize * 977)).map(|i| (i * 31 + round as usize) as u8).collect();
             std::fs::write(p("msg"), &msg).unwrap();
             let ctx = ["", "silica boot v2", "c"][round as usize % 3];
@@ -60,7 +51,6 @@ mod mldsa_tests {
             assert!(mldsa::verify(&key, ctx.as_bytes(), &[a, b], &sig), "round {round}");
             assert!(!mldsa::verify(&key, b"other", &[&msg], &sig));
             assert!(!mldsa::verify(&key, ctx.as_bytes(), &[&msg, b"x"], &sig));
-            // Every region of the signature and the key, one bit at a time.
             for at in (0..mldsa::SIGNATURE).step_by(61).chain(mldsa::SIGNATURE - 90..mldsa::SIGNATURE) {
                 let mut bad = sig;
                 bad[at] ^= 1 << (at % 8);
@@ -88,7 +78,6 @@ mod mldsa_sign_tests {
         }
         let dir = std::env::temp_dir().join(std::format!("mldsa-sign-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // The empty message, here alone (OpenSSL 3.5's tool does not take one).
         let empty = sign::sign(&[1; 32], b"", &[]).unwrap();
         assert!(mldsa::verify(&sign::public_key(&[1; 32]), b"", &[b""], &empty));
         for round in 0..8u8 {
@@ -100,7 +89,6 @@ mod mldsa_sign_tests {
             assert_eq!(sig, sign::sign(&seed, ctx, &[&msg]).unwrap());
             assert!(mldsa::verify(&key, ctx, &[&msg], &sig), "round {round}");
             assert!(!mldsa::verify(&sign::public_key(&[9; 32]), ctx, &[&msg], &sig));
-            // The same, by another implementation.
             let mut der = std::vec![
                 0x30, 0x82, 0x0a, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13, 0x03, 0x82, 0x0a,
                 0x21, 0x00
@@ -171,7 +159,6 @@ mod ed25519_tests {
         let seed = [0x42u8; 32];
         let key = sign::public_key(&seed);
         let sig = sign::sign(&seed, &[b"silica"]);
-        // S + L: the same signature to a verifier that does not insist.
         let l = unhex("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
         let mut other = sig;
         let mut carry = 0u16;
@@ -186,7 +173,6 @@ mod ed25519_tests {
             bad[at] ^= 1 << (at % 8);
             assert!(!ed25519::verify(&key, &[b"silica"], &bad), "byte {at}");
         }
-        // A key that is not a point's one encoding: y = p (0, said twice).
         let mut y = [0xffu8; 32];
         (y[0], y[31]) = (0xed, 0x7f);
         assert!(!ed25519::verify(&y, &[b"silica"], &sig));
@@ -204,7 +190,6 @@ mod ed25519_tests {
         for round in 0..16u8 {
             let msg: Vec<u8> = (0..(1 + round as usize * 131)).map(|i| (i * 13 + 1) as u8).collect();
             std::fs::write(p("msg"), &msg).unwrap();
-            // Theirs, verified here.
             assert!(run(&["genpkey", "-algorithm", "ED25519", "-out", &p("k.pem")]));
             assert!(run(&["pkey", "-in", &p("k.pem"), "-pubout", "-outform", "DER", "-out", &p("pub.der")]));
             assert!(run(&["pkeyutl", "-sign", "-rawin", "-inkey", &p("k.pem"), "-in", &p("msg"), "-out", &p("sig")]));
@@ -213,7 +198,6 @@ mod ed25519_tests {
             let sig: [u8; 64] = std::fs::read(p("sig")).unwrap().try_into().unwrap();
             let (a, b) = msg.split_at(msg.len() / 2);
             assert!(ed25519::verify(&key, &[a, b], &sig), "round {round}");
-            // Ours, verified there.
             let seed = [round ^ 0xa7; 32];
             let mut der = unhex("302a300506032b6570032100");
             der.extend_from_slice(&sign::public_key(&seed));

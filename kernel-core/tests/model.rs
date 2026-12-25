@@ -1,11 +1,3 @@
-//! The reference model for capabilities, Untyped memory and address spaces
-//! (`spec/SPEC.md` section 6.2): a slow, plain description of what every
-//! capability and memory syscall must do, compared with the kernel after
-//! each of a long random sequence of operations.
-//!
-//! The model keeps a map from slot to capability with an explicit parent
-//! link, and for each address space a map from virtual page to frame. Where
-//! the kernel walks linked lists and page tables, the model scans its maps.
 mod support;
 
 use silica_abi::root::{SLOT_CAPSPACE, SLOT_FIRST_UNTYPED};
@@ -13,7 +5,6 @@ use silica_abi::{Error, KEEP, ObjectType as T, Syscall as S};
 use std::collections::{BTreeMap, BTreeSet};
 use support::*;
 
-/// A slot: in a CapSpace (object address, index) or inside a Thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Sid {
     Cs(u64, u64),
@@ -28,18 +19,14 @@ struct MCap {
     obj: u64,
     badge: u64,
     parent: Option<Sid>,
-    /// Frame: address space and virtual address it is mapped at.
     mapped: Option<(u64, u64)>,
-    /// Untyped: bytes used.
     free: u64,
 }
 
 #[derive(Default)]
 struct MAs {
     pages: u64,
-    /// Page tables that exist: (level of the entry pointing to it, vaddr >> shift).
     tables: BTreeSet<(u8, u64)>,
-    /// Leaves: (level, vaddr) -> physical address.
     leaves: BTreeMap<(u8, u64), u64>,
 }
 
@@ -47,7 +34,6 @@ struct Model {
     root_cs: u64,
     slots: BTreeMap<Sid, MCap>,
     spaces: BTreeMap<u64, MAs>,
-    /// Live CapSpaces made by the test: object -> slot count in bits.
     capspaces: BTreeMap<u64, u8>,
     threads: BTreeSet<u64>,
 }
@@ -69,7 +55,6 @@ impl Model {
         }
         Ok((s, c.clone()))
     }
-    /// Slot `index` of the CapSpace capability `cs`.
     fn slot_in(&self, cs: &MCap, index: u64) -> Result<Sid, Error> {
         if index == 0 || index >= 1 << cs.bits { Err(Error::BadCap) } else { Ok(Sid::Cs(cs.obj, index)) }
     }
@@ -87,7 +72,6 @@ impl Model {
             for i in 0..(1u64 << c.bits) / step {
                 sp.leaves.remove(&(level, v + i * step));
             }
-            // A table with nothing below it goes back to the pool.
             loop {
                 let empty = sp.tables.iter().copied().find(|&(l, i)| {
                     let shift = 12 + 9 * l as u64;
@@ -101,8 +85,6 @@ impl Model {
             }
         }
     }
-    /// Delete a capability: its descendants first, then the object if this
-    /// was the last capability to it, then whatever the object held.
     fn kill(&mut self, s: Sid) {
         if !self.slots.contains_key(&s) {
             return;
@@ -110,8 +92,6 @@ impl Model {
         for c in self.children(s) {
             self.kill(c);
         }
-        // Killing a descendant can destroy the CapSpace this very slot is
-        // in (a capability stored in an object made from itself).
         if !self.slots.contains_key(&s) {
             return;
         }
@@ -156,8 +136,6 @@ impl Model {
         }
     }
 
-    /// What the kernel must answer to syscall `n` with arguments `a` made
-    /// by the root thread, with the model updated to match.
     fn step(&mut self, n: S, a: [u64; 6]) -> Result<(), Error> {
         match n {
             S::Retype => {
@@ -333,8 +311,6 @@ impl Model {
             S::Unmap => {
                 let s = self.root(a[0])?;
                 if self.slots.get(&s).is_some_and(|c| c.ty == T::AddressSpace) {
-                    // A range of an address space (write): every frame mapped
-                    // there that overlaps it, whole.
                     let (_, sp) = self.typed(a[0], T::AddressSpace, 2)?;
                     let end = a[1].checked_add(a[2]).ok_or(Error::BadArg)?;
                     let hit: Vec<Sid> = self
@@ -355,8 +331,6 @@ impl Model {
             S::ThreadConfigure => {
                 let (_, th) = self.typed(a[0], T::Thread, 2)?;
                 let want = [T::CapSpace, T::AddressSpace, T::Endpoint, T::Frame];
-                // Read and write to run in a CapSpace or an address space
-                // or use an IPC buffer; write to send faults to an endpoint.
                 let need = [3, 3, 2, 3];
                 let mut src = [None; 4];
                 for i in 0..4 {
@@ -389,8 +363,6 @@ impl Model {
 const WINDOW: u64 = 2000;
 const NWIN: u64 = 28;
 
-/// Compare every slot the model knows about, and every slot of every live
-/// container, with the kernel.
 fn compare(m: &Machine, model: &Model, what: &str) {
     let addr = |s: Sid| match s {
         Sid::Cs(obj, i) => obj + i * 64,
@@ -416,17 +388,14 @@ fn compare(m: &Machine, model: &Model, what: &str) {
                 assert_eq!(v.mapped, c.mapped, "{what}: mapping of {s:?}");
                 assert_eq!(v.depth, model.depth(s), "{what}: depth of {s:?}");
                 if c.ty == T::Untyped {
-                    // With nothing made from it left it begins afresh.
                     let used = |bytes: u64| if model.children(s).is_empty() { 0 } else { bytes };
                     assert_eq!(used(v.watermark.0), used(c.free), "{what}: watermark of {s:?}");
                     assert!(v.watermark.1 <= 1 << c.bits, "{what}: cleared mark of {s:?}");
                 }
-                // The derivation list is consistent around this slot.
                 if v.next != 0 {
                     assert_eq!(m.k.view(v.next).expect("next is a capability").prev, addr(s), "{what}: links after {s:?}");
                 }
                 if let Some(p) = c.parent {
-                    // The parent is the nearest earlier slot with a smaller depth.
                     let mut at = v.prev;
                     while m.k.view(at).unwrap().depth >= v.depth {
                         at = m.k.view(at).unwrap().prev;
@@ -451,9 +420,6 @@ fn compare(m: &Machine, model: &Model, what: &str) {
 
 const VADDRS: [u64; 8] = [0x10000, 0x11000, 0x12000, 0x20_0000, 0x40_0000, 0x4000_0000, 0x80_4020_0000, 0x7FFF_FFE0_0000];
 
-/// On one processor and on more, where most of these calls stop none of the
-/// others (`Kernel::delete_or_revoke`, `Kernel::move_cap`): the answers are
-/// the same.
 fn run(seed: u64, ops: u32) {
     let m = Machine::with_cpus(if cfg!(miri) { 8 } else { 64 }, 1 + (seed % 3) as usize);
     let (ut, d) = m.big_untyped();
@@ -461,20 +427,16 @@ fn run(seed: u64, ops: u32) {
         Model { root_cs: m.cs.obj, slots: BTreeMap::new(), spaces: BTreeMap::new(), capspaces: BTreeMap::new(), threads: BTreeSet::new() };
     let rootcap = |ty: T, bits: u8, obj: u64| MCap { ty, rights: 15, bits, obj, badge: 0, parent: None, mapped: None, free: 0 };
     model.slots.insert(Sid::Cs(m.cs.obj, ut), rootcap(T::Untyped, d.bits, d.base));
-    // The root CapSpace capability is used as a destination; the model
-    // only needs to know it is there.
     model.slots.insert(Sid::Cs(m.cs.obj, SLOT_CAPSPACE), rootcap(T::CapSpace, 12, m.cs.obj));
     assert!(ut >= SLOT_FIRST_UNTYPED);
 
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     for step in 0..ops {
         let has = |model: &Model, i: u64| model.slots.contains_key(&Sid::Cs(m.cs.obj, i));
-        // A window slot: usually one that holds a capability (`full`) or one that does not.
         let w = |r: &mut Rng, model: &Model, full: bool| {
             let fit: Vec<u64> = (WINDOW..WINDOW + NWIN).filter(|&i| has(model, i) == full).collect();
             if fit.is_empty() || r.below(8) == 0 { WINDOW + r.below(NWIN) } else { r.pick(&fit) }
         };
-        // A window slot holding a capability of type `ty`, most of the time.
         let of = |r: &mut Rng, model: &Model, ty: T| {
             let have: Vec<u64> =
                 (WINDOW..WINDOW + NWIN).filter(|&i| model.slots.get(&Sid::Cs(m.cs.obj, i)).is_some_and(|c| c.ty == ty)).collect();
@@ -527,7 +489,6 @@ fn run(seed: u64, ops: u32) {
                 let c = cs(&mut r, &model);
                 let i = idx(&mut r, &model, c);
                 if r.below(3) == 0 {
-                    // Out of a CapSpace named, at one of its indexes.
                     let from = cs(&mut r, &model);
                     let at = idx(&mut r, &model, from);
                     (S::CapMove, [c, i, at, from, 0, 0])
@@ -559,7 +520,6 @@ fn run(seed: u64, ops: u32) {
                 (S::ThreadConfigure, [of(&mut r, &model, T::Thread), c, a, e, b, 0])
             }
         };
-        // Sometimes an interrupt is pending, so long operations restart.
         if r.below(10) == 0 {
             m.k.hal.pending.set(r.below(4) as u32);
         }
@@ -587,8 +547,6 @@ fn run(seed: u64, ops: u32) {
             compare(&m, &model, &what);
         }
     }
-    // Nothing leaks and the Untyped balances: after revoking it, every
-    // window slot is empty and it can be retyped whole again.
     model.step(S::CapRevoke, [ut, 0, 0, 0, 0, 0]).unwrap();
     m.ok(S::CapRevoke, [ut, 0, 0, 0, 0, 0]);
     compare(&m, &model, "after the final revoke");
@@ -606,7 +564,6 @@ fn kernel_matches_reference_model() {
     if cfg!(miri) {
         return run(1, 60);
     }
-    // Every processor takes the next one.
     let next = std::sync::atomic::AtomicU64::new(1);
     let one = || {
         loop {

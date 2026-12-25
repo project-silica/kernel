@@ -1,5 +1,3 @@
-//! The SHA-256 compression function (FIPS 180-4 section 6.2.2).
-
 pub use crate::arch::SHA256_NATIVE as NATIVE;
 
 pub(crate) static K: [u32; 64] = [
@@ -11,10 +9,8 @@ pub(crate) static K: [u32; 64] = [
     0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-/// Take `blocks` into the state `h`, leaving no copy of them behind.
 pub fn blocks(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
     if crate::features().has(crate::Features::SHA256) {
-        // SAFETY: `init` was told every processor has the feature.
         #[allow(unsafe_code)]
         unsafe {
             return crate::arch::sha256(h, blocks);
@@ -55,7 +51,6 @@ pub(crate) fn portable(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
             *x = x.wrapping_add(y);
         }
     }
-    // The schedule is the message, which may be a key.
     w.fill(0);
     core::hint::black_box(&mut w);
 }
@@ -66,7 +61,6 @@ mod tests {
 
     const H0: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 
-    /// FIPS 180-4's one-block example, "abc".
     #[test]
     fn known_value() {
         let mut block = [0u8; 64];
@@ -94,7 +88,6 @@ mod tests {
         for n in 0..=data.len() {
             let (mut a, mut b) = (H0, H0);
             portable(&mut a, &data[..n]);
-            // SAFETY: this processor has the feature, checked above.
             #[allow(unsafe_code)]
             unsafe {
                 crate::arch::sha256(&mut b, &data[..n]);

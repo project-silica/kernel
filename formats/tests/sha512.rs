@@ -8,7 +8,6 @@ mod tests {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
     }
 
-    /// FIPS 180-4's examples.
     #[test]
     fn fips_180_4_vectors() {
         assert_eq!(
@@ -31,7 +30,6 @@ mod tests {
         );
     }
 
-    /// However the input is cut into updates, the hash is the same.
     #[test]
     fn updates_in_any_pieces() {
         let data: Vec<u8> = (0..600u32).map(|i| (i * 7 + 3) as u8).collect();

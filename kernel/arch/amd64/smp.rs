@@ -1,14 +1,3 @@
-//! Finding and starting the other processors.
-//!
-//! The boot processor reads the processor list from the ACPI MADT, carves
-//! each one a kernel stack, an interrupt stack and a table page out of free
-//! memory (with unmapped guard pages below both stacks), and starts them all
-//! at once with a broadcast INIT and STARTUP. An application processor
-//! begins in real mode in a page below 1 MiB (`ap_start`), gets to long
-//! mode on a throw-away page table, jumps to `ap_entry` in the kernel,
-//! finds its stack by its APIC identifier and joins the scheduler. The boot
-//! processor closes admission before giving userspace its processor count.
-
 use super::cpu::{self, Tables, cpuid, rdtsc, wrmsr};
 use super::{PTE_ADDR, PTE_P, PTE_W};
 use core::arch::global_asm;
@@ -21,17 +10,12 @@ use kernel_core::smp::MAX_CPUS;
 
 const PAGE: u64 = 4096;
 const CHUNK: u64 = 2 << 20;
-/// Pages per processor: guard, kernel stack, guard, the NMI, double-fault
-/// and machine-check stacks (`IST_PAGES` each, in that order), tables.
-/// 25 pages per AP fits 20 APs in a single 2 MiB chunk while giving 32 KiB
-/// kernel stacks and 16 KiB IST stacks.
 const KSTACK_PAGES: u64 = 8;
 const IST_PAGES: u64 = 4;
 const IST_STRIDE: u64 = 1 + IST_PAGES;
 const ISTACK_PAGES: u64 = 3 * IST_STRIDE;
 const SLOT_PAGES: u64 = 1 + KSTACK_PAGES + ISTACK_PAGES + 1;
 
-/// What `ap_entry` looks up by APIC identifier. Field offsets are used by the assembly.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ApSlot {
@@ -44,18 +28,12 @@ struct ApSlot {
 }
 
 struct Slots(UnsafeCell<[ApSlot; MAX_CPUS]>);
-// SAFETY: written by the boot processor before it starts the others, which only read.
 unsafe impl Sync for Slots {}
 static SLOTS: Slots =
     Slots(UnsafeCell::new([ApSlot { apic_id: 0, stack_top: 0, index: 0, stack_base: 0, ist_top: 0, tables: 0 }; MAX_CPUS]));
 static SLOT_COUNT: AtomicU64 = AtomicU64::new(0);
 static KERNEL_CR3: AtomicU64 = AtomicU64::new(0);
 
-// A STARTUP IPI enters at CS:0 with CS based at the low page. Use that
-// base for all data until the far jump. Set PE and PG together with PAE
-// and EFER.LME already armed. The only code descriptor is long mode.
-// There is no stack and all APs share this read-only instruction stream.
-// The .org directives bound the two blocks and fix their copied offsets.
 global_asm!(
     r#"
 .pushsection .rodata.ap_start, "a"
@@ -150,21 +128,14 @@ unsafe extern "C" {
     static ap_entry: u8;
 }
 
-/// The secondaries that arrived (`kernel_core::smp::Admission`).
 static ADMISSION: kernel_core::smp::Admission = kernel_core::smp::Admission::new();
 
-/// A secondary, in its slot `slot` (its stacks and tables), arrives: it
-/// takes the next index, or stops for good if the boot processor has
-/// already closed the count (said by `wait`).
 extern "C" fn ap_main(slot: usize) -> ! {
-    // A processor whose counter disagrees is not admitted (said by `wait`).
-    // While it is being judged, the boot processor waits for it.
     VERIFYING.fetch_add(1, Ordering::SeqCst);
     if !tsc_agrees() {
         TSC_REJECTED.fetch_add(1, Ordering::Relaxed);
         VERIFYING.fetch_sub(1, Ordering::SeqCst);
         loop {
-            // SAFETY: stopping this processor, touching nothing.
             unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }
         }
     }
@@ -172,29 +143,20 @@ extern "C" fn ap_main(slot: usize) -> ! {
     VERIFYING.fetch_sub(1, Ordering::SeqCst);
     let Some(index) = admitted else {
         loop {
-            // SAFETY: stopping this processor, touching nothing.
             unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }
         }
     };
-    // SAFETY: the slot was filled for this processor before it was started.
     let slot = unsafe { (*SLOTS.0.get())[slot - 1] };
-    // SAFETY: this processor's own tables and stacks, on its first and only pass here.
     unsafe { cpu::init(slot.tables as *mut Tables, index, slot.apic_id as u32, (slot.stack_base, slot.stack_top), ists(slot.ist_top)) };
     ap_on_cpu(index)
 }
 
-/// The rest of [`ap_main`], once the GS base is set: out of line, as
-/// `kmain_on_cpu` is.
 #[inline(never)]
 fn ap_on_cpu(index: usize) -> ! {
     super::init_processor(false);
     cpu::percpu().online.store(true, Ordering::Release);
     let k = super::kernel();
     k.enter();
-    // A test image asked (`panic=park`): processor 1 keeps its lock with
-    // interrupts off for good, as a processor hung in hardware or held by
-    // firmware would; the next entry that takes every lock must stop the
-    // machine naming it (`kernel_core::smp::stalled`), not wait for ever.
     #[cfg(not(feature = "harness"))]
     let _ = index;
     #[cfg(feature = "harness")]
@@ -203,11 +165,9 @@ fn ap_on_cpu(index: usize) -> ! {
             core::hint::spin_loop();
         }
     }
-    // SAFETY: tables, processor state and the kernel lock are set up.
     unsafe { cpu::exit_to_user() }
 }
 
-/// The APIC identifiers of the enabled processors, from the ACPI MADT.
 fn madt_processors(bi: &BootInfo, phys: &Phys, out: &mut [u32; MAX_CPUS]) -> usize {
     let Some(madt) = super::acpi_table(bi, phys, b"APIC") else { return 0 };
     let (mut n, mut o) = (0, 44);
@@ -218,11 +178,7 @@ fn madt_processors(bi: &BootInfo, phys: &Phys, out: &mut [u32; MAX_CPUS]) -> usi
         }
         let e = &madt[o..o + len];
         let u32_at = |i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
-        // Type 0: local APIC (8-bit identifier). Type 9: local x2APIC.
-        // Flags bit 0: enabled; bit 1: can be enabled later.
         match ty {
-            // Enabled processors only: one the firmware lists as online
-            // capable but not enabled (a hot-plug slot) is not there.
             0 if len >= 8 && u32_at(4) & 1 != 0 => {
                 out[n] = e[3] as u32;
                 n += 1;
@@ -238,8 +194,6 @@ fn madt_processors(bi: &BootInfo, phys: &Phys, out: &mut [u32; MAX_CPUS]) -> usi
     n
 }
 
-/// Find the processors and give each its memory. Returns how many there
-/// are, the boot processor included. Boot processor only, before `start`.
 #[cold]
 #[inline(never)]
 pub fn prepare(bi: &BootInfo, phys: &Phys, regions: &mut RegionTable, kernel_root: u64, boot_apic_id: u32) -> usize {
@@ -249,24 +203,18 @@ pub fn prepare(bi: &BootInfo, phys: &Phys, regions: &mut RegionTable, kernel_roo
     if others == 0 {
         return 1;
     }
-    // The start-up page below 1 MiB and three pages of temporary page table
-    // below 4 GiB (a processor leaving real mode can load only 32 bits into CR3).
     let (Some(low), Some(tables)) = (regions.carve(PAGE, PAGE, 0x1000, 1 << 20), regions.carve(3 * PAGE, PAGE, 1 << 20, 1 << 32)) else {
         return 1;
     };
     let per_chunk = (CHUNK / PAGE - 1) / SLOT_PAGES;
     let mut made = 0usize;
     let mut chunk = 0u64;
-    // SAFETY: boot processor, before any other runs; every address written
-    // is memory just carved out of the free regions, reached through the
-    // physical map; the page-table edits keep everything else mapped.
     unsafe {
         let slots = &mut *SLOTS.0.get();
         for &id in ids[..found].iter().filter(|&&id| id != boot_apic_id).take(others) {
             if (made as u64).is_multiple_of(per_chunk) {
                 let Some(c) = regions.carve(CHUNK, CHUNK, 1 << 20, u64::MAX) else { break };
                 chunk = c;
-                // Map this 2 MiB with 4 KiB pages so guard pages can be left out.
                 let pt = phys.ptr(chunk).cast::<u64>();
                 for i in 0..512u64 {
                     *pt.add(i as usize) = (chunk + i * PAGE) | PTE_P | PTE_W | 0x100 | 1 << 63;
@@ -301,8 +249,6 @@ pub fn prepare(bi: &BootInfo, phys: &Phys, regions: &mut RegionTable, kernel_roo
         SLOT_COUNT.store(made as u64, Ordering::Release);
         KERNEL_CR3.store(kernel_root, Ordering::Release);
 
-        // The temporary page table: the first 2 MiB mapped at address 0 for
-        // the start-up page, and the kernel's half as the kernel has it.
         let (pml4, pdpt, pd) = (tables, tables + PAGE, tables + 2 * PAGE);
         phys.zero(tables, 3 * PAGE);
         core::ptr::copy_nonoverlapping(phys.ptr(kernel_root + 2048), phys.ptr(pml4 + 2048), 2048);
@@ -314,8 +260,6 @@ pub fn prepare(bi: &BootInfo, phys: &Phys, regions: &mut RegionTable, kernel_roo
         let p = phys.ptr(low);
         core::ptr::write_bytes(p, 0, PAGE as usize);
         core::ptr::copy_nonoverlapping(ap_start.as_ptr(), p, ap_start.len());
-        // Match the kernel's selectors. Set accessed bits up front so
-        // concurrent APs do not have to modify the shared descriptors.
         let gdt: [u64; 3] = [0, 0x00AF_9B00_0000_FFFF, 0x00CF_9300_0000_FFFF];
         p.add(0x80).cast::<[u64; 3]>().write_unaligned(gdt);
         p.add(0xA0).cast::<u16>().write_unaligned((core::mem::size_of_val(&gdt) - 1) as u16);
@@ -331,7 +275,6 @@ pub fn prepare(bi: &BootInfo, phys: &Phys, regions: &mut RegionTable, kernel_roo
 
 static START_PAGE: AtomicU64 = AtomicU64::new(0);
 
-/// Start every other processor. They come up on their own time.
 pub fn start(tsc_hz: u64) {
     let page = START_PAGE.load(Ordering::Acquire);
     if page == 0 {
@@ -342,8 +285,6 @@ pub fn start(tsc_hz: u64) {
         BSP_ADJUST.store(cpu::rdmsr(MSR_TSC_ADJUST), Ordering::Relaxed);
         HAS_ADJUST.store(true, Ordering::Release);
     }
-    // On hardware a processor needs 10 ms between INIT and STARTUP and
-    // 200 us between the two STARTUPs; a hypervisor's virtual processors need none.
     let wait = |us: u64| {
         if cpuid(1, 0)[2] & 1 << 31 == 0 {
             let end = rdtsc() + tsc_hz / 1_000_000 * us;
@@ -352,28 +293,18 @@ pub fn start(tsc_hz: u64) {
             }
         }
     };
-    // SAFETY: the x2APIC interrupt command register; the start-up page and
-    // everything the new processors read are in place.
     unsafe {
-        wrmsr(0x830, 0xC_4500); // INIT to all but this one
+        wrmsr(0x830, 0xC_4500);
         wait(10_000);
-        wrmsr(0x830, 0xC_4600 | page >> 12); // STARTUP at the start-up page
+        wrmsr(0x830, 0xC_4600 | page >> 12);
         wait(200);
         wrmsr(0x830, 0xC_4600 | page >> 12);
     }
 }
 
-/// Wait for the `expected - 1` secondaries `start` woke, then close the
-/// count: the number of processors the machine has, the boot one included,
-/// which is what the root task is told. Waits while they keep arriving: a
-/// second with none arriving ends it (on hardware each takes well under a
-/// millisecond; an emulated machine of many processors takes longer, but
-/// steadily), unless one is still having its counter judged, which ends
-/// of itself (`kernel_core::amd64::UNJUDGED_FOR`).
 pub fn wait(expected: usize, tsc_hz: u64) -> usize {
     let mut last = (ADMISSION.arrived(), rdtsc());
     while ADMISSION.arrived() + TSC_REJECTED.load(Ordering::Relaxed) + 1 < expected {
-        // What an arriving processor compares its counter with (`ap_main`).
         BSP_TSC.store(ordered_tsc(), Ordering::Release);
         let now = (ADMISSION.arrived(), rdtsc());
         if now.0 != last.0 {
@@ -395,47 +326,26 @@ pub fn wait(expected: usize, tsc_hz: u64) -> usize {
 }
 
 const MSR_TSC_ADJUST: u32 = 0x3B;
-/// The counter's frequency, the boot processor's IA32_TSC_ADJUST (where
-/// processors have it), and the counter it publishes while it waits for
-/// the others (0: not yet waiting).
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 static HAS_ADJUST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static BSP_ADJUST: AtomicU64 = AtomicU64::new(0);
 static BSP_TSC: AtomicU64 = AtomicU64::new(0);
 
-/// The timestamp counter, read after everything before it (LFENCE).
 fn ordered_tsc() -> u64 {
     let (lo, hi): (u32, u32);
-    // SAFETY: the fences keep the counter read between the shared-memory
-    // operations that bracket it. The compiler must preserve that order too.
     unsafe { core::arch::asm!("lfence", "rdtsc", "lfence", out("eax") lo, out("edx") hi, options(nostack, preserves_flags)) };
     (hi as u64) << 32 | lo as u64
 }
 
-/// Whether this processor's timestamp counter agrees with the boot
-/// processor's: the kernel's clock is one counter read on whichever
-/// processor asks, so counters that differ make time run backwards for a
-/// thread that moves. First this processor's IA32_TSC_ADJUST is made the
-/// boot processor's (firmware may leave them different; Linux does the
-/// same), then its counter is compared with the one the boot processor
-/// publishes as it waits. A fresh remote sample must fit between two reads
-/// of the local counter at most 50 us apart.
 fn tsc_agrees() -> bool {
     if HAS_ADJUST.load(Ordering::Acquire) {
-        // SAFETY: IA32_TSC_ADJUST exists on this processor as on the boot
-        // processor (the same model); writing it moves this counter only.
         unsafe { wrmsr(MSR_TSC_ADJUST, BSP_ADJUST.load(Ordering::Relaxed)) };
     }
     kernel_core::amd64::counters_agree(ordered_tsc, || BSP_TSC.load(Ordering::Acquire), TSC_HZ.load(Ordering::Relaxed))
 }
-/// Processors whose counters could not be verified before the deadline.
 static TSC_REJECTED: AtomicUsize = AtomicUsize::new(0);
-/// Processors whose counters are being compared with the boot processor's
-/// (`tsc_agrees`): the boot processor goes on publishing its own for them.
 static VERIFYING: AtomicUsize = AtomicUsize::new(0);
 
-/// The tops of a processor's NMI, double-fault and machine-check stacks,
-/// from the top of the last (`ApSlot::ist_top`, where its tables start).
 fn ists(top: u64) -> [u64; 3] {
     [top - 2 * IST_STRIDE * PAGE, top - IST_STRIDE * PAGE, top]
 }

@@ -1,5 +1,3 @@
-/* Silica kernel, amd64. Linked position-independent at the kernel base;
-   the loader adds a random slide and applies the relative relocations. */
 ENTRY(_start)
 PHDRS {
   text PT_LOAD FLAGS(5);

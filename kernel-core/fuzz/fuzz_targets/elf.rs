@@ -1,5 +1,3 @@
-//! The ELF reader and the ramdisk lookup: both parse bytes from the boot
-//! volume before anything has verified them, and must reject, never panic.
 #![no_main]
 
 use kernel_core::elf::Elf;

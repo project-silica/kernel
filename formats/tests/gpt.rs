@@ -29,7 +29,6 @@ mod tests {
             let b = header_at(&backup, blocks, blocks - 1, crc32_update).unwrap().unwrap();
             assert_eq!(b.entries_at, blocks - 1 - table_blocks(block));
             assert_eq!(b.entries_at, last + 1);
-            // Each copy says where it is.
             assert!(header_at(&backup, blocks, 1, crc32_update).is_err());
             let got: std::vec::Vec<_> = entries_of(&h, &entries);
             assert_eq!(got.len(), 2);
@@ -59,7 +58,6 @@ mod tests {
             p[bit / 8] ^= 1 << (bit % 8);
             assert!(header(&p, blocks, crc32_update).is_err(), "bit {bit}");
         }
-        // Without its signature it is no GPT at all.
         let mut p = primary.clone();
         p[0] ^= 1;
         assert_eq!(header(&p, blocks, crc32_update), Ok(None));

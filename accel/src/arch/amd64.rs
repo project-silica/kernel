@@ -1,5 +1,3 @@
-//! AMD64: SHA-NI and carry-less multiplication.
-
 use crate::Features;
 use core::arch::x86_64::*;
 
@@ -13,7 +11,6 @@ pub use lanes::{Bytes, Doubles, Half, Words};
 pub const CRC32_NATIVE: bool = true;
 pub const SHA256_NATIVE: bool = true;
 
-/// The words are CPUID's: leaf 1 ECX and EDX, then leaf 7 EBX and ECX.
 pub const fn features(block: &[u64; 4]) -> Features {
     let [leaf1, leaf7, ..] = *block;
     Features::NONE.with(Features::CRC32, leaf1 & 1 << 1 != 0).with(Features::SHA256, leaf7 & 1 << 29 != 0)
@@ -30,34 +27,27 @@ pub fn host_has(f: Features) -> bool {
 #[inline]
 #[target_feature(enable = "sse2")]
 fn load(b: &[u8; 16]) -> __m128i {
-    // SAFETY: 16 readable bytes; the load needs no alignment.
     unsafe { _mm_loadu_si128(b.as_ptr().cast()) }
 }
 
 #[inline]
 #[target_feature(enable = "sse2")]
 fn load_words(w: &[u32; 4]) -> __m128i {
-    // SAFETY: 16 readable bytes; the load needs no alignment.
     unsafe { _mm_loadu_si128(w.as_ptr().cast()) }
 }
 
 #[inline]
 #[target_feature(enable = "sse2")]
 fn store_words(w: &mut [u32; 4], x: __m128i) {
-    // SAFETY: 16 writable bytes; the store needs no alignment.
     unsafe { _mm_storeu_si128(w.as_mut_ptr().cast(), x) }
 }
 
-/// Fold `x` over the distance `k` names, on to `next`.
 #[inline]
 #[target_feature(enable = "pclmulqdq,sse2")]
 fn fold(x: __m128i, k: __m128i, next: __m128i) -> __m128i {
     _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128::<0x00>(x, k), _mm_clmulepi64_si128::<0x11>(x, k)), next)
 }
 
-/// Intel's "Fast CRC Computation for Generic Polynomials Using PCLMULQDQ":
-/// four vectors fold 64 bytes on, then one, then Barrett's reduction. The
-/// constants are powers of x modulo the reflected polynomial.
 #[target_feature(enable = "pclmulqdq,sse4.1")]
 pub fn crc32(crc: u32, data: &[u8]) -> u32 {
     let (vectors, rest) = data.as_chunks::<16>();
@@ -81,12 +71,10 @@ pub fn crc32(crc: u32, data: &[u8]) -> u32 {
     for next in vectors {
         a = fold(a, by16, load(next));
     }
-    // 128 bits to 64.
     let low = _mm_set_epi32(0, -1, 0, -1);
     a = _mm_xor_si128(_mm_srli_si128::<8>(a), _mm_clmulepi64_si128::<0x10>(a, by16));
     let by4 = _mm_set_epi64x(0, 0x1_63cd_6124);
     a = _mm_xor_si128(_mm_srli_si128::<4>(a), _mm_clmulepi64_si128::<0x00>(_mm_and_si128(a, low), by4));
-    // 64 to 32.
     let poly = _mm_set_epi64x(0x1_f701_1641, 0x1_db71_0641);
     let q = _mm_and_si128(_mm_clmulepi64_si128::<0x10>(_mm_and_si128(a, low), poly), low);
     a = _mm_xor_si128(a, _mm_clmulepi64_si128::<0x00>(q, poly));
@@ -96,7 +84,6 @@ pub fn crc32(crc: u32, data: &[u8]) -> u32 {
 #[target_feature(enable = "sha,sse4.1,ssse3")]
 pub fn sha256(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
     let (halves, _) = h.as_chunks_mut::<4>();
-    // The instructions hold the state as ABEF and CDGH.
     let abcd = _mm_shuffle_epi32::<0xB1>(load_words(&halves[0]));
     let efgh = _mm_shuffle_epi32::<0x1B>(load_words(&halves[1]));
     let mut abef = _mm_alignr_epi8::<8>(abcd, efgh);
@@ -128,16 +115,12 @@ pub fn sha256(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
     let dchg = _mm_shuffle_epi32::<0xB1>(cdgh);
     store_words(&mut halves[0], _mm_blend_epi16::<0xF0>(feba, dchg));
     store_words(&mut halves[1], _mm_alignr_epi8::<8>(dchg, feba));
-    // The schedule is the message, which may be a key.
     w = [_mm_setzero_si128(); 4];
     core::hint::black_box(&mut w);
 }
 
-/// One block with a row of the state in a vector: with the rotations by
-/// bytes as one shuffle it beats general registers.
 pub fn chacha20_block(state: &[u32; 16]) -> [u8; 64] {
     #[cfg(target_feature = "ssse3")]
-    // SAFETY: the program is built for processors that have it.
     return unsafe { chacha20_rows(state) };
     #[cfg(not(target_feature = "ssse3"))]
     crate::chacha20::block_in_words(state)
@@ -163,7 +146,6 @@ fn chacha20_rows(state: &[u32; 16]) -> [u8; 64] {
             c = _mm_add_epi32(c, d);
             b = _mm_xor_si128(b, c);
             b = _mm_or_si128(_mm_slli_epi32::<7>(b), _mm_srli_epi32::<25>(b));
-            // The rows turned to line up the diagonals, then back.
             c = _mm_shuffle_epi32::<0x4E>(c);
             (b, d) = if diagonal {
                 (_mm_shuffle_epi32::<0x93>(b), _mm_shuffle_epi32::<0x39>(d))
@@ -187,11 +169,8 @@ fn chacha20_rows(state: &[u32; 16]) -> [u8; 64] {
     bytes
 }
 
-/// BLAKE2s's compression with a row of the state in a vector, as
-/// [`chacha20_block`].
 pub fn blake2s(h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool) {
     #[cfg(target_feature = "ssse3")]
-    // SAFETY: the program is built for processors that have it.
     unsafe {
         blake2s_rows(h, block, t, last)
     }
@@ -226,7 +205,6 @@ fn blake2s_rows(h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool) {
             c = _mm_add_epi32(c, d);
             b = _mm_xor_si128(b, c);
             b = _mm_or_si128(_mm_srli_epi32::<7>(b), _mm_slli_epi32::<25>(b));
-            // The rows turned to line up the diagonals, then back.
             c = _mm_shuffle_epi32::<0x4E>(c);
             (b, d) = if n == 0 {
                 (_mm_shuffle_epi32::<0x39>(b), _mm_shuffle_epi32::<0x93>(d))
@@ -240,7 +218,6 @@ fn blake2s_rows(h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool) {
         let x = _mm_xor_si128(load_words(was), new);
         store_words(was, x);
     }
-    // The block may be a key.
     m.fill(0);
     core::hint::black_box(&mut m);
 }
@@ -257,15 +234,12 @@ mod tests {
     }
 }
 
-/// Every AMD64 processor takes square roots. Rounding came with SSE4.1,
-/// which Silica's programs are built for.
 macro_rules! float {
     ($name:ident, $float:ident, $set:ident, $sqrt:ident, $round:ident, $get:ident) => {
         pub mod $name {
             use core::arch::x86_64::*;
             #[inline]
             pub fn sqrt(x: $float) -> $float {
-                // SAFETY: SSE2 is part of the architecture.
                 unsafe { $get($sqrt($set(x))) }
             }
             #[cfg(not(target_feature = "sse4.1"))]
@@ -278,7 +252,6 @@ macro_rules! float {
     (@$float:ident, $set:ident, $round:ident, $get:ident, $($op:ident $way:ident)*) => {
         $(#[inline]
         pub fn $op(x: $float) -> $float {
-            // SAFETY: the program is built for processors with SSE4.1.
             unsafe { $get($round::<{ $way | _MM_FROUND_NO_EXC }>($set(x), $set(x))) }
         })*
     };

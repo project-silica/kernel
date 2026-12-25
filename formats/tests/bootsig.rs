@@ -15,8 +15,6 @@ mod tests {
         assert_eq!(verify(&keys, &file, kernel, archive, b""), Err(Refused::CommandLine));
         assert_eq!(verify(&keys, &file[..LEN - 1], kernel, archive, cmdline), Err(Refused::Format));
         assert_eq!(verify(&keys, &[], kernel, archive, cmdline), Err(Refused::Format));
-        // Another signer; and each key alone replaced (one scheme broken
-        // is not enough).
         let other = sign::keys(&[8u8; 32]);
         assert_eq!(verify(&other, &file, kernel, archive, cmdline), Err(Refused::Signature));
         let mut half = keys;
@@ -25,13 +23,11 @@ mod tests {
         let mut half = keys;
         half[32..].copy_from_slice(&other[32..]);
         assert_eq!(verify(&half, &file, kernel, archive, cmdline), Err(Refused::Signature));
-        // Any bit of the file.
         for at in (0..LEN).step_by(53).chain(0..STATEMENT) {
             let mut bad = file;
             bad[at] ^= 1 << (at % 8);
             assert!(verify(&keys, &bad, kernel, archive, cmdline).is_err(), "byte {at}");
         }
-        // The epoch is signed: an old statement cannot be given a new one.
         let mut bad = file;
         bad[16] = 9;
         assert_eq!(verify(&keys, &bad, kernel, archive, cmdline), Err(Refused::Signature));

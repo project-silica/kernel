@@ -1,18 +1,3 @@
-//! ACPI tables, read from untrusted memory.
-//!
-//! [`find_table`] walks from the RSDP through the XSDT to a table with a
-//! given signature, reading physical memory through a function the caller
-//! supplies (the kernel's map of memory, a root task's mapping of firmware
-//! memory, a test's byte array). [`devices`] finds, in a DSDT or SSDT, the
-//! devices with a given hardware ID whose `_CRS` is a fixed resource
-//! template, and the memory range and interrupt it names: the subset of AML
-//! that firmware uses for simple on-chip devices. Anything else (a `_CRS`
-//! computed by a method, a `_HID` given as an EISA number) is not found here
-//! and needs the AML interpreter (E03). Every length and offset is checked;
-//! malformed input yields nothing, never a panic.
-
-/// Reads `buf.len()` bytes of physical memory at the address given; false
-/// when that memory cannot be read.
 pub type Read<'a> = &'a mut dyn FnMut(u64, &mut [u8]) -> bool;
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -27,8 +12,6 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
 }
 
-/// The physical address and length of the table with signature `sig`
-/// (the first one, in XSDT order), found from the RSDP at `rsdp`.
 pub fn find_table(read: Read, rsdp: u64, sig: &[u8; 4]) -> Option<(u64, u32)> {
     let mut r = [0u8; 36];
     if rsdp == 0 || !read(rsdp, &mut r) || &r[..8] != b"RSD PTR " || r[15] < 2 {
@@ -59,8 +42,6 @@ pub fn find_table(read: Read, rsdp: u64, sig: &[u8; 4]) -> Option<(u64, u32)> {
     None
 }
 
-/// The FADT's DSDT: the physical address of the table that describes the
-/// machine's devices.
 pub fn dsdt(read: Read, rsdp: u64) -> Option<(u64, u32)> {
     let (fadt, len) = find_table(read, rsdp, b"FACP")?;
     let mut f = [0u8; 148];
@@ -68,7 +49,6 @@ pub fn dsdt(read: Read, rsdp: u64) -> Option<(u64, u32)> {
     if !read(fadt, &mut f[..n]) {
         return None;
     }
-    // X_DSDT (64-bit, offset 140) when present, else DSDT (offset 40).
     let x = if n >= 148 { u64_at(&f, 140)? } else { 0 };
     let at = if x != 0 { x } else { u32_at(&f, 40)? as u64 };
     let mut h = [0u8; 8];
@@ -78,21 +58,13 @@ pub fn dsdt(read: Read, rsdp: u64) -> Option<(u64, u32)> {
     Some((at, u32_at(&h, 4)?))
 }
 
-/// A device's resources, from its `_CRS` template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Resources {
-    /// The first memory range: base and length (0, 0 when none).
     pub mem: (u64, u64),
-    /// The first interrupt (a global system interrupt number), if any.
     pub irq: Option<u32>,
 }
 
-/// Every device in the AML table `aml` (a whole DSDT or SSDT, header
-/// included) whose `_HID` is the string `hid`, with the resources its
-/// `_CRS` resource template names.
 pub fn devices<'a>(aml: &'a [u8], hid: &'a [u8]) -> impl Iterator<Item = Resources> + 'a {
-    // A `_HID` declared as a string: NameOp, the name, StringPrefix, the
-    // characters, the terminating zero.
     let mut pat = [0u8; 32];
     let plen = 6 + hid.len() + 1;
     let ok = hid.len() <= 24 && !hid.is_empty();
@@ -111,8 +83,6 @@ pub fn devices<'a>(aml: &'a [u8], hid: &'a [u8]) -> impl Iterator<Item = Resourc
             if aml[here..here + plen] != pat[..plen] {
                 continue;
             }
-            // The `_CRS` of the same device follows within its scope: the
-            // next `_CRS` before the next `_HID`.
             let rest = &aml[here + plen..];
             let next_hid = find(rest, b"\x08_HID").unwrap_or(rest.len());
             let Some(c) = find(&rest[..next_hid], b"\x08_CRS\x11") else { continue };
@@ -128,7 +98,6 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// An AML package length at the start of `b`: (length, bytes it took).
 fn pkg_len(b: &[u8]) -> Option<(usize, usize)> {
     let lead = *b.first()?;
     let extra = (lead >> 6) as usize;
@@ -142,11 +111,9 @@ fn pkg_len(b: &[u8]) -> Option<(usize, usize)> {
     Some((n, 1 + extra))
 }
 
-/// A Buffer (after its BufferOp) holding a resource template.
 fn crs(b: &[u8]) -> Option<Resources> {
     let (len, used) = pkg_len(b)?;
     let body = b.get(used..len)?;
-    // The buffer size, as a constant (BytePrefix, WordPrefix or DWordPrefix).
     let skip = match *body.first()? {
         0x0A => 2,
         0x0B => 3,
@@ -163,15 +130,10 @@ fn crs(b: &[u8]) -> Option<Resources> {
         };
         let v = d.get(head..head + n)?;
         match kind {
-            // End tag.
             0x0F if tag & 0x80 == 0 => break,
-            // Memory32Fixed: write flag, base, length.
             0x86 if n >= 9 && r.mem == (0, 0) => r.mem = (u32_at(v, 1)? as u64, u32_at(v, 5)? as u64),
-            // QWordMemory: flags, granularity, min, max, translation, length.
             0x8A if n >= 43 && v[0] == 0 && r.mem == (0, 0) => r.mem = (u64_at(v, 11)?, u64_at(v, 35)?),
-            // DWordMemory.
             0x87 if n >= 23 && v[0] == 0 && r.mem == (0, 0) => r.mem = (u32_at(v, 7)? as u64, u32_at(v, 19)? as u64),
-            // Extended Interrupt: flags, count, the interrupts.
             0x89 if n >= 6 && v[1] >= 1 && r.irq.is_none() => r.irq = Some(u32_at(v, 2)?),
             _ => {}
         }
@@ -180,25 +142,18 @@ fn crs(b: &[u8]) -> Option<Resources> {
     Some(r)
 }
 
-/// The sleep type values of the sleep state `name` (`b"_S5_"` for soft
-/// off), from the package the AML table `aml` declares under that name:
-/// `Name (_S5, Package () { a, b, ... })`, the first two elements being the
-/// values for the PM1a and PM1b control registers. Only constant elements
-/// (Zero, One, a byte, word or dword constant) are understood; `None` for
-/// anything else, or when the name is not declared.
 pub fn sleep_type(aml: &[u8], name: &[u8; 4]) -> Option<(u8, u8)> {
     let mut from = 36.min(aml.len());
     while let Some(at) = find(&aml[from..], name) {
         let here = from + at;
         from = here + 1;
-        // NameOp before the name (possibly with a root prefix), PackageOp after it.
         let named = here >= 1 && (aml[here - 1] == 0x08 || (here >= 2 && aml[here - 1] == b'\\' && aml[here - 2] == 0x08));
         if !named || aml.get(here + 4) != Some(&0x12) {
             continue;
         }
         let rest = aml.get(here + 5..)?;
         let (_, used) = pkg_len(rest)?;
-        let mut d = rest.get(used + 1..)?; // after the element count
+        let mut d = rest.get(used + 1..)?;
         let mut values = [0u8; 2];
         for v in &mut values {
             let (value, n) = match *d.first()? {
@@ -218,33 +173,18 @@ pub fn sleep_type(aml: &[u8], name: &[u8; 4]) -> Option<(u8, u8)> {
     None
 }
 
-/// What the FADT says about turning the machine off and resetting it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Power {
-    /// I/O ports of the PM1a and PM1b control registers (0: none).
     pub pm1_control: [u16; 2],
-    /// The port to write `acpi_enable` to, to put the machine in ACPI mode
-    /// (0: it is in ACPI mode already, or cannot leave it).
     pub smi_command: u16,
-    /// See `smi_command`.
     pub acpi_enable: u8,
-    /// The reset register, when the firmware offers one in I/O space: its
-    /// port and the value to write.
     pub reset: Option<(u16, u8)>,
-    /// I/O ports of the PM1a and PM1b event blocks (0: none), and the
-    /// length of each: a status register, then an enable register, each
-    /// half of it. The fixed power button is bit 8 of both.
     pub pm1_event: [u16; 2],
-    /// See `pm1_event`.
     pub pm1_event_len: u8,
-    /// The general-purpose event block 0 (port, length: status registers,
-    /// then as many enable registers).
     pub gpe0: (u16, u8),
-    /// The interrupt the ACPI events arrive on (a global system interrupt).
     pub sci: u16,
 }
 
-/// The power registers of a FADT (the whole table).
 pub fn power(fadt: &[u8]) -> Option<Power> {
     let u32_at = |at: usize| u32_at(fadt, at);
     let port = |at: usize| u32_at(at).filter(|p| *p != 0 && *p < 0x1_0000).map(|p| p as u16);
@@ -261,15 +201,12 @@ pub fn power(fadt: &[u8]) -> Option<Power> {
         gpe0: (port(80).unwrap_or(0), *fadt.get(92)?),
         sci: u16::from_le_bytes(fadt.get(46..48)?.try_into().ok()?),
     };
-    // ACPI 2.0 and later: the extended address of PM1a's control block, a
-    // generic address in I/O space, when the 32-bit one is not given.
     if p.pm1_control[0] == 0 && fadt.len() >= 184 && fadt[172] == 1 {
         let a = u64_at(fadt, 176)?;
         if a != 0 && a < 0x1_0000 {
             p.pm1_control[0] = a as u16;
         }
     }
-    // The reset register: flag RESET_REG_SUP, a generic address in I/O space.
     let flags = u32_at(112)?;
     if flags & 1 << 10 != 0 && fadt.len() >= 129 && fadt[116] == 1 {
         let a = u64_at(fadt, 120)?;
@@ -280,9 +217,6 @@ pub fn power(fadt: &[u8]) -> Option<Power> {
     Some(p)
 }
 
-/// The I/O port of the ACPI power-management timer from the FADT: `PM_TMR_BLK`
-/// (offset 76), falling back to `X_PM_TMR_BLK` (offset 208, Generic Address
-/// Structure in System I/O space) when the 32-bit field is zero.
 pub fn pm_timer_port(fadt: &[u8]) -> Option<u16> {
     if fadt.len() < 80 || &fadt[..4] != b"FACP" {
         return None;
@@ -300,16 +234,9 @@ pub fn pm_timer_port(fadt: &[u8]) -> Option<u16> {
     None
 }
 
-/// The ITS DeviceID of the PCI function with requester ID `rid` in segment
-/// `segment`, as the firmware's I/O Remapping Table (`iort`, the whole
-/// table) maps it: through the root complex node of that segment and, where
-/// one is between, an SMMU node, to an ITS group. `None` when the table maps
-/// that function to no ITS: the device cannot raise message interrupts, and
-/// no other device's identity is assumed for it.
 pub fn iort_its_device(iort: &[u8], segment: u32, rid: u32) -> Option<u32> {
     let count = u32_at(iort, 36)? as usize;
     let first = u32_at(iort, 40)? as usize;
-    // The node at `at`: (type, its ID mappings' offset and count).
     let node = |at: usize| -> Option<(u8, usize, usize)> {
         let len = u16::from_le_bytes(iort.get(at + 1..at + 3)?.try_into().ok()?) as usize;
         if len < 16 || at.checked_add(len)? > iort.len() {
@@ -317,7 +244,6 @@ pub fn iort_its_device(iort: &[u8], segment: u32, rid: u32) -> Option<u32> {
         }
         Some((iort[at], u32_at(iort, at + 12)? as usize, u32_at(iort, at + 8)? as usize))
     };
-    // The root complex node of the segment (type 2, segment at 28).
     let mut at = first;
     let mut rc = None;
     for _ in 0..count.min(1024) {
@@ -329,8 +255,6 @@ pub fn iort_its_device(iort: &[u8], segment: u32, rid: u32) -> Option<u32> {
         at = at.checked_add(u16::from_le_bytes(iort.get(at + 1..at + 3)?.try_into().ok()?) as usize)?;
     }
     let (mut at, mut id) = (rc?, rid);
-    // An ID mapping: input base, number of IDs (less one), output base,
-    // output node, flags (bit 0: a single mapping, for the node itself).
     for _ in 0..4 {
         let (_, maps, n) = node(at)?;
         let mut next = None;
@@ -345,18 +269,14 @@ pub fn iort_its_device(iort: &[u8], segment: u32, rid: u32) -> Option<u32> {
         }
         let (to, out) = next?;
         match node(to)?.0 {
-            0 => return Some(out),         // an ITS group
-            3 | 4 => (at, id) = (to, out), // an SMMU: on through its mappings
+            0 => return Some(out),
+            3 | 4 => (at, id) = (to, out),
             _ => return None,
         }
     }
     None
 }
 
-/// The buses of PCI segment `segment` the MCFG table `mcfg` gives
-/// configuration space for: one past its highest bus number (how many
-/// root-table entries can have devices), or `None` when it names none.
-/// Entries are 16 bytes from offset 44: base, segment, start and end bus.
 pub fn mcfg_buses(mcfg: &[u8], segment: u16) -> Option<u64> {
     let entries = mcfg.get(44..)?;
     entries
@@ -368,10 +288,6 @@ pub fn mcfg_buses(mcfg: &[u8], segment: u16) -> Option<u64> {
         .max()
 }
 
-/// Where segment `segment`'s configuration space is (MCFG, PCI Firmware
-/// Specification 3.2 section 4.1.2): each of its entries' base address and
-/// first and last bus. The base is bus 0's address whatever bus the entry
-/// starts at: bus `b` of the entry is at `base + (b << 20)`.
 pub fn mcfg_windows(mcfg: &[u8], segment: u16) -> impl Iterator<Item = (u64, u8, u8)> + '_ {
     mcfg.get(44..)
         .unwrap_or(&[])
@@ -385,53 +301,30 @@ pub fn mcfg_windows(mcfg: &[u8], segment: u16) -> impl Iterator<Item = (u64, u8,
         })
 }
 
-/// Register window size in bytes encoded by a DMAR DRHD `Size` field
-/// (Intel VT-d Architecture Specification §8.3, byte 5): `4096 << (size & 0xF)`.
-/// Older DMAR revisions leave byte 5 zero, yielding 4 KiB.
 pub const fn dmar_drhd_size(size_byte: u8) -> u64 {
     4096u64 << (size_byte & 0xF)
 }
 
-/// Maximum number of `(device, function)` path elements parsed from a single
-/// DMAR Device Scope structure (§8.3.1).
 pub const DMAR_SCOPE_MAX_PATH: usize = 8;
 
-/// One parsed DMAR Device Scope entry (Intel VT-d Architecture Specification §8.3.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmarDeviceScope {
-    /// Device Scope type (1: PCI Endpoint, 2: PCI Sub-hierarchy, 3: I/O APIC, ...).
     pub kind: u8,
-    /// Enumeration ID (e.g., I/O APIC ID for type 3).
     pub enum_id: u8,
-    /// Starting PCI bus number.
     pub start_bus: u8,
-    /// Path of `(device, function)` pairs from `start_bus`.
     pub path: [(u8, u8); DMAR_SCOPE_MAX_PATH],
-    /// Number of valid `(device, function)` pairs in `path`.
     pub path_len: u8,
 }
 
-/// Why a DMAR Device Scope entry (§8.3.1) could not be parsed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmarScopeError {
-    /// Header or body is truncated (`bytes` ends mid-entry or `len < 6`).
     Truncated,
-    /// Path byte length (`len - 6`) is odd (not a whole number of `(dev, func)` pairs).
     OddPathLength,
-    /// Scope contains zero `(dev, func)` path elements (`len == 6`).
     EmptyPath,
-    /// Scope path exceeds [`DMAR_SCOPE_MAX_PATH`] elements.
     PathTooLong,
-    /// A path element has `device >= 32` or `function >= 8`.
     InvalidPciAddress,
 }
 
-/// Parse DMAR Device Scope structures from `bytes` (e.g., DRHD bytes from
-/// offset 16 or RMRR bytes from offset 24). Every truncated, odd-length,
-/// empty-path, oversize (`>` [`DMAR_SCOPE_MAX_PATH`] hops), or out-of-range
-/// `(dev >= 32 || func >= 8)` entry yields `Err(DmarScopeError)` rather than
-/// being silently skipped, so callers can fail closed. Truncated entries end
-/// iteration after yielding `Err(DmarScopeError::Truncated)`; never panics.
 pub fn dmar_device_scopes(bytes: &[u8]) -> impl Iterator<Item = Result<DmarDeviceScope, DmarScopeError>> + '_ {
     let mut at = 0usize;
     core::iter::from_fn(move || {
@@ -473,16 +366,10 @@ pub fn dmar_device_scopes(bytes: &[u8]) -> impl Iterator<Item = Result<DmarDevic
     })
 }
 
-/// One ACPI DMAR Reserved Memory Region Reporting (RMRR, type 1) entry:
-/// physical addresses `[base, limit]` (inclusive) that firmware-managed
-/// devices (USB, integrated GPU, BMC) may DMA into during and after handoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmarRmrr {
-    /// PCI segment group number.
     pub segment: u16,
-    /// Lowest physical byte address of the reserved region.
     pub base: u64,
-    /// Highest physical byte address of the reserved region (inclusive).
     pub limit: u64,
 }
 
@@ -511,40 +398,25 @@ fn dmar_rmrr_entries(dmar: &[u8]) -> impl Iterator<Item = (DmarRmrr, &[u8])> + '
     })
 }
 
-/// Every valid DMAR RMRR (type 1) entry for PCI `segment` in `dmar` together
-/// with its raw Device Scope sub-table (bytes from offset 24), parseable via
-/// [`dmar_device_scopes`]. Truncated entries and inverted ranges
-/// (`limit < base`) are ignored without panicking.
 pub fn dmar_rmrr_with_scopes(dmar: &[u8], segment: u16) -> impl Iterator<Item = (DmarRmrr, &[u8])> + '_ {
     dmar_rmrr_entries(dmar).filter(move |(r, _)| r.segment == segment)
 }
 
-/// Every valid DMAR RMRR (type 1) entry for PCI `segment` in `dmar`
-/// (Intel VT-d Architecture Specification §8.4). Truncated entries and
-/// inverted ranges (`limit < base`) are ignored without panicking.
 pub fn dmar_rmrr(dmar: &[u8], segment: u16) -> impl Iterator<Item = DmarRmrr> + '_ {
     dmar_rmrr_with_scopes(dmar, segment).map(|(r, _)| r)
 }
 
-/// Every valid DMAR RMRR (type 1) entry across all PCI segments in `dmar`
-/// (Intel VT-d Architecture Specification §8.4). Truncated entries and
-/// inverted ranges (`limit < base`) are ignored without panicking.
 pub fn dmar_rmrr_all(dmar: &[u8]) -> impl Iterator<Item = DmarRmrr> + '_ {
     dmar_rmrr_entries(dmar).map(|(r, _)| r)
 }
 
-/// One enabled CPU affinity entry from an ACPI SRAT table (types 0, 2, 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SratCpu {
-    /// Local APIC ID (type 0), x2APIC ID (type 2), or GICC ACPI Processor UID (type 3).
     pub id: u32,
-    /// Proximity (NUMA) domain identifier.
     pub domain: u32,
-    /// True for ARM64 GICC affinity (type 3); false for amd64 LAPIC/x2APIC.
     pub is_gicc: bool,
 }
 
-/// One enabled memory affinity range from an ACPI SRAT table (type 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SratMem {
     pub base: u64,
@@ -552,8 +424,6 @@ pub struct SratMem {
     pub domain: u32,
 }
 
-/// Every enabled processor affinity entry in an ACPI SRAT table (`b"SRAT"`).
-/// Malformed or truncated subtables end iteration cleanly without panicking.
 pub fn srat_cpus(srat: &[u8]) -> impl Iterator<Item = SratCpu> + '_ {
     let mut o = if srat.len() >= 48 && &srat[..4] == b"SRAT" { 48usize } else { srat.len() };
     core::iter::from_fn(move || {
@@ -567,7 +437,6 @@ pub fn srat_cpus(srat: &[u8]) -> impl Iterator<Item = SratCpu> + '_ {
             let e = &srat[o..o + len];
             o += len;
             match ty {
-                // Processor Local APIC/SAPIC Affinity (len >= 16).
                 0 if e.len() >= 16 => {
                     let flags = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
                     if flags & 1 != 0 {
@@ -575,7 +444,6 @@ pub fn srat_cpus(srat: &[u8]) -> impl Iterator<Item = SratCpu> + '_ {
                         return Some(SratCpu { id: e[3] as u32, domain, is_gicc: false });
                     }
                 }
-                // Processor Local x2APIC Affinity (len >= 24).
                 2 if e.len() >= 24 => {
                     let flags = u32::from_le_bytes([e[12], e[13], e[14], e[15]]);
                     if flags & 1 != 0 {
@@ -584,7 +452,6 @@ pub fn srat_cpus(srat: &[u8]) -> impl Iterator<Item = SratCpu> + '_ {
                         return Some(SratCpu { id, domain, is_gicc: false });
                     }
                 }
-                // GICC Affinity (ARM64, len >= 18).
                 3 if e.len() >= 18 => {
                     let flags = u32::from_le_bytes([e[12], e[13], e[14], e[15]]);
                     if flags & 1 != 0 {
@@ -600,7 +467,6 @@ pub fn srat_cpus(srat: &[u8]) -> impl Iterator<Item = SratCpu> + '_ {
     })
 }
 
-/// Every enabled memory affinity range in an ACPI SRAT table (`b"SRAT"`).
 pub fn srat_mem(srat: &[u8]) -> impl Iterator<Item = SratMem> + '_ {
     let mut o = if srat.len() >= 48 && &srat[..4] == b"SRAT" { 48usize } else { srat.len() };
     core::iter::from_fn(move || {
@@ -629,47 +495,25 @@ pub fn srat_mem(srat: &[u8]) -> impl Iterator<Item = SratMem> + '_ {
     })
 }
 
-/// One AMD-Vi IOMMU unit, as an IVHD block of an ACPI IVRS table describes it
-/// (types `0x10`, `0x11` and `0x40`: AMD I/O Virtualization Technology
-/// specification, 48882, section 5.2.2.1). Firmware may describe one unit in
-/// blocks of several types; they have the same `base`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ivhd {
-    /// `0x10`, or a later type, which a unit has only if it has an extended
-    /// feature register.
     pub kind: u8,
-    /// How firmware recommends the unit be set: bit 0 HtTunEn, 1 PassPW,
-    /// 2 ResPassPW, 3 Isoc, 5 Coherent.
     pub flags: u8,
-    /// The PCI segment whose devices it translates for.
     pub segment: u16,
-    /// Its own PCI function, and where its capability is in that function's
-    /// configuration space.
     pub device: u16,
     pub capability: u16,
-    /// Physical address of its registers.
     pub base: u64,
 }
 
-/// What a device entry of an IVHD block says ([`ivhd_devices`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IvhdDevice {
-    /// The unit translates for devices `first..=last`, each under its own
-    /// identity. `settings` is what they need let through (Table 103).
     Own { first: u16, last: u16, settings: u8 },
-    /// It translates for devices `first..=last`, whose requests all arrive
-    /// under the identity `source` (a bridge's).
     Alias { first: u16, last: u16, source: u16 },
-    /// The I/O APIC with identifier `id` (as in the MADT) sends its
-    /// interrupts under the identity `source`.
     IoApic { id: u8, source: u16 },
 }
 
-/// One IVMD block of an ACPI IVRS table: memory firmware or its devices use,
-/// which devices `first..=last` must go on reaching at the same addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ivmd {
-    /// `None`: every segment (the block is for all devices).
     pub segment: Option<u16>,
     pub first: u16,
     pub last: u16,
@@ -679,8 +523,6 @@ pub struct Ivmd {
     pub len: u64,
 }
 
-/// The blocks of an IVRS table: each its type and its bytes. A block that is
-/// malformed, or runs past the table, ends them.
 fn ivrs_blocks(ivrs: &[u8]) -> impl Iterator<Item = &[u8]> + '_ {
     let mut rest = if ivrs.starts_with(b"IVRS") { ivrs.get(48..).unwrap_or(&[]) } else { &[] };
     core::iter::from_fn(move || {
@@ -691,8 +533,6 @@ fn ivrs_blocks(ivrs: &[u8]) -> impl Iterator<Item = &[u8]> + '_ {
     })
 }
 
-/// Every IOMMU an ACPI IVRS table describes, each with the bytes of its
-/// device entries.
 pub fn ivrs_ivhds(ivrs: &[u8]) -> impl Iterator<Item = (Ivhd, &[u8])> + '_ {
     ivrs_blocks(ivrs).filter_map(|b| {
         let header = match b[0] {
@@ -707,13 +547,8 @@ pub fn ivrs_ivhds(ivrs: &[u8]) -> impl Iterator<Item = (Ivhd, &[u8])> + '_ {
     })
 }
 
-/// The device entries of an IVHD block, in the table's order (a later one is
-/// about the devices it names again). An entry cut short, or an end of range
-/// without its start, ends them.
 pub fn ivhd_devices(entries: &[u8]) -> impl Iterator<Item = IvhdDevice> + '_ {
     let mut rest = entries;
-    // The start of a range whose end has not been read yet: its first device,
-    // its settings, and whose identity its devices use.
     let mut range: Option<(u16, u8, Option<u16>)> = None;
     core::iter::from_fn(move || {
         loop {
@@ -721,7 +556,6 @@ pub fn ivhd_devices(entries: &[u8]) -> impl Iterator<Item = IvhdDevice> + '_ {
             let len = match kind {
                 0x00..=0x3F => 4,
                 0x40..=0x7F => 8,
-                // An ACPI device by name: 22 bytes and its unique identifier.
                 0xF0 => 22 + *rest.get(21)? as usize,
                 _ => return None,
             };
@@ -751,9 +585,6 @@ pub fn ivhd_devices(entries: &[u8]) -> impl Iterator<Item = IvhdDevice> + '_ {
     })
 }
 
-/// Every IVMD block of an ACPI IVRS table (types `0x20` to `0x22`) whose
-/// devices may reach its memory. An exclusion range is memory they reach
-/// untranslated, whatever the block's permissions say.
 pub fn ivrs_ivmds(ivrs: &[u8]) -> impl Iterator<Item = Ivmd> + '_ {
     ivrs_blocks(ivrs).filter(|b| b.len() >= 32).filter_map(|b| {
         let (flags, device) = (b[1], u16_at(b, 4)?);
@@ -770,20 +601,14 @@ pub fn ivrs_ivmds(ivrs: &[u8]) -> impl Iterator<Item = Ivmd> + '_ {
     })
 }
 
-/// An SMMUv3 of an ACPI `IORT` table (a node of type 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IortSmmuv3 {
-    /// Physical address of its registers.
     pub base: u64,
-    /// It reads tables through the processors' caches whatever its own
-    /// registers say.
     pub coherent: bool,
-    /// The interrupts it raises for events and for its own errors (0: none).
     pub event_gsiv: u32,
     pub error_gsiv: u32,
 }
 
-/// The nodes of an ACPI `IORT` table: where each starts, and its bytes.
 fn iort_nodes(iort: &[u8]) -> impl Iterator<Item = (usize, &[u8])> + '_ {
     let known = iort.len() >= 48 && iort.starts_with(b"IORT");
     let mut left = if known { u32_at(iort, 36).unwrap_or(0).min(1024) } else { 0 };
@@ -796,7 +621,6 @@ fn iort_nodes(iort: &[u8]) -> impl Iterator<Item = (usize, &[u8])> + '_ {
     })
 }
 
-/// The SMMUv3 a node is.
 fn iort_smmuv3(node: &[u8]) -> Option<IortSmmuv3> {
     if node[0] != 4 || node.len() < 60 {
         return None;
@@ -810,14 +634,10 @@ fn iort_smmuv3(node: &[u8]) -> Option<IortSmmuv3> {
     (smmu.base != 0 && smmu.base.is_multiple_of(4096)).then_some(smmu)
 }
 
-/// Every SMMUv3 an ACPI `IORT` table describes.
 pub fn iort_smmuv3_nodes(iort: &[u8]) -> impl Iterator<Item = IortSmmuv3> + '_ {
     iort_nodes(iort).filter_map(|(_, node)| iort_smmuv3(node))
 }
 
-/// PCI functions that are behind an SMMUv3: those of `segment` from requester
-/// ID `first` to `last`, the first of which is stream `stream` of the unit at
-/// `base`, the next the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IortStreams {
     pub segment: u16,
@@ -827,15 +647,11 @@ pub struct IortStreams {
     pub stream: u32,
 }
 
-/// Every mapping of PCI functions to an SMMUv3's streams in an ACPI `IORT`
-/// table (those of its root complex nodes, type 2).
 pub fn iort_streams(iort: &[u8]) -> impl Iterator<Item = IortStreams> + '_ {
     iort_nodes(iort).filter(|(_, node)| node[0] == 2 && node.len() >= 32).flat_map(move |(at, node)| {
         let (n, maps) = (u32_at(node, 8).unwrap_or(0).min(4096) as usize, u32_at(node, 12).unwrap_or(0) as usize);
         let segment = u32_at(node, 28).and_then(|s| u16::try_from(s).ok());
         (0..n).filter_map(move |i| {
-            // Input base, how many follow it, output base, the node, flags
-            // (bit 0: one identity, for the node itself).
             let m = at.checked_add(maps)?.checked_add(i * 20)?;
             let field = |f: usize| u32_at(iort, m + f * 4);
             let (first, more, stream) = (u16::try_from(field(0)?).ok()?, field(1)?, field(2)?);
@@ -852,15 +668,11 @@ pub fn iort_streams(iort: &[u8]) -> impl Iterator<Item = IortStreams> + '_ {
     })
 }
 
-/// The SMMUv3 (its registers' address) that the PCI function `rid` of
-/// `segment` is behind, and its stream there.
 pub fn iort_stream_of(iort: &[u8], segment: u16, rid: u16) -> Option<(u64, u32)> {
     let m = iort_streams(iort).find(|m| m.segment == segment && (m.first..=m.last).contains(&rid))?;
     Some((m.base, m.stream + (rid - m.first) as u32))
 }
 
-/// The PCI function, segment and requester ID, that is stream `stream` of the
-/// SMMUv3 at `base`; `None` when none is, or more than one.
 pub fn iort_device_of(iort: &[u8], base: u64, stream: u32) -> Option<(u16, u16)> {
     let mut who = iort_streams(iort).filter(|m| m.base == base).filter_map(|m| {
         let i = stream.checked_sub(m.stream).filter(|i| *i <= (m.last - m.first) as u32)?;
@@ -897,16 +709,16 @@ mod iommu_acpi_tests {
     #[test]
     fn an_ivrs_names_its_units_and_the_devices_behind_them() {
         let entries = [
-            &[3, 0x00, 0x00, 0x10][..],               // 00:00.0 on, which send system management messages,
-            &[4, 0xFF, 0x00, 0],                      // to 00:1f.7
-            &[0, 0, 0, 0],                            // padding
-            &[0x42, 0x08, 0x01, 0, 0, 0x00, 0x01, 0], // 01:01.0, which uses 01:00.0's identity
-            &[0x43, 0x10, 0x01, 0, 0, 0x00, 0x01, 0], // and 01:02.0
-            &[4, 0x1F, 0x01, 0],                      // to 01:03.7
-            &[0x48, 0, 0, 0xD7, 0x21, 0xA0, 0x00, 1], // I/O APIC 0x21 is 00:14.0
-            &[0x48, 0, 0, 0, 0, 0xA0, 0x00, 2],       // (an HPET)
+            &[3, 0x00, 0x00, 0x10][..],
+            &[4, 0xFF, 0x00, 0],
+            &[0, 0, 0, 0],
+            &[0x42, 0x08, 0x01, 0, 0, 0x00, 0x01, 0],
+            &[0x43, 0x10, 0x01, 0, 0, 0x00, 0x01, 0],
+            &[4, 0x1F, 0x01, 0],
+            &[0x48, 0, 0, 0xD7, 0x21, 0xA0, 0x00, 1],
+            &[0x48, 0, 0, 0, 0, 0xA0, 0x00, 2],
             &[0xF0, 0xA5, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, b'A', b'B', b'C'],
-            &[2, 0x00, 0x02, 0], // 02:00.0
+            &[2, 0x00, 0x02, 0],
         ]
         .concat();
         let t = ivrs(&[&ivhd(0x10, 0xFEB8_0000, &[1, 0, 0, 0]), &ivhd(0x40, 0xFEB8_0000, &entries), &ivhd(0x11, 0xFEB8_0001, &[])]);
@@ -929,14 +741,12 @@ mod iommu_acpi_tests {
                 IvhdDevice::Own { first: 0x200, last: 0x200, settings: 0 },
             ]
         );
-        // Cut anywhere, it says no more than it did whole.
         for cut in 0..entries.len() {
             assert!(ivhd_devices(&entries[..cut]).zip(&named).all(|(a, b)| a == *b), "{cut}");
         }
         for cut in 0..t.len() {
             assert!(ivrs_ivhds(&t[..cut]).zip(&units).all(|(a, b)| a == *b), "{cut}");
         }
-        // An end without a start, and a range that ends before it starts.
         assert_eq!(ivhd_devices(&[4, 0, 0, 0, 1, 0, 0, 0]).next(), None);
         assert_eq!(ivhd_devices(&[3, 8, 0, 0, 4, 0, 0, 0]).next(), None);
     }
@@ -957,7 +767,7 @@ mod iommu_acpi_tests {
             &block(0x21, 0b0011, 0x108, 7, 0x2000_0000, 0x1000),
             &block(0x22, 0b1000, 0x10, 0x1F, 0x3000_0000, 0x2000),
             &block(0x20, 0b0111, 9, 9, 0x4000_0000, 0x3000),
-            &block(0x20, 0b0001, 0, 0, 0x5000_0000, 0x1000), // nobody may reach it
+            &block(0x20, 0b0001, 0, 0, 0x5000_0000, 0x1000),
             &block(0x21, 0b0111, 0, 0, u64::MAX, 2),
             &block(0x22, 0b0111, 2, 1, 0x1000, 0x1000),
         ]);
@@ -975,31 +785,27 @@ mod iommu_acpi_tests {
 
     #[test]
     fn parses_iort_smmuv3_nodes_and_stream_mapping() {
-        // IORT header (48) + SMMUv3 node (64, at 48) + Root Complex node (36 + 20 = 56, at 112)
         let mut iort = [0u8; 48 + 64 + 56];
         iort[..4].copy_from_slice(b"IORT");
         let ilen = iort.len() as u32;
         iort[4..8].copy_from_slice(&ilen.to_le_bytes());
-        iort[36..40].copy_from_slice(&2u32.to_le_bytes()); // node count
-        iort[40..44].copy_from_slice(&48u32.to_le_bytes()); // node offset
+        iort[36..40].copy_from_slice(&2u32.to_le_bytes());
+        iort[40..44].copy_from_slice(&48u32.to_le_bytes());
 
-        // SMMUv3 node at 48
         let smmu = 48usize;
         iort[smmu] = 4;
         iort[smmu + 1..smmu + 3].copy_from_slice(&64u16.to_le_bytes());
         iort[smmu + 16..smmu + 24].copy_from_slice(&0x0905_0000u64.to_le_bytes());
-        iort[smmu + 24..smmu + 28].copy_from_slice(&1u32.to_le_bytes()); // COHACC
-        iort[smmu + 44..smmu + 48].copy_from_slice(&106u32.to_le_bytes()); // event GSIV
-        iort[smmu + 52..smmu + 56].copy_from_slice(&108u32.to_le_bytes()); // gerr GSIV
+        iort[smmu + 24..smmu + 28].copy_from_slice(&1u32.to_le_bytes());
+        iort[smmu + 44..smmu + 48].copy_from_slice(&106u32.to_le_bytes());
+        iort[smmu + 52..smmu + 56].copy_from_slice(&108u32.to_le_bytes());
 
-        // Root Complex node at 112 (len 56, 1 ID mapping at +36)
         let rc = 112usize;
         iort[rc] = 2;
         iort[rc + 1..rc + 3].copy_from_slice(&56u16.to_le_bytes());
-        iort[rc + 8..rc + 12].copy_from_slice(&1u32.to_le_bytes()); // num mappings
-        iort[rc + 12..rc + 16].copy_from_slice(&36u32.to_le_bytes()); // mapping offset
-        iort[rc + 28..rc + 32].copy_from_slice(&0u32.to_le_bytes()); // segment 0
-        // ID mapping at rc + 36: input 0..=0xFFFF -> output 0x1000.. -> SMMUv3 at 48
+        iort[rc + 8..rc + 12].copy_from_slice(&1u32.to_le_bytes());
+        iort[rc + 12..rc + 16].copy_from_slice(&36u32.to_le_bytes());
+        iort[rc + 28..rc + 32].copy_from_slice(&0u32.to_le_bytes());
         let m = rc + 36;
         iort[m..m + 4].copy_from_slice(&0u32.to_le_bytes());
         iort[m + 4..m + 8].copy_from_slice(&0xFFFFu32.to_le_bytes());
@@ -1017,7 +823,6 @@ mod iommu_acpi_tests {
         assert_eq!(iort_device_of(&iort, unit.base, 0x1_1000), None);
         assert_eq!(iort_device_of(&iort, 0x0906_0000, 0x1018), None);
 
-        // A second mapping to the same streams: whose they are is not known.
         let mut twice = iort.to_vec();
         let again = twice[m..m + 20].to_vec();
         twice.extend_from_slice(&again);
@@ -1042,7 +847,6 @@ mod srat_tests {
         srat[..4].copy_from_slice(b"SRAT");
         let len = srat.len() as u32;
         srat[4..8].copy_from_slice(&len.to_le_bytes());
-        // Type 0: LAPIC id=2, domain=1, enabled
         let mut o = 48;
         srat[o] = 0;
         srat[o + 1] = 16;
@@ -1050,21 +854,18 @@ mod srat_tests {
         srat[o + 3] = 2;
         srat[o + 4..o + 8].copy_from_slice(&1u32.to_le_bytes());
         o += 16;
-        // Type 2: x2APIC id=260, domain=3, enabled
         srat[o] = 2;
         srat[o + 1] = 24;
         srat[o + 4..o + 8].copy_from_slice(&3u32.to_le_bytes());
         srat[o + 8..o + 12].copy_from_slice(&260u32.to_le_bytes());
         srat[o + 12..o + 16].copy_from_slice(&1u32.to_le_bytes());
         o += 24;
-        // Type 3: GICC uid=7, domain=2, enabled
         srat[o] = 3;
         srat[o + 1] = 18;
         srat[o + 2..o + 6].copy_from_slice(&2u32.to_le_bytes());
         srat[o + 6..o + 10].copy_from_slice(&7u32.to_le_bytes());
         srat[o + 12..o + 16].copy_from_slice(&1u32.to_le_bytes());
         o += 18;
-        // Type 1: Memory [0x1_0000_0000, +0x8000_0000) domain 1, enabled
         srat[o] = 1;
         srat[o + 1] = 40;
         srat[o + 2..o + 6].copy_from_slice(&1u32.to_le_bytes());
@@ -1072,7 +873,6 @@ mod srat_tests {
         srat[o + 16..o + 24].copy_from_slice(&0x8000_0000u64.to_le_bytes());
         srat[o + 28..o + 32].copy_from_slice(&1u32.to_le_bytes());
         o += 40;
-        // Type 1: Disabled memory entry (must be skipped)
         srat[o] = 1;
         srat[o + 1] = 40;
         srat[o + 16..o + 24].copy_from_slice(&0x1000u64.to_le_bytes());

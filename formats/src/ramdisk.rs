@@ -1,62 +1,23 @@
-//! The initial ramdisk archive (format version 2, described in
-//! `os/image-builder/README.md`): the one reader and validator the image
-//! builder, the kernel and userspace all use, so the parser that is tested
-//! is the parser that decides what boots.
-//!
-//! [`check`] validates a whole archive against every rule of the format
-//! (lengths, magic, version, checksum, zero padding and reserved bytes,
-//! names, uniqueness, exact placement); [`entries`] and [`find`] read one
-//! that passed it. The kernel checks the archive before it starts the root
-//! task from it, so a damaged or truncated archive is refused, said why,
-//! and nothing in it runs.
-//!
-//! The checksum is CRC32C (Castagnoli), which the processors Silica runs on
-//! compute in hardware (SSE4.2 on AMD64 v3; Arm's CRC32 instructions): a
-//! boot archive of a few megabytes is checked in well under a millisecond.
-//! It finds damage, not tampering: an archive's authenticity is the loader's
-//! business with the rest of the boot chain (signed boot, not yet built).
-
 use core::fmt;
 
-/// First eight bytes of every archive.
 pub const MAGIC: [u8; 8] = *b"SILRAMDK";
-/// The format version: 2 (1 had a CRC32 checksum, which no processor here
-/// computes in hardware).
 pub const VERSION: u32 = 2;
-/// Header size in bytes.
 pub const HEADER: usize = 32;
-/// Size of one table entry in bytes.
 pub const ENTRY: usize = 48;
-/// Longest entry name in bytes (the field holds 32, the last is always NUL).
 pub const NAME_MAX: usize = 31;
-/// Entry data starts at multiples of this.
 pub const ALIGN: usize = 16;
-/// Most entries an archive may have: a boot archive holds a few dozen
-/// programs, and the uniqueness check compares every pair.
 pub const MAX_ENTRIES: usize = 4096;
 
-/// Why an archive was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Malformed {
-    /// The archive is shorter than its header or table claims, or its
-    /// length differs from its length field.
     Truncated,
-    /// The magic bytes are wrong.
     BadMagic,
-    /// The version is not [`VERSION`].
     BadVersion(u32),
-    /// The checksum does not match: the archive is damaged.
     BadChecksum,
-    /// A reserved field or padding byte is not zero.
     NotZero,
-    /// More than [`MAX_ENTRIES`] entries.
     TooMany,
-    /// Entry `n`'s name is empty, too long, has bytes after its NUL, or a
-    /// character outside `A-Z a-z 0-9 . _ -`.
     BadName(usize),
-    /// Entry `n` has the name of an earlier one.
     Duplicate(usize),
-    /// Entry `n`'s offset or size is not its canonical placement.
     BadEntry(usize),
 }
 
@@ -91,25 +52,19 @@ const fn align(n: usize) -> Option<usize> {
     }
 }
 
-/// Whether `name` is a valid entry name.
 pub fn name_ok(name: &[u8]) -> bool {
     !name.is_empty() && name.len() <= NAME_MAX && name.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'.' || c == b'_' || c == b'-')
 }
 
-/// The name field of entry `i` (in a table already known to fit).
 fn name_field(archive: &[u8], i: usize) -> &[u8] {
     let e = HEADER + i * ENTRY;
     &archive[e..e + 32]
 }
 
-/// The name of entry `i`: the field up to its first NUL.
 fn name_of(field: &[u8]) -> &[u8] {
     &field[..field.iter().position(|&b| b == 0).unwrap_or(field.len())]
 }
 
-/// Validate `archive` against every rule of the format. `crc` continues a
-/// CRC32C: given the state (all ones to start) and bytes, the state after
-/// them ([`crc32c_update`], or a hardware one).
 pub fn check(archive: &[u8], crc: impl Fn(u32, &[u8]) -> u32) -> Result<(), Malformed> {
     if archive.len() < HEADER {
         return Err(Malformed::Truncated);
@@ -132,7 +87,6 @@ pub fn check(archive: &[u8], crc: impl Fn(u32, &[u8]) -> u32) -> Result<(), Malf
     if table_end > archive.len() {
         return Err(Malformed::Truncated);
     }
-    // The checksum, over the archive with its own field as zeros.
     let state = crc(crc(crc(!0, &archive[..24]), &[0; 4]), &archive[28..]);
     if !state != u32_at(archive, 24).ok_or(Malformed::Truncated)? {
         return Err(Malformed::BadChecksum);
@@ -175,9 +129,6 @@ pub fn check(archive: &[u8], crc: impl Fn(u32, &[u8]) -> u32) -> Result<(), Malf
     Ok(())
 }
 
-/// The entries of an archive [`check`] accepted, as (name, data), in order.
-/// On any other bytes: empty when the header is malformed, ending early at
-/// the first malformed entry (never a panic).
 pub fn entries(archive: &[u8]) -> impl Iterator<Item = (&str, &[u8])> {
     let ok =
         archive.get(..8) == Some(&MAGIC[..]) && u32_at(archive, 8) == Some(VERSION) && u64_at(archive, 16) == Some(archive.len() as u64);
@@ -192,14 +143,10 @@ pub fn entries(archive: &[u8]) -> impl Iterator<Item = (&str, &[u8])> {
     })
 }
 
-/// The data of the entry called `name` in an archive [`check`] accepted (in
-/// which names are unique), or `None`.
 pub fn find<'a>(archive: &'a [u8], name: &str) -> Option<&'a [u8]> {
     entries(archive).find(|(n, _)| *n == name).map(|(_, d)| d)
 }
 
-/// CRC32C (Castagnoli, reflected polynomial 0x82F63B78), eight bytes at a
-/// time with eight tables: what a processor without the instructions uses.
 const TABLES: [[u32; 256]; 8] = {
     let mut t = [[0u32; 256]; 8];
     let mut i = 0;
@@ -226,8 +173,6 @@ const TABLES: [[u32; 256]; 8] = {
     t
 };
 
-/// Continue a CRC32C from `state` over `data` (start with `!0`, finish
-/// with `!`).
 pub fn crc32c_update(mut state: u32, data: &[u8]) -> u32 {
     let (words, tail) = data.as_chunks::<8>();
     for w in words {
@@ -247,14 +192,10 @@ pub fn crc32c_update(mut state: u32, data: &[u8]) -> u32 {
     state
 }
 
-/// The CRC32C of `data`.
 pub fn crc32c(data: &[u8]) -> u32 {
     !crc32c_update(!0, data)
 }
 
-/// How many bytes the archive of `entries` (name and bytes) takes, or
-/// `None` when they make no archive: too many, a name the format does not
-/// allow (or one twice), a size past the address space.
 pub fn archive_len(entries: &[(&str, &[u8])]) -> Option<usize> {
     if entries.len() > MAX_ENTRIES {
         return None;
@@ -271,13 +212,6 @@ pub fn archive_len(entries: &[(&str, &[u8])]) -> Option<usize> {
     Some(len)
 }
 
-/// Write the archive of `entries` (name and bytes, in this order) into the
-/// start of `out`, which must be zeros for at least [`archive_len`] bytes
-/// (padding is not written), and return its length. What it writes passes
-/// [`check`]: the archive a loader or a program makes is read by the same
-/// rules as the image builder's. `None`, with nothing written, when the
-/// entries make no archive or `out` is too short. `crc` continues a CRC32C
-/// as for [`check`].
 pub fn write(entries: &[(&str, &[u8])], out: &mut [u8], crc: impl Fn(u32, &[u8]) -> u32) -> Option<usize> {
     let len = archive_len(entries)?;
     let out = out.get_mut(..len)?;
@@ -295,7 +229,6 @@ pub fn write(entries: &[(&str, &[u8])], out: &mut [u8], crc: impl Fn(u32, &[u8])
     out[8..12].copy_from_slice(&VERSION.to_le_bytes());
     out[12..16].copy_from_slice(&(entries.len() as u32).to_le_bytes());
     out[16..24].copy_from_slice(&(len as u64).to_le_bytes());
-    // The checksum, over the archive with its own field (still zeros).
     let sum = !crc(!0, out);
     out[24..28].copy_from_slice(&sum.to_le_bytes());
     Some(len)

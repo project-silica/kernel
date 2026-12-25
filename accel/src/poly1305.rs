@@ -1,23 +1,11 @@
-//! Poly1305's polynomial (RFC 8439 section 2.5) over whole blocks.
-//!
-//! A number modulo 2^130 - 5 is three limbs of 44, 44 and 42 bits between
-//! calls. One block at a time multiplies those with 64-bit multiplications;
-//! four at a time use five limbs of 26 bits in the lanes of a vector, whose
-//! products are 64 bits wide. No branch or index depends on the key or the
-//! message.
-
 use crate::arch::Doubles;
 
 pub const M44: u64 = 0xfff_ffff_ffff;
 pub const M42: u64 = 0x3ff_ffff_ffff;
 const M26: u64 = 0x3ff_ffff;
 
-/// Blocks from which the powers of `r` cost less than four lanes save.
 const WIDE_FROM: usize = 16;
 
-/// `h` = (`h` + each block and its `hibit`) * `r`, in order. `hibit` is 2^128
-/// in the top limb for a whole block, 0 for a last one padded with its own.
-/// `r` is clamped as the RFC says.
 #[inline(never)]
 pub fn blocks(h: &mut [u64; 3], r: &[u64; 3], hibit: u64, mut data: &[[u8; 16]]) {
     if hibit == 1 << 40 && data.len() >= WIDE_FROM {
@@ -40,9 +28,6 @@ fn halves(m: &[u8; 16]) -> (u64, u64) {
     (m as u64, (m >> 64) as u64)
 }
 
-/// No sum here can overflow (limbs are below 2^45 going in, the multipliers
-/// below 2^47: each product is below 2^92, three of them below 2^94), so
-/// none is checked.
 #[inline(always)]
 fn multiply(h: &[u64; 3], r: &[u64; 3]) -> [u64; 3] {
     let m = |x: u64, y: u64| u128::from(x).wrapping_mul(u128::from(y));
@@ -54,14 +39,12 @@ fn multiply(h: &[u64; 3], r: &[u64; 3]) -> [u64; 3] {
     [h0 & M44, (d1 as u64 & M44).wrapping_add(h0 >> 44), d2 as u64 & M42]
 }
 
-/// Three limbs to five.
 fn split(h: &[u64; 3]) -> [u64; 5] {
     let h1 = h[1] & M44;
     let h2 = h[2].wrapping_add(h[1] >> 44);
     [h[0] & M26, (h[0] >> 26 | h1 << 18) & M26, h1 >> 8 & M26, (h1 >> 34 | h2 << 10) & M26, h2 >> 16]
 }
 
-/// Five limbs, each below 2^28, to three.
 fn join(n: &[u64; 5]) -> [u64; 3] {
     let t0 = n[0].wrapping_add(n[1] << 26);
     let t1 = (n[2] << 8).wrapping_add(n[3] << 34).wrapping_add(t0 >> 44);
@@ -72,19 +55,15 @@ fn join(n: &[u64; 5]) -> [u64; 3] {
 
 type Lanes = [Doubles; 5];
 
-/// Four products, not carried: `a` below 2^28 a limb and `r` 2^26, so a sum
-/// is below 2^59. `s` is 5 * `r`.
 #[inline(always)]
 fn products(a: &Lanes, r: &Lanes, s: &Lanes) -> Lanes {
     let row = |i: usize| {
-        // r[i - j] for each limb a[j], and past the end 5 * r[5 + i - j].
         let by = |j: usize| if j <= i { r[i - j] } else { s[5 + i - j] };
         a[0].mul_low(by(0)).add(a[1].mul_low(by(1))).add(a[2].mul_low(by(2))).add(a[3].mul_low(by(3))).add(a[4].mul_low(by(4)))
     };
     [row(0), row(1), row(2), row(3), row(4)]
 }
 
-/// Every limb back below 2^26 and a little.
 #[inline(always)]
 fn carry(mut d: Lanes) -> Lanes {
     #[inline(always)]
@@ -95,7 +74,6 @@ fn carry(mut d: Lanes) -> Lanes {
     pass(&mut d, 0, 1);
     pass(&mut d, 3, 4);
     pass(&mut d, 1, 2);
-    // Past 2^130 it counts five times.
     let over = d[4].right::<26>();
     d[0] = d[0].add(over.add(over.left::<2>()));
     d[4] = d[4].and(Doubles::new([M26; 4]));
@@ -105,7 +83,6 @@ fn carry(mut d: Lanes) -> Lanes {
     d
 }
 
-/// Four blocks, in the lanes 0, 2, 1, 3 ([`Doubles::blocks`]).
 #[inline(always)]
 fn load(group: &[[u8; 16]; 4]) -> Lanes {
     let (lo, hi) = Doubles::blocks(group);
@@ -119,8 +96,6 @@ fn load(group: &[[u8; 16]; 4]) -> Lanes {
     ]
 }
 
-/// Whole blocks, four at a time: each lane is multiplied by r^4 a step, and
-/// at the end by the power its place is short of.
 fn wide(h: &mut [u64; 3], r: &[u64; 3], groups: &[[[u8; 16]; 4]]) {
     let Some((first, groups)) = groups.split_first() else { return };
     let r2 = multiply(r, r);
@@ -141,10 +116,8 @@ fn wide(h: &mut [u64; 3], r: &[u64; 3], groups: &[[[u8; 16]; 4]]) {
         }
     }
     let a = products(&a, &last, &last5);
-    // Each sum of four lanes is below 2^61: carried once more as one lane.
     let a = carry(a.map(|l| Doubles::new([l.get().iter().fold(0, |s, l| s.wrapping_add(*l)), 0, 0, 0])));
     *h = join(&a.map(|l| l.get()[0]));
-    // Powers of the key.
     powers = [[0; 5]; 4];
     for l in [&mut last, &mut last5, &mut r4, &mut r45] {
         *l = [Doubles::new([0; 4]); 5];
@@ -156,7 +129,6 @@ fn wide(h: &mut [u64; 3], r: &[u64; 3], groups: &[[[u8; 16]; 4]]) {
 mod tests {
     use super::*;
 
-    /// The one value of a number below 2^130 and a little.
     fn reduced(h: &[u64; 3]) -> [u64; 3] {
         let mut h = *h;
         for _ in 0..3 {
@@ -169,8 +141,6 @@ mod tests {
         if h[2] == M42 && h[1] == M44 && h[0] >= M44 - 4 { [h[0] - (M44 - 4), 0, 0] } else { h }
     }
 
-    /// Four at a time is one at a time, for every length, random blocks and
-    /// those that make every limb carry.
     #[test]
     fn wide_agrees_with_single() {
         let mut x = 0x9E37_79B9_7F4A_7C15u64;

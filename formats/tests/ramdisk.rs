@@ -4,21 +4,17 @@ mod tests {
 
     #[test]
     fn crc32c_matches_its_check_values() {
-        // RFC 3720 appendix B.4 and the standard check value.
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
         assert_eq!(crc32c(&[0u8; 32]), 0x8A91_36AA);
         assert_eq!(crc32c(&[0xFFu8; 32]), 0x62A8_AB43);
         let up: std::vec::Vec<u8> = (0..32).collect();
         assert_eq!(crc32c(&up), 0x46DD_794E);
-        // In pieces, any split, the same.
         let data: std::vec::Vec<u8> = (0..1000u32).map(|i| (i * 37 % 251) as u8).collect();
         for split in [0, 1, 7, 8, 9, 500, 999, 1000] {
             assert_eq!(!crc32c_update(crc32c_update(!0, &data[..split]), &data[split..]), crc32c(&data));
         }
     }
 
-    /// What [`write`] makes passes [`check`] and reads back as it was
-    /// given; what makes no archive is refused with nothing written.
     #[test]
     fn what_is_written_is_an_archive_of_what_was_given() {
         let big: std::vec::Vec<u8> = (0..5000u32).map(|i| (i * 7) as u8).collect();

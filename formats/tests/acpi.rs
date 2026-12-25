@@ -33,7 +33,7 @@ mod mcfg {
         t.extend(entry(0, 0, 255));
         assert_eq!(mcfg_buses(&t, 0), Some(256));
         t.extend(entry(1, 0, 15));
-        t.extend(entry(0, 0x80, 0x40)); // malformed: ignored
+        t.extend(entry(0, 0x80, 0x40));
         assert_eq!(mcfg_buses(&t, 1), Some(16));
         assert_eq!(mcfg_buses(&t, 0), Some(256));
         assert_eq!(mcfg_buses(&t[..50], 0), None, "a truncated entry is not one");
@@ -44,7 +44,6 @@ mod mcfg {
 mod tests {
     use silica_formats::acpi::*;
 
-    /// A table with a header of 36 bytes and `body` after it.
     fn table(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut t = vec![0u8; 36];
         t[..4].copy_from_slice(sig);
@@ -53,8 +52,6 @@ mod tests {
         t
     }
 
-    /// A device as firmware describes a UART: `_HID`, then a `_CRS`
-    /// buffer with a Memory32Fixed and an Extended Interrupt.
     fn uart(base: u32, gsi: u32) -> Vec<u8> {
         let mut tpl = vec![0x86, 9, 0, 1];
         tpl.extend_from_slice(&base.to_le_bytes());
@@ -104,15 +101,12 @@ mod tests {
 
     #[test]
     fn the_soft_off_sleep_type_is_read_from_its_package() {
-        // Name (_S5, Package (0x04) { 0x05, Zero, Zero, Zero }), as OVMF has it,
-        // after an unrelated _S4 declared with a word constant.
         let mut body = b"\x08_S4_\x12\x08\x04\x0B\x06\x00\x00\x00\x00".to_vec();
         body.extend_from_slice(b"\x08\\_S5_\x12\x06\x04\x0A\x05\x00\x00\x00");
         let dsdt = table(b"DSDT", &body);
         assert_eq!(sleep_type(&dsdt, b"_S5_"), Some((5, 0)));
         assert_eq!(sleep_type(&dsdt, b"_S4_"), Some((6, 0)));
         assert_eq!(sleep_type(&dsdt, b"_S3_"), None);
-        // A method computing it, or a name that is not a declaration, is not understood.
         let odd = table(b"DSDT", b"\x14\x0A_S5_\x00\xA4\x0A\x05xx\x08_S5_\x0A\x05");
         assert_eq!(sleep_type(&odd, b"_S5_"), None);
         for cut in 0..dsdt.len() {
@@ -149,7 +143,6 @@ mod tests {
                 sci: 9,
             }
         );
-        // No reset register offered: none used, whatever the address says.
         f[112..116].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(power(&f).unwrap().reset, None);
         assert_eq!(power(&f[..100]), None);
@@ -158,20 +151,15 @@ mod tests {
     #[test]
     fn pm_timer_port_prefers_legacy_and_falls_back_to_x_pm_tmr_blk() {
         let mut f = table(b"FACP", &[0; 244 - 36]);
-        // Neither legacy nor extended populated.
         assert_eq!(pm_timer_port(&f), None);
-        // X_PM_TMR_BLK in System I/O space (space_id == 1) at offset 208.
         f[208] = 1;
         f[212..220].copy_from_slice(&0x1808u64.to_le_bytes());
         assert_eq!(pm_timer_port(&f), Some(0x1808));
-        // Non-I/O GAS (System Memory = 0) is rejected.
         f[208] = 0;
         assert_eq!(pm_timer_port(&f), None);
-        // Legacy PM_TMR_BLK (offset 76) takes precedence when non-zero.
         f[76..80].copy_from_slice(&0x608u32.to_le_bytes());
         f[208] = 1;
         assert_eq!(pm_timer_port(&f), Some(0x608));
-        // Out-of-range port rejected.
         f[76..80].copy_from_slice(&0xFFFCu32.to_le_bytes());
         f[212..220].copy_from_slice(&0x1_0000u64.to_le_bytes());
         assert_eq!(pm_timer_port(&f), None);
@@ -180,8 +168,6 @@ mod tests {
 
     #[test]
     fn walks_from_the_rsdp_to_a_table() {
-        // Memory: RSDP at 0x100, XSDT at 0x200 naming FACP at 0x300 and
-        // SPCR at 0x500; the FACP names the DSDT at 0x600.
         let mut mem = vec![0u8; 0x1000];
         let mut rsdp = b"RSD PTR ".to_vec();
         rsdp.resize(36, 0);
@@ -225,7 +211,6 @@ mod tests {
 
             let mut xsdt = [0u8; 36];
             xsdt[..4].copy_from_slice(b"XSDT");
-            // Claim two 8-byte table pointers (52 bytes total).
             xsdt[4..8].copy_from_slice(&52u32.to_le_bytes());
 
             let mut read = |addr: u64, buf: &mut [u8]| -> bool {
@@ -236,7 +221,6 @@ mod tests {
                     buf.copy_from_slice(&xsdt);
                     true
                 } else if buf.len() == 8 && addr >= xsdt_addr {
-                    // Return a non-matching entry (0) so loop advances to i=1 and hits overflow.
                     buf.fill(0);
                     true
                 } else {
@@ -252,7 +236,6 @@ mod tests {
 mod iort_tests {
     use silica_formats::acpi::iort_its_device;
 
-    /// An IORT: (offset, bytes) nodes appended after the 48-byte header.
     fn iort(nodes: &[std::vec::Vec<u8>]) -> std::vec::Vec<u8> {
         let mut t = std::vec![0u8; 48];
         t[..4].copy_from_slice(b"IORT");
@@ -266,8 +249,6 @@ mod iort_tests {
         t
     }
 
-    /// A node of type `ty`, `data` bytes of its own from 16, then mappings
-    /// (input base, count less one, output base, output node, flags).
     fn node(ty: u8, data: &[u8], maps: &[(u32, u32, u32, u32, u32)]) -> std::vec::Vec<u8> {
         let maps_at = 16 + data.len();
         let len = maps_at + 20 * maps.len();
@@ -287,20 +268,17 @@ mod iort_tests {
 
     fn rc_data(segment: u32) -> std::vec::Vec<u8> {
         let mut d = std::vec![0u8; 20];
-        d[12..16].copy_from_slice(&segment.to_le_bytes()); // at 28 in the node
+        d[12..16].copy_from_slice(&segment.to_le_bytes());
         d
     }
 
     #[test]
     fn a_requester_id_is_mapped_through_the_root_complex_and_an_smmu() {
-        // ITS group at 48 (20 bytes: one ITS), SMMUv3 after it, root complex last.
         let its = node(0, &[1, 0, 0, 0], &[]);
         let its_at = 48u32;
         let smmu_at = its_at + its.len() as u32;
         let smmu = node(4, &[0; 52], &[(0x1_0000, 0xFFFF, 0x20_0000, its_at, 0)]);
         let rc_at = smmu_at + smmu.len() as u32;
-        // Segment 0: requester IDs 0 to 0xFF through the SMMU (offset by
-        // 0x1_0000), 0x100 up directly to the ITS (offset by 0x4000).
         let rc = node(2, &rc_data(0), &[(0, 0xFF, 0x1_0000, smmu_at, 0), (0x100, 0xFEFF, 0x4100, its_at, 0)]);
         let _ = rc_at;
         let t = iort(&[its, smmu, rc]);
@@ -317,9 +295,8 @@ mod iort_tests {
         let good = iort(&[its.clone(), rc.clone()]);
         assert_eq!(iort_its_device(&good, 0, 7), Some(7));
         for cut in 0..good.len() {
-            let _ = iort_its_device(&good[..cut], 0, 7); // never a panic
+            let _ = iort_its_device(&good[..cut], 0, 7);
         }
-        // A mapping pointing outside the table, and a node that loops.
         let bad = iort(&[its, node(2, &rc_data(0), &[(0, 0xFFFF, 0, 0xFFFF_FFF0, 0)])]);
         assert_eq!(iort_its_device(&bad, 0, 7), None);
         let rc_at = 48 + 20;
@@ -334,7 +311,7 @@ mod dmar_tests {
 
     fn rmrr_entry(seg: u16, base: u64, limit: u64) -> Vec<u8> {
         let mut e = vec![0u8; 24];
-        e[0..2].copy_from_slice(&1u16.to_le_bytes()); // Type 1: RMRR
+        e[0..2].copy_from_slice(&1u16.to_le_bytes());
         e[2..4].copy_from_slice(&24u16.to_le_bytes());
         e[6..8].copy_from_slice(&seg.to_le_bytes());
         e[8..16].copy_from_slice(&base.to_le_bytes());
@@ -346,17 +323,12 @@ mod dmar_tests {
     fn parses_rmrr_regions_by_segment_and_ignores_malformed() {
         let mut t = vec![0u8; 48];
         t[0..4].copy_from_slice(b"DMAR");
-        // Type 0 DRHD entry (skipped by dmar_rmrr)
         let mut drhd = vec![0u8; 16];
         drhd[2..4].copy_from_slice(&16u16.to_le_bytes());
         t.extend_from_slice(&drhd);
-        // Valid segment 0 RMRR
         t.extend_from_slice(&rmrr_entry(0, 0x7A00_0000, 0x7A0F_FFFF));
-        // Different segment (filtered out)
         t.extend_from_slice(&rmrr_entry(1, 0x8000_0000, 0x8001_FFFF));
-        // Inverted range (ignored)
         t.extend_from_slice(&rmrr_entry(0, 0x9000_0000, 0x8FFF_FFFF));
-        // Second valid segment 0 RMRR
         t.extend_from_slice(&rmrr_entry(0, 0xB000_0000, 0xB000_3FFF));
         let got: Vec<_> = dmar_rmrr(&t, 0).collect();
         assert_eq!(
@@ -388,17 +360,12 @@ mod dmar_tests {
         assert_eq!(dmar_drhd_size(0), 4096);
         assert_eq!(dmar_drhd_size(1), 8192);
         assert_eq!(dmar_drhd_size(4), 65536);
-        assert_eq!(dmar_drhd_size(0xF0), 4096); // upper nibble masked
+        assert_eq!(dmar_drhd_size(0xF0), 4096);
 
         let mut t = vec![0u8; 48];
         t[0..4].copy_from_slice(b"DMAR");
-        // RMRR for segment 0 with two Device Scopes:
-        // 1) Type 1 PCI Endpoint 00:14.0 (xHCI)
-        // 2) Type 1 PCI Endpoint via bridge 00:1c.0 -> 00.0 (multi-hop)
         let mut e = rmrr_entry(0, 0x7A00_0000, 0x7A01_FFFF);
-        // Scope 1: type=1, len=8, reserved=0, enum_id=0, start_bus=0, path=[(0x14, 0)]
         e.extend_from_slice(&[1, 8, 0, 0, 0, 0, 0x14, 0]);
-        // Scope 2: type=1, len=10, reserved=0, enum_id=0, start_bus=0, path=[(0x1c, 0), (0, 0)]
         e.extend_from_slice(&[1, 10, 0, 0, 0, 0, 0x1c, 0, 0, 0]);
         let elen = e.len() as u16;
         e[2..4].copy_from_slice(&elen.to_le_bytes());
@@ -421,8 +388,6 @@ mod dmar_tests {
                 Ok(DmarDeviceScope { kind: 1, enum_id: 0, start_bus: 0, path: p2, path_len: 2 }),
             ]
         );
-        // Truncated prefixes of valid scope_bytes yield Err(Truncated) whenever
-        // cut falls inside an entry (and never panic).
         for cut in 1..scope_bytes.len() {
             let items: Vec<_> = dmar_device_scopes(&scope_bytes[..cut]).collect();
             if cut == 8 {
@@ -438,23 +403,18 @@ mod dmar_tests {
     fn malformed_or_oversize_dmar_device_scopes_return_err() {
         use silica_formats::acpi::{DMAR_SCOPE_MAX_PATH, DmarDeviceScope, DmarScopeError, dmar_device_scopes};
 
-        // Empty byte slice yields no entries and no errors.
         assert_eq!(dmar_device_scopes(&[]).collect::<Vec<_>>(), []);
 
-        // Truncated: 1 trailing byte, len < 6, len == 0, and len past slice end.
         assert_eq!(dmar_device_scopes(&[1]).collect::<Vec<_>>(), [Err(DmarScopeError::Truncated)]);
         assert_eq!(dmar_device_scopes(&[1, 0, 0, 0, 0, 0]).collect::<Vec<_>>(), [Err(DmarScopeError::Truncated)]);
         assert_eq!(dmar_device_scopes(&[1, 5, 0, 0, 0]).collect::<Vec<_>>(), [Err(DmarScopeError::Truncated)]);
         assert_eq!(dmar_device_scopes(&[1, 10, 0, 0, 0, 0, 1, 0]).collect::<Vec<_>>(), [Err(DmarScopeError::Truncated)]);
 
-        // Odd path byte count (len == 7 -> path_bytes == 1; len == 9 -> path_bytes == 3).
         assert_eq!(dmar_device_scopes(&[1, 7, 0, 0, 0, 0, 1]).collect::<Vec<_>>(), [Err(DmarScopeError::OddPathLength)]);
         assert_eq!(dmar_device_scopes(&[1, 9, 0, 0, 0, 0, 1, 0, 2]).collect::<Vec<_>>(), [Err(DmarScopeError::OddPathLength)]);
 
-        // Zero-path scope (len == 6 -> elems == 0).
         assert_eq!(dmar_device_scopes(&[1, 6, 0, 0, 0, 0]).collect::<Vec<_>>(), [Err(DmarScopeError::EmptyPath)]);
 
-        // Exactly DMAR_SCOPE_MAX_PATH (8) hops succeeds.
         let mut exact = vec![1u8, (6 + 2 * DMAR_SCOPE_MAX_PATH) as u8, 0, 0, 0, 0];
         let mut expected_path = [(0u8, 0u8); DMAR_SCOPE_MAX_PATH];
         for (i, slot) in expected_path.iter_mut().enumerate() {
@@ -467,8 +427,6 @@ mod dmar_tests {
             [Ok(DmarDeviceScope { kind: 1, enum_id: 0, start_bus: 0, path: expected_path, path_len: DMAR_SCOPE_MAX_PATH as u8 })]
         );
 
-        // Oversize (>8 hops, e.g., 9 hops = 24 bytes) yields Err(PathTooLong),
-        // and parsing continues to any subsequent well-formed entry.
         let mut oversize = vec![1u8, (6 + 2 * (DMAR_SCOPE_MAX_PATH + 1)) as u8, 0, 0, 0, 0];
         oversize.resize(6 + 2 * (DMAR_SCOPE_MAX_PATH + 1), 0);
         oversize.extend_from_slice(&[1, 8, 0, 0, 0, 0, 0x14, 0]);
@@ -479,7 +437,6 @@ mod dmar_tests {
             [Err(DmarScopeError::PathTooLong), Ok(DmarDeviceScope { kind: 1, enum_id: 0, start_bus: 0, path: p1, path_len: 1 }),]
         );
 
-        // Out-of-range PCI device (>= 32) or function (>= 8) yields Err(InvalidPciAddress).
         assert_eq!(dmar_device_scopes(&[1, 8, 0, 0, 0, 0, 32, 0]).collect::<Vec<_>>(), [Err(DmarScopeError::InvalidPciAddress)]);
         assert_eq!(dmar_device_scopes(&[1, 8, 0, 0, 0, 0, 0, 8]).collect::<Vec<_>>(), [Err(DmarScopeError::InvalidPciAddress)]);
         assert_eq!(dmar_device_scopes(&[1, 10, 0, 0, 0, 0, 1, 0, 31, 8]).collect::<Vec<_>>(), [Err(DmarScopeError::InvalidPciAddress)]);

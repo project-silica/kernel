@@ -17,7 +17,6 @@ mod tests {
         assert_eq!(out[..], hex("46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f"));
     }
 
-    /// Output taken in pieces is the output taken at once, across blocks.
     #[test]
     fn squeezed_in_any_pieces() {
         let mut whole = [0u8; 500];
