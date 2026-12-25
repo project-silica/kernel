@@ -2,6 +2,7 @@ use crate::Features;
 
 pub const CRC32_NATIVE: bool = false;
 pub const SHA256_NATIVE: bool = false;
+pub const AES_NATIVE: bool = false;
 
 pub const fn features(_: &[u64; 4]) -> Features {
     Features::NONE
@@ -21,6 +22,16 @@ pub fn host_has(_: Features) -> bool {
 
 pub unsafe fn crc32(crc: u32, data: &[u8]) -> u32 {
     crate::crc32::portable(crc, data)
+}
+
+pub mod gcm {
+    pub unsafe fn expand(key: &[u8; 16]) -> crate::gcm::Key {
+        crate::gcm::portable::expand(key)
+    }
+
+    pub unsafe fn apply<const SEAL: bool>(key: &crate::gcm::Key, nonce: &[u8; 12], ad: &[u8], text: &mut [u8]) -> [u8; 16] {
+        crate::gcm::portable::apply::<SEAL>(key, nonce, ad, text)
+    }
 }
 
 pub unsafe fn sha256(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
