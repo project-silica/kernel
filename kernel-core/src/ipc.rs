@@ -211,9 +211,7 @@ impl<H: Hal> Kernel<H> {
             if flags & IPC_CALL != 0 {
                 self.thread(r).regs[H::SYS].set(0);
                 self.await_reply(t, r, ep, deadline);
-                if self.more_urgent(self.active_sc(t), self.active_sc(r)) {
-                    self.propagate_boost(t, r);
-                }
+                self.propagate_boost(t, r);
                 self.hand_off(r);
                 return Ok(Exit::Blocked);
             }
@@ -234,9 +232,7 @@ impl<H: Hal> Kernel<H> {
             let p = q.pend_head.get();
             if p != 0 && self.thread(p).ipc_flags.get() & IPC_PARKED == 0 {
                 let srv = self.thread(p).blocked_on.get();
-                if self.more_urgent(self.active_sc(t), self.active_sc(srv)) {
-                    self.propagate_boost(t, srv);
-                }
+                self.propagate_boost(t, srv);
             }
         }
         Ok(Exit::Blocked)
@@ -292,9 +288,7 @@ impl<H: Hal> Kernel<H> {
             self.transfer(s, t, st.ipc_badge.get(), st.ipc_flags.get() & IPC_GRANT != 0);
             if st.ipc_flags.get() & IPC_CALL != 0 {
                 self.await_reply(s, t, ep, 0);
-                if self.more_urgent(self.active_sc(s), self.active_sc(t)) {
-                    self.propagate_boost(s, t);
-                }
+                self.propagate_boost(s, t);
             } else {
                 st.ipc_flags.set(0);
                 self.wake(s, Ok(()));
@@ -662,6 +656,19 @@ impl<H: Hal> Kernel<H> {
         me.dirty.set(true);
     }
 
+    fn fast_await(&self, t: Paddr, r: Paddr, ep: Paddr) {
+        let (th, q) = (self.thread(t), self.queue(ep));
+        self.fast_hand_off(r);
+        self.q_push(&q.pend_head, &q.pend_tail, t);
+        th.via.set(ep);
+        self.thread(r).caller.set(t);
+        th.state.set(REPLY);
+        th.blocked_on.set(r);
+        if self.more_urgent(self.active_sc(t), self.active_sc(r)) {
+            self.propagate_boost(t, r);
+        }
+    }
+
     pub(crate) fn fast_call(&self, t: Paddr, a: &[u64; 6]) -> bool {
         let info = MsgInfo(a[1]);
         if info.caps() != 0 {
@@ -691,12 +698,7 @@ impl<H: Hal> Kernel<H> {
             q.kind.set(0);
         }
         self.fast_transfer(a, t, r, ep.badge);
-        self.fast_hand_off(r);
-        self.q_push(&q.pend_head, &q.pend_tail, t);
-        th.via.set(ep.obj);
-        rt.caller.set(t);
-        th.state.set(REPLY);
-        th.blocked_on.set(r);
+        self.fast_await(t, r, ep.obj);
         true
     }
 
@@ -732,12 +734,7 @@ impl<H: Hal> Kernel<H> {
         rt.regs[H::ARG[4]].set(code);
         rt.regs[H::ARG[5]].set(th.regs[H::SP].get());
         rt.regs[H::SYS].set(0);
-        self.fast_hand_off(r);
-        self.q_push(&q.pend_head, &q.pend_tail, t);
-        th.via.set(ep.obj);
-        rt.caller.set(t);
-        th.state.set(REPLY);
-        th.blocked_on.set(r);
+        self.fast_await(t, r, ep.obj);
         true
     }
 

@@ -231,6 +231,9 @@ impl<H: Hal> Kernel<H> {
                 if q.head.get() == 0 {
                     q.kind.set(0);
                 }
+                if th.state.get() == SENDING && th.ipc_flags.get() & IPC_CALL != 0 {
+                    self.boost_again(q.pend_head.get());
+                }
                 if th.ipc_flags.get() & IPC_FAULT != 0 {
                 } else if restart {
                     th.regs[H::IP].set(th.regs[H::IP].get().wrapping_sub(H::SYSCALL_LEN));
@@ -254,7 +257,7 @@ impl<H: Hal> Kernel<H> {
         }
         th.ipc_flags.set(0);
         th.blocked_on.set(0);
-        if th.eff_sc.get() != 0 {
+        if th.caller.get() == 0 && th.eff_sc.get() != 0 {
             self.unlink_eff_sc(t);
         }
         th.state.set(INACTIVE);
@@ -312,7 +315,7 @@ impl<H: Hal> Kernel<H> {
             q.kind.set(0);
         } else {
             self.thread(on).caller.set(0);
-            self.clear_boost(on);
+            self.boost_again(c);
         }
     }
 
@@ -344,6 +347,9 @@ impl<H: Hal> Kernel<H> {
                 let next = th.rq.right.get();
                 if th.via_slot.get() == slot {
                     self.q_remove(&qu.head, &qu.tail, t);
+                    if th.state.get() == SENDING && th.ipc_flags.get() & IPC_CALL != 0 {
+                        self.boost_again(qu.pend_head.get());
+                    }
                     th.ipc_flags.set(0);
                     self.wake(t, Err(Error::Gone));
                 }
