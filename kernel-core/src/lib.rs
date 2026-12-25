@@ -27,6 +27,7 @@ mod order;
 #[cfg(kani)]
 mod proofs;
 pub mod refusal;
+pub mod riscv;
 pub mod root;
 pub mod sched;
 pub mod smmu_v3;
