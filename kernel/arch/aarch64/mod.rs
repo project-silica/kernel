@@ -949,7 +949,7 @@ impl Hal for Arm {
                         self.set_timer(until_watch);
                     }
                     if me.mode.watching() {
-                        unsafe { asm!("dsb sy", "wfe", options(nomem, nostack)) }
+                        unsafe { asm!("dsb sy", "msr daifclr, #2", "wfe", "msr daifset, #2", options(nomem, nostack)) }
                     }
                 } else {
                     core::hint::spin_loop();

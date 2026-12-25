@@ -419,6 +419,7 @@ fn wave2_topology_and_mwait_cpuid_helpers() {
             (0, 0) => [0x1F, 0, 0, 0],
             (1, 0) => [0, 0, 1 << 3, 0],
             (5, 0) => [64, 64, 0x3, 0x0111_1110],
+            (6, 0) => [1 << 2, 0, 0, 0],
             (7, 0) => [0, 0, 0, 1 << 15],
             (0x1A, 0) => [0x20 << 24, 0, 0, 0],
             (0x1F, 0) => [1, 2, 1 << 8, 0],
@@ -428,6 +429,8 @@ fn wave2_topology_and_mwait_cpuid_helpers() {
     assert_eq!(smt_shift(intel_ecore), 1);
     assert_eq!(core_kind(intel_ecore), CPU_KIND_EFFICIENCY);
     assert_eq!(mwait_info(intel_ecore), Some(0x50));
+    let timer_stops = |leaf: u32, sub: u32| if leaf == 6 { [0; 4] } else { intel_ecore(leaf, sub) };
+    assert_eq!(mwait_info(timer_stops), Some(0), "a deep sleep would stop the timer that ends it");
 
     let hv = |leaf: u32, sub: u32| -> [u32; 4] {
         let mut r = intel_ecore(leaf, sub);
