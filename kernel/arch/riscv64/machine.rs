@@ -85,7 +85,12 @@ fn interrupt_controller(tree: &Tree<'_>, hart: u64) -> Option<u32> {
 
 fn context_of(plic: &Node<'_>, controller: u32) -> u32 {
     let wires = plic.prop("interrupts-extended").unwrap_or(&[]);
-    wires.chunks_exact(8).position(|w| fdt::cells(w).eq([controller, super::SUPERVISOR_EXTERNAL])).map_or(NO_CONTEXT, |i| i as u32)
+    wires
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .position(|w| fdt::cells(w).eq([controller, super::SUPERVISOR_EXTERNAL]))
+        .map_or(NO_CONTEXT, |i| i as u32)
 }
 
 impl Machine {

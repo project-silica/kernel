@@ -4,9 +4,12 @@ use kernel_core::ExitStatus;
 use kernel_core::boot::{Cmdline, PHYS_MAP_BASE};
 
 static LISTENS: AtomicBool = AtomicBool::new(false);
+pub static SECONDARY: AtomicBool = AtomicBool::new(false);
+pub static ALL_ONLINE: AtomicBool = AtomicBool::new(false);
 
 pub fn words(cmdline: Cmdline<'_>) {
     LISTENS.store(cmdline.get("exit") == Some(b"semihosting"), Ordering::Relaxed);
+    SECONDARY.store(cmdline.get("panic") == Some(b"secondary"), Ordering::Release);
 }
 
 pub fn listens() -> bool {

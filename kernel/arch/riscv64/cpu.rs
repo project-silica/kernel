@@ -5,7 +5,6 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use kernel_core::lock::Presence;
 use kernel_core::smp::MAX_CPUS;
 
-pub const REG_RA: usize = 1;
 pub const REG_SP: usize = 2;
 pub const REG_TP: usize = 4;
 pub const REG_FP: usize = 8;

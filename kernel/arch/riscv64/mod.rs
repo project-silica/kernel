@@ -6,6 +6,7 @@ mod machine;
 mod paging;
 mod plic;
 mod sbi;
+mod smp;
 
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
@@ -513,7 +514,11 @@ extern "C" fn kmain(hart: u64, tree: u64, started: u64, image: u64) -> ! {
     h.kernel_root.set(root);
     h.measure_asids();
     h.disarm();
-    k.set_cpu_count(1);
+    let slots = match cmdline.get("cpus") {
+        Some(b"1") => 1,
+        _ => smp::prepare(machine.harts(), table),
+    };
+    k.set_cpu_count(slots);
     k.enter();
 
     let regions = table.as_slice();
@@ -533,17 +538,22 @@ extern "C" fn kmain(hart: u64, tree: u64, started: u64, image: u64) -> ! {
     let entropy_sources = if machine.seed.is_some() { silica_abi::root::ENTROPY_FIRMWARE } else { 0 };
     match kernel_core::boot::entropy_verdict(entropy_sources, cmdline.get("entropy")) {
         Err(why) => refuse(format_args!("{}", why.trim_start_matches("ERROR: kernel: "))),
-        Ok(warning) => {
-            for line in warning {
-                let _ = write!(Out, "{line}\r\n");
-            }
+        Ok(Some(warning)) => {
+            let _ = write!(Out, "{warning}\r\n");
         }
+        Ok(None) => {}
     }
     let _ = write!(
         Out,
         "WARNING: kernel: RISC-V has no standard barrier against branch-target injection: isolated address spaces are not protected from it\r\n"
     );
-    let cpus = 1;
+    let launch_start = h.now();
+    let cpus = if slots > 1 { smp::launch(slots, freq) } else { 1 };
+    k.set_cpu_count(cpus);
+    let user = (1..cpus).map(|i| smp::wait_online(i, freq).hart.isa).fold(boot.hart.isa, Isa::and).user;
+    let _ = write!(Out, "kernel: boot: {cpus} processors started in {} us\r\n", h.now().saturating_sub(launch_start) / 1000);
+    #[cfg(feature = "harness")]
+    harness::ALL_ONLINE.store(true, Ordering::Release);
     let spec = RootSpec {
         regions,
         elf: image,
@@ -559,13 +569,13 @@ extern "C" fn kmain(hart: u64, tree: u64, started: u64, image: u64) -> ! {
         entropy: machine.seed.unwrap_or([0; 32]),
         entropy_sources,
         cmdline: cmdline.0,
-        cpus,
+        cpus: cpus as u64,
         cpu_llc: &[],
         cpu_smt_sibling: &[],
         cpu_numa: &[],
         cpu_kind: &[],
         numa_ranges: &[],
-        cpu_features: [0; 4],
+        cpu_features: user,
         last_panic,
     };
     if let Err(e) = k.boot_root(&spec) {

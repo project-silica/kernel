@@ -1,0 +1,32 @@
+syscall
+fault_page
+fault_instruction
+fault_privileged
+fault_kernel_memory
+fault_stack
+fault_resume
+w_xor_x
+map_rollback
+ipc
+timer
+preempt
+fpu
+untyped
+caps
+irq
+irq_follow smp=2
+inspect
+ipc_caps
+ipc_parked
+smp_run smp=8
+smp_ipc smp=2
+smp_shootdown smp=2
+smp_stress smp=8 progress
+smp_revoke smp=8 progress
+smp_clear smp=2
+smp_timeouts smp=8 progress
+entropy
+sched quiet
+console
+isolated
+features

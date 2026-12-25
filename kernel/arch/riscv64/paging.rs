@@ -24,16 +24,10 @@ impl Table {
     pub const fn new() -> Table {
         Table(UnsafeCell::new([0; 512]))
     }
-    fn set(&self, i: usize, entry: u64) {
-        unsafe { (*self.0.get())[i] = entry }
-    }
-    fn phys(&self) -> u64 {
-        kernel_phys(self.0.get() as u64)
-    }
 }
 
-static DEVICE_HIGH: Table = Table::new();
-static DEVICE_BLOCKS: Table = Table::new();
+static DEVICE_HIGH: AtomicU64 = AtomicU64::new(0);
+static DEVICE_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static DEVICE_USED: AtomicU64 = AtomicU64::new(0);
 
 unsafe extern "C" {
@@ -117,7 +111,7 @@ pub fn held(r: &Region) -> bool {
 }
 
 pub fn build(regions: &mut RegionTable) -> u64 {
-    let count = 8 + 5 * regions.as_slice().len() as u64;
+    let count = 10 + 5 * regions.as_slice().len() as u64;
     let Some(at) = regions.carve(count * PAGE, PAGE, 0, EARLY_MAX) else { panic!("no memory for the kernel's page tables") };
     unsafe { core::ptr::write_bytes((PHYS_MAP_BASE + at) as *mut u8, 0, (count * PAGE) as usize) }
     let mut b = Builder { root: at, next: at + PAGE, end: at + count * PAGE };
@@ -133,10 +127,20 @@ pub fn build(regions: &mut RegionTable) -> u64 {
             }
         }
     }
-    DEVICE_HIGH.set(0, table(DEVICE_BLOCKS.phys()));
-    unsafe { entry(at, DEVICE_BASE >> 39 & 511).write(table(DEVICE_HIGH.phys())) }
+    let (high, blocks) = (b.page(), b.page());
+    unsafe {
+        entry(at, DEVICE_BASE >> 39 & 511).write(table(high));
+        entry(high, 0).write(table(blocks));
+    }
+    DEVICE_HIGH.store(high, Ordering::Relaxed);
+    DEVICE_BLOCKS.store(blocks, Ordering::Relaxed);
     unsafe { asm!("sfence.vma", "csrw satp, {}", "sfence.vma", in(reg) SV48 | at >> 12, options(nostack)) }
     at
+}
+
+pub fn stacks(blocks: u64) {
+    unsafe { entry(DEVICE_HIGH.load(Ordering::Relaxed), 1).write(table(blocks)) }
+    super::hal::flush_all();
 }
 
 pub fn device(phys: u64, len: u64) -> Option<u64> {
@@ -148,7 +152,7 @@ pub fn device(phys: u64, len: u64) -> Option<u64> {
     }
     DEVICE_USED.store(used + blocks, Ordering::Relaxed);
     for b in 0..blocks {
-        DEVICE_BLOCKS.set((used + b) as usize, leaf(first + b * BLOCK, WRITE | super::io_bits()));
+        unsafe { entry(DEVICE_BLOCKS.load(Ordering::Relaxed), used + b).write(leaf(first + b * BLOCK, WRITE | super::io_bits())) }
     }
     unsafe { asm!("sfence.vma", options(nostack)) }
     Some(DEVICE_BASE + used * BLOCK + (phys - first))
