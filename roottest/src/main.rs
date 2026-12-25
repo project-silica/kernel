@@ -1960,7 +1960,7 @@ fn bench_pairs(pairs: usize, cross: bool) -> u64 {
     (total as u128 * 1_000_000_000 / took as u128) as u64
 }
 
-/// The flood's state: 0 waiting, 1 running, 2 stopping.
+/// The flood's state: 0 paused, 1 running, 2 stopping.
 #[cfg(target_arch = "x86_64")]
 static FLOOD: AtomicU64 = AtomicU64::new(0);
 /// Keep each worker's progress on its own cache line. A worker may
@@ -1998,9 +1998,6 @@ extern "C" fn flood_thread(arg: u64) -> ! {
     let (src, dst, frame, moved) = (Cap(base - 1), base, Cap(base + 1), base + 2);
     let worker = &FLOODERS[i];
     let at = worker.at.load(SeqCst) as usize;
-    while FLOOD.load(SeqCst) == 0 {
-        core::hint::spin_loop();
-    }
     let mut n = 0u64;
     let mut record = |ok: bool| {
         if !ok {
@@ -2010,7 +2007,15 @@ extern "C" fn flood_thread(arg: u64) -> ! {
         n += 1;
         worker.completed.store(n, core::sync::atomic::Ordering::Release);
     };
-    while FLOOD.load(SeqCst) == 1 {
+    loop {
+        match FLOOD.load(SeqCst) {
+            0 => {
+                sleep_ms(1);
+                continue;
+            }
+            1 => {}
+            _ => finish(arg),
+        }
         record(cap_derive(SPACE, dst, src, Rights::WRITE, 0).is_ok());
         record(cap_move(SPACE, moved, Cap(dst)).is_ok());
         // SAFETY: a copy this thread just made, used by nothing.
@@ -2020,7 +2025,6 @@ extern "C" fn flood_thread(arg: u64) -> ! {
         // SAFETY: this thread's own frame, which nothing reads.
         record(unsafe { unmap(frame) }.is_ok());
     }
-    finish(arg)
 }
 
 /// A client that times each round trip.
@@ -2051,11 +2055,28 @@ extern "C" fn lat_client(arg: u64) -> ! {
     finish(arg)
 }
 
-/// Round trips a second, the slowest (ns) and how many took over 50 us,
-/// of a pair with its client on `client` and its server on `server`, over
-/// 300 ms.
+/// What a pair did in the time it was measured: round trips and the
+/// nanoseconds they took, the slowest one, and how many took over 50 us.
 #[cfg(target_arch = "x86_64")]
-fn timed_pair(client: usize, server: usize) -> core::result::Result<(u64, u64, u64), &'static str> {
+#[derive(Default)]
+struct Timed {
+    trips: u64,
+    took: u64,
+    worst: u64,
+    slow: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Timed {
+    fn rate(&self) -> u64 {
+        (self.trips as u128 * 1_000_000_000 / self.took.max(1) as u128) as u64
+    }
+}
+
+/// Measure a pair with its client on `client` and its server on `server`
+/// for `ms`, into `sum`.
+#[cfg(target_arch = "x86_64")]
+fn timed_pair(client: usize, server: usize, ms: u64, sum: &mut Timed) -> T {
     LAT_GO.store(0, SeqCst);
     LAT_COUNT[0].store(u64::MAX, SeqCst);
     let ep = new(ObjectType::Endpoint, 0);
@@ -2064,7 +2085,7 @@ fn timed_pair(client: usize, server: usize) -> core::result::Result<(u64, u64, u
     sleep_ms(20);
     let start = CLOCK.now();
     LAT_GO.store(1, SeqCst);
-    sleep_ms(300);
+    sleep_ms(ms);
     LAT_GO.store(2, SeqCst);
     let took = CLOCK.now() - start;
     for _ in 0..1000 {
@@ -2081,7 +2102,11 @@ fn timed_pair(client: usize, server: usize) -> core::result::Result<(u64, u64, u
     if n == u64::MAX || n == 0 || took == 0 {
         return Err("the timed client did not report a complete set of valid replies");
     }
-    Ok(((n as u128 * 1_000_000_000 / took as u128) as u64, LAT_WORST[0].load(SeqCst), LAT_SLOW[0].load(SeqCst)))
+    sum.trips += n;
+    sum.took += took;
+    sum.worst = sum.worst.max(LAT_WORST[0].load(SeqCst));
+    sum.slow += LAT_SLOW[0].load(SeqCst);
+    Ok(())
 }
 
 /// A hostile program on processors of its own floods the kernel with what
@@ -2091,14 +2116,16 @@ fn timed_pair(client: usize, server: usize) -> core::result::Result<(u64, u64, u
 /// "capability operations, Unmap, Inspect and IrqAck take every processor's
 /// lock".) On two processors the pair shares processor 0 and the flood has
 /// processor 1; on eight the pair spans processors 1 and 2 and the flood
-/// has the other five. Judges a time: quiet.
+/// has the other five. Judges a time: quiet, and in six turns of each kind,
+/// so that a host whose speed changes meanwhile changes both.
 #[cfg(target_arch = "x86_64")]
 fn t_smp_global_flood() -> T {
     need_cpus(2)?;
     let cpus = CPUS.load(SeqCst) as usize;
     let (client, server, flooders): (usize, usize, &[usize]) = if cpus >= 8 { (1, 2, &[3, 4, 5, 6, 7]) } else { (0, 0, &[1]) };
-    let (rate0, worst0, slow0) = timed_pair(client, server)?;
     FLOOD.store(0, SeqCst);
+    // The flooders share what a first sleep makes.
+    sleep_ms(1);
     let mut threads = [Cap::NONE; 8];
     for (i, &cpu) in flooders.iter().enumerate() {
         FLOODERS[i].completed.store(0, SeqCst);
@@ -2111,11 +2138,18 @@ fn t_smp_global_flood() -> T {
         FLOODERS[i].at.store(region(4096) as u64, SeqCst);
         threads[i] = spawn_on(cpu, flood_thread, i as u64 | dst << 8, Cap::NONE).0;
     }
-    sleep_ms(20);
-    let start = CLOCK.now();
-    FLOOD.store(1, SeqCst);
-    let loaded = timed_pair(client, server);
-    let took = CLOCK.now() - start;
+    let (mut alone, mut beside, mut flooded, mut done) = (Timed::default(), Timed::default(), 0, Ok(()));
+    for _ in 0..6 {
+        let start = CLOCK.now();
+        FLOOD.store(1, SeqCst);
+        done = timed_pair(client, server, 50, &mut beside);
+        FLOOD.store(0, SeqCst);
+        flooded += CLOCK.now() - start;
+        done = done.and_then(|()| timed_pair(client, server, 50, &mut alone));
+        if done.is_err() {
+            break;
+        }
+    }
     FLOOD.store(2, SeqCst);
     let counts = FLOODERS.each_ref().map(|w| w.completed.load(SeqCst));
     let counts = &counts[..flooders.len()];
@@ -2124,7 +2158,8 @@ fn t_smp_global_flood() -> T {
         // SAFETY: the test's own threads, finished or blocked.
         let _ = unsafe { cap_delete(*t) };
     }
-    let (rate1, worst1, slow1) = loaded?;
+    done?;
+    let (rate0, rate1) = (alone.rate(), beside.rate());
     if counts.contains(&u64::MAX) {
         return Err("a flooding thread failed a kernel operation");
     }
@@ -2132,19 +2167,22 @@ fn t_smp_global_flood() -> T {
     let active = counts.iter().filter(|&&n| n != 0).count();
     println!("smp_global_flood operations by worker: {counts:?}");
     println!(
-        "smp_global_flood: {cpus} processors: alone {rate0} round trips/s, slowest {} us, {slow0} over 50 us; beside {} flooding threads ({} lock-taking operations/s): {rate1}/s ({}%), slowest {} us, {slow1} over 50 us",
-        worst0 / 1000,
+        "smp_global_flood: {cpus} processors: alone {rate0} round trips/s, slowest {} us, {} over 50 us; beside {} flooding threads ({} lock-taking operations/s): {rate1}/s ({}%), slowest {} us, {} over 50 us",
+        alone.worst / 1000,
+        alone.slow,
         active,
-        ops as u128 * 1_000_000_000 / took as u128,
+        ops as u128 * 1_000_000_000 / flooded as u128,
         rate1 * 100 / rate0.max(1),
-        worst1 / 1000
+        beside.worst / 1000,
+        beside.slow
     );
     if active != flooders.len() {
         return Err("a flooding thread made no operation");
     }
     // Each processor may hold every lock a tenth of the machine's time
-    // divided among the processors, after a burst of 5 ms (`GLOBAL_SHARE`):
-    // over these 300 ms five flooders get at most 44 ms of it, one 20 ms.
+    // divided among the processors, after a burst of 5 ms (`GLOBAL_SHARE`),
+    // which is spent in the 20 ms before each turn is measured: of these
+    // 300 ms five flooders get at most 19 ms, one 15 ms.
     // Before that bound the pair kept 27% (eight processors) and 37% (two).
     if rate1 * 100 < rate0 * 70 {
         return Err("a program flooding the kernel with what takes every lock took more than 30% of other processors' round trips");
