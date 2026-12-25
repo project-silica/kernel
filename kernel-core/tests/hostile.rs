@@ -2417,9 +2417,11 @@ fn a_flood_of_calls_that_wait_for_every_processor_is_held_back() {
     m.ok(S::ThreadControl, [FREE + 1, 2, FREE, 0, 0, 0]);
     m.retype(ut, T::Endpoint, 0, FREE + 2, 1);
     let globals = m.k.global_entries();
-    // Time passes as slowly as such a call takes at the least.
+    // Time passes as slowly as such a call takes at the least. That is some
+    // 12,000 calls until the share is spent; Miri, hours of them, sees the
+    // first few, which are the same call.
     let mut calls = 0;
-    while m.k.thread_view(flood).state != THROTTLED {
+    while m.k.thread_view(flood).state != THROTTLED && !(cfg!(miri) && calls == 50) {
         let call = if m.cap(FREE + 3).is_none() {
             (S::CapCopy, [SLOT_CAPSPACE, FREE + 3, FREE + 2, 15, 0, 0])
         } else {

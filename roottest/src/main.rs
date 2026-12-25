@@ -1458,19 +1458,24 @@ fn t_smp_clear() -> T {
     need_cpus(2)?;
     let _ut = new(ObjectType::Untyped, CLEAR_BITS);
     let (cleared, moved) = (slot(), [slot(), slot()]);
-    let ep = new(ObjectType::Endpoint, 0);
-    cap_derive(SPACE, moved[0], ep, Rights::ALL, 0).map_err(|_| "copy")?;
+    // (Moving a scheduling context's capability takes every lock.)
+    let sc = new(ObjectType::SchedContext, 0);
+    cap_derive(SPACE, moved[0], sc, Rights::ALL, 0).map_err(|_| "copy")?;
     CLEARED.store(0, SeqCst);
     let (t, _) = spawn_on(1, clear_thread, cleared, Cap::NONE);
     wait_for(&CLEARED, 1)?;
-    let mut calls = 0u64;
+    let (mut calls, mut late) = (0u64, 0u64);
     let from = CLEARED.load(SeqCst);
+    let mut before = from;
     // Few enough that the time they take is within what the context has in
     // hand (`GLOBAL_BURST_NS`).
     while calls < 64 && CLEARED.load(SeqCst) != u64::MAX {
         let (s, d) = (moved[(calls % 2) as usize], moved[(calls % 2 ^ 1) as usize]);
         cap_move(SPACE, d, Cap(s)).map_err(|_| "move")?;
         calls += 1;
+        let now = CLEARED.load(SeqCst);
+        late += u64::from(now != before);
+        before = now;
     }
     let blocks = CLEARED.load(SeqCst);
     // SAFETY: the test's own thread, which holds nothing.
@@ -1478,9 +1483,15 @@ fn t_smp_clear() -> T {
     if blocks == u64::MAX {
         return Err("the clearing thread's calls failed");
     }
-    println!("smp_clear: {calls} calls that take every lock while {} blocks of {} MiB were cleared", blocks - from, 1 << (CLEAR_BITS - 20));
-    // A block is 128 stops: a call waits for one of them, or two.
-    if blocks - from > 8 { Err("a call waited until a whole block was clear") } else { Ok(()) }
+    println!(
+        "smp_clear: {calls} calls that take every lock while {} blocks of {} MiB were cleared, {late} of them until one was",
+        blocks - from,
+        1 << (CLEAR_BITS - 20)
+    );
+    // A block is 128 stops and a call waits for one of them, or two: few see
+    // the end of a block. How many blocks one of them sees is no measure: a
+    // host that runs something else in this processor's place adds to it.
+    if late > 8 { Err("a call waited until a whole block was clear") } else { Ok(()) }
 }
 
 static TIMEOUT_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
