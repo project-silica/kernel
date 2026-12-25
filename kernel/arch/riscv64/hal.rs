@@ -1,6 +1,6 @@
 use super::cpu::{self, Pending, PerCpu, percpu};
 use super::paging::{self, PPN, SV48, leaf, table, target};
-use super::{CONSOLE_DUE, console_drain, counter, plic, read_satp, sbi};
+use super::{CONSOLE_DUE, aia, console_drain, counter, plic, read_satp, sbi};
 use core::arch::asm;
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -490,21 +490,31 @@ impl Hal for Riscv {
     }
 
     fn irq_route(&self, line: usize, cpu: usize, level: bool, active_low: bool) -> bool {
-        !active_low && cpu::percpu_of(cpu).is_some_and(|c| plic::route(line, c.hart.context, level))
+        let Some(to) = cpu::percpu_of(cpu) else { return false };
+        if aia::ready() { aia::route(line, &to.hart, level, active_low) } else { !active_low && plic::route(line, to.hart.context, level) }
     }
 
     fn irq_mask(&self, line: usize, masked: bool) {
-        plic::mask(line, masked);
+        if aia::ready() { aia::mask(line, masked) } else { plic::mask(line, masked) }
     }
 
     fn irq_hold(&self, line: usize, held: bool) {
-        if held || !plic::is_level(line) {
-            plic::mask(line, held);
+        if held || !(aia::is_level(line) || plic::is_level(line)) {
+            self.irq_mask(line, held);
         }
     }
 
     fn irq_move(&self, line: usize, cpu: usize) -> bool {
-        cpu::percpu_of(cpu).is_some_and(|c| plic::retarget(line, c.hart.context))
+        let Some(to) = cpu::percpu_of(cpu) else { return false };
+        if aia::ready() { aia::retarget(line, &to.hart) } else { plic::retarget(line, to.hart.context) }
+    }
+
+    fn msi_first(&self) -> usize {
+        if aia::ready() { aia::FIRST_LINE } else { usize::MAX }
+    }
+
+    fn msi_route(&self, line: usize, cpu: usize, _source: u64) -> Option<(u64, u64)> {
+        aia::message(line, &cpu::percpu_of(cpu)?.hart)
     }
 
     fn port_io(&self, _port: u16, _width: u8, _write: bool, _value: u32) -> u32 {

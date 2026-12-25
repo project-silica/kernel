@@ -165,6 +165,7 @@ extern "C" fn ap_main(slot: usize) -> ! {
     super::hal::flush_all();
     k.hal.disarm();
     super::plic::init_processor(p.hart.context);
+    super::aia::init_processor();
     p.online.store(true, Ordering::Release);
     #[cfg(feature = "harness")]
     if index == 1 && super::harness::SECONDARY.load(Ordering::Acquire) {

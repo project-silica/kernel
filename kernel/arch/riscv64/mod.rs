@@ -1,3 +1,4 @@
+mod aia;
 mod cpu;
 mod hal;
 #[cfg(feature = "harness")]
@@ -312,7 +313,7 @@ fn irq(locked: bool) {
         }
         if pending.external() {
             let context = percpu().hart.context;
-            while let Some(line) = plic::take(context) {
+            while let Some(line) = if aia::ready() { aia::take() } else { plic::take(context) } {
                 if locked {
                     k.irq(line);
                 } else {
@@ -355,8 +356,12 @@ fn install_boot_cpu(hart: Hart) -> &'static PerCpu {
 }
 
 fn start_interrupts(machine: &Machine) {
+    if machine.messages.is_some() {
+        aia::init(machine, machine.wires.and_then(|wires| paging::device(wires.base, wires.len)));
+        return;
+    }
     let Some(plic) = &machine.plic else {
-        let _ = write!(Out, "kernel: the firmware describes no PLIC: devices have no interrupts\r\n");
+        let _ = write!(Out, "kernel: the firmware describes no interrupt controller this kernel knows: devices have no interrupts\r\n");
         return;
     };
     let Some(registers) = paging::device(plic.base, plic.len) else {
@@ -446,6 +451,7 @@ extern "C" fn kmain(info: u64, hart: u64) -> ! {
     }
     start_interrupts(machine);
     plic::init_processor(boot.hart.context);
+    aia::init_processor();
     boot.online.store(true, Ordering::Release);
 
     let k = kernel();

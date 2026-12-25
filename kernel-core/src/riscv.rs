@@ -109,10 +109,11 @@ pub struct Isa {
     pub user: [u64; 4],
     pub sstc: bool,
     pub svpbmt: bool,
+    pub ssaia: bool,
 }
 
 impl Isa {
-    pub const NONE: Isa = Isa { user: [0; 4], sstc: false, svpbmt: false };
+    pub const NONE: Isa = Isa { user: [0; 4], sstc: false, svpbmt: false, ssaia: false };
 
     fn add(&mut self, name: &[u8]) {
         match name {
@@ -123,6 +124,7 @@ impl Isa {
             }
             b"sstc" => self.sstc = true,
             b"svpbmt" => self.svpbmt = true,
+            b"ssaia" => self.ssaia = true,
             _ => {
                 if let Some((word, bit)) = bit(name) {
                     self.user[word] |= 1 << bit;
@@ -165,6 +167,7 @@ impl Isa {
             user: core::array::from_fn(|i| self.user[i] & other.user[i]),
             sstc: self.sstc && other.sstc,
             svpbmt: self.svpbmt && other.svpbmt,
+            ssaia: self.ssaia && other.ssaia,
         }
     }
 }

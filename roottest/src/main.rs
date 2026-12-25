@@ -868,13 +868,15 @@ fn t_features() -> T {
 
 #[cfg(target_arch = "riscv64")]
 fn t_irq_mmio() -> T {
+    let lines = unsafe { (*(INFO.load(SeqCst) as *const RootInfo)).msi_first };
+    println!("irq: messages from line {lines} of {}", IRQ_LINES);
     const LINES: Cap = Cap(SLOT_IRQS);
     const LINE: u32 = Alarm::LINE;
     let clock = Alarm::new()?;
     let n = new(ObjectType::Notification, 0);
     let badged = slot();
     cap_derive(SPACE, badged, n, Rights::ALL, 0x40).map_err(|_| "derive")?;
-    if irq_bind(LINES, 96, Cap(badged), IRQ_LEVEL) != Err(Error::Unsupported)
+    if irq_bind(LINES, 127, Cap(badged), IRQ_LEVEL) != Err(Error::Unsupported)
         || irq_bind(LINES, 0, Cap(badged), IRQ_LEVEL) != Err(Error::Unsupported)
     {
         return Err("an interrupt line the controller does not have was bound");
