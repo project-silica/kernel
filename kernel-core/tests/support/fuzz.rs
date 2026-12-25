@@ -207,7 +207,7 @@ pub fn run(data: &[u8]) {
             assert_eq!(m.k.view(v.notice_of).expect("a notice watches an empty slot").watched_by, s, "slot {i}: what its notice watches");
         }
     }
-    let r = m.sys(S::CapRevoke, [ut, 0, 0, 0, 0, 0]);
+    let r = m.finish(S::CapRevoke, [ut, 0, 0, 0, 0, 0]);
     assert_eq!(r.status, 0, "the root task cannot revoke its Untyped");
     let (lo, hi) = (d.base, d.base + (1u64 << d.bits));
     for i in 1..4096 {
@@ -229,7 +229,8 @@ pub fn run(data: &[u8]) {
     let v = m.k.view(ut_addr).unwrap();
     assert_eq!((v.watermark.0, v.next == 0 || m.k.view(v.next).unwrap().depth == 0), (0, true), "the revoked Untyped is not empty");
     let free = (1..4096).find(|&i| m.cap(i).is_none()).expect("a free slot");
-    m.retype(ut, T::Frame, d.bits as u64, free, 1);
+    let r = m.finish(S::Retype, [ut, T::Frame as u64, d.bits as u64, SLOT_CAPSPACE, free, 1]);
+    assert_eq!(r.status, 0, "the revoked Untyped cannot be used again");
     assert!(m.k.can_run());
     m.on(1 - home);
     assert_eq!(m.k.current(), 0, "a thread from the revoked Untyped still runs on the other processor");

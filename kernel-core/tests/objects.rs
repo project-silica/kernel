@@ -1634,6 +1634,11 @@ fn a_revoked_ipc_buffer_is_not_written_by_its_thread() {
     support::fuzz::run(include_bytes!("../fuzz/corpus/syscalls/buffer-written-after-its-frame-was-revoked"));
 }
 
+#[test]
+fn a_revoke_held_back_for_its_share_is_finished_later() {
+    support::fuzz::run(include_bytes!("../fuzz/corpus/syscalls/revoke-held-back-for-its-share"));
+}
+
 #[cfg(not(miri))]
 #[test]
 fn runqueue_tree_stays_ordered_on_fuzz_reproducer() {
