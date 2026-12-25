@@ -1428,6 +1428,10 @@ fn foreign_thread(code: &[u8], arg: u64) -> Cap {
 static STAGING: AtomicU64 = AtomicU64::new(0);
 
 fn foreign_thread_on(cpu: usize, code: &[u8], arg: u64) -> Cap {
+    foreign_thread_in(cpu, code, arg).0
+}
+
+fn foreign_thread_in(cpu: usize, code: &[u8], arg: u64) -> (Cap, Cap) {
     let aspace = new(ObjectType::AddressSpace, 16);
     let frame = new(ObjectType::Frame, 12);
     let at = match STAGING.load(SeqCst) {
@@ -1450,7 +1454,7 @@ fn foreign_thread_on(cpu: usize, code: &[u8], arg: u64) -> Cap {
     unsafe { thread_start(t, 0x10_0000, 0, arg, false) }.expect("start");
     thread_bind(t, time_on(cpu)).expect("time on its processor");
     thread_resume(t).expect("resume");
-    t
+    (t, aspace)
 }
 
 fn bench_null_syscall() {
@@ -2145,6 +2149,62 @@ fn t_isolated() -> T {
     Ok(())
 }
 type Test = (&'static str, fn() -> T);
+
+fn t_grown_space_forgotten() -> T {
+    for round in 0..20 {
+        let endpoint = new(ObjectType::Endpoint, 0);
+        let (server, space) = foreign_thread_in(0, stub(&raw const stub_echo, &raw const stub_echo_end), endpoint.0);
+        let (pool, chunk) = (new(ObjectType::Untyped, 14), slot());
+        retype(pool, ObjectType::Frame, 13, SPACE, chunk, 1).map_err(|_| "a chunk")?;
+        grow(space, Cap(chunk)).map_err(|_| "grow")?;
+        let asked = |words| call_within(endpoint, MsgInfo::new(1, 4), words, 5_000_000);
+        asked([1, 2, 3, 4]).map_err(|_| "the server did not answer")?;
+        unsafe { cap_revoke(pool) }.map_err(|_| "revoke the chunk")?;
+        let answered = asked([5, 6, 7, 8]).is_ok();
+        unsafe { cap_delete(server) }.map_err(|_| "delete")?;
+        if answered {
+            println!("grown_space_forgotten: round {round}");
+            return Err("a thread ran on translations its address space no longer has");
+        }
+    }
+    Ok(())
+}
+
+extern "C" fn holds_a_secret(round: u64) -> ! {
+    loop {
+        SHARED[1].fetch_add(1, SeqCst);
+        let _ = hold_in_vector_registers(0x5EC2_E700_0000_0000 | round, 20_000);
+    }
+}
+
+extern "C" fn finds_a_secret(_: u64) -> ! {
+    loop {
+        let found = hold_in_vector_registers(0x1111, 20_000).into_iter().find(|v| *v != 0x1111);
+        if let Some(found) = found {
+            let _ = SHARED[2].compare_exchange(0, found, SeqCst, SeqCst);
+        }
+    }
+}
+
+fn t_fpu_of_the_deleted() -> T {
+    need_cpus(2)?;
+    let _ = spawn_on(1, finds_a_secret, 0, Cap::NONE);
+    for round in 0..12 {
+        SHARED[1].store(0, SeqCst);
+        let (t, _) = spawn_on(1, holds_a_secret, round, Cap::NONE);
+        while SHARED[1].load(SeqCst) < 1 + round % 3 {
+            core::hint::spin_loop();
+        }
+        unsafe { cap_delete(t) }.map_err(|_| "delete")?;
+        sleep_ms(20);
+        let found = SHARED[2].load(SeqCst);
+        if found != 0 {
+            println!("fpu_of_the_deleted: round {round}: the next thread's registers became {found:#x}");
+            return Err("a thread had the registers of one that was deleted");
+        }
+    }
+    Ok(())
+}
 const TESTS: &[Test] = &[
     ("entropy", t_entropy),
     ("sched", t_sched),
@@ -2179,6 +2239,8 @@ const TESTS: &[Test] = &[
     ("smp_ipc", t_smp_ipc),
     ("smp_shootdown", t_smp_shootdown),
     ("smp_stress", t_smp_stress),
+    ("grown_space_forgotten", t_grown_space_forgotten),
+    ("fpu_of_the_deleted", t_fpu_of_the_deleted),
     ("smp_revoke", t_smp_revoke),
     ("smp_clear", t_smp_clear),
     ("smp_timeouts", t_smp_timeouts),
