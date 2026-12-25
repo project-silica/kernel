@@ -350,6 +350,10 @@ pub fn mwait_info(cpuid: impl Fn(u32, u32) -> Leaf) -> Option<u32> {
     if (f5[2] & 0x3) != 0x3 {
         return None;
     }
+    let timer_always_runs = max >= 6 && cpuid(6, 0)[0] & (1 << 2) != 0;
+    if !timer_always_runs {
+        return Some(0);
+    }
     let edx = f5[3];
     let mut deep_hint = 0u32;
     for c in 1u32..=7 {
