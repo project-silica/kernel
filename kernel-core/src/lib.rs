@@ -1,5 +1,5 @@
 //! Arch-free kernel logic. Everything here builds for the host so it can be
-//! tested without an emulator (`spec/ARCHITECTURE.md` section 12).
+//! tested without an emulator (`spec/SPEC.md` section 6.2).
 //!
 //! `unsafe` is confined to [`mem`], which turns physical addresses into
 //! object references (`spec/UNSAFE_MODULES.md`).
@@ -20,6 +20,7 @@ pub mod crash;
 /// The image format readers (their own crate, shared with the loader and userspace).
 pub use silica_formats::{acpi, elf, ramdisk};
 pub mod amd64;
+pub mod amd_vi;
 #[cfg(test)]
 mod exhaustive;
 pub mod hal;
@@ -32,8 +33,10 @@ pub mod mem;
 mod order;
 #[cfg(kani)]
 mod proofs;
+pub mod refusal;
 pub mod root;
 pub mod sched;
+pub mod smmu_v3;
 pub mod smp;
 mod tally;
 pub mod thread;

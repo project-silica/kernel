@@ -108,6 +108,13 @@ pub fn lines() -> usize {
     list[..COUNT.load(Ordering::Acquire)].iter().map(|a| (a.first + a.count) as usize).max().unwrap_or(0).min(IRQ_LINES as usize)
 }
 
+/// The identifiers of the I/O APICs, as the MADT gives them.
+pub fn ids() -> impl Iterator<Item = u8> {
+    // SAFETY: read-only after `init`.
+    let list = unsafe { &*IOAPICS.0.get() };
+    list[..COUNT.load(Ordering::Acquire)].iter().map(|a| a.id)
+}
+
 /// Deliver `line` to the processor with APIC identifier `apic_id` and unmask it.
 /// Where interrupts are remapped (`iommu::remapping`) the entry names the
 /// line's remapping entry, which says where it goes.
@@ -119,10 +126,7 @@ pub fn route(phys: &Phys, line: usize, apic_id: u32, level: bool, active_low: bo
     let vector = FIRST_VECTOR as u32 + line as u32;
     let (high, low) = if super::iommu::remapping() {
         let Some(h) = super::iommu::remap(phys, line, apic_id, vector as u8, level, super::iommu::ioapic_source(id)) else { return false };
-        // Remappable format: handle bits 14..0 at 63..49, bit 15 at 11,
-        // the format bit at 48; the vector stays the entry's (EOI matching).
-        let h = h as u32;
-        ((h & 0x7FFF) << 17 | 1 << 16, vector | (h >> 15 & 1) << 11)
+        super::iommu::wire(h, vector)
     } else if apic_id > 0xFE {
         return false;
     } else {

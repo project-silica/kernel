@@ -1,5 +1,5 @@
 //! Scheduling: scheduling contexts, the fair and deadline classes, and
-//! accounting (`spec/ARCHITECTURE.md`, Scheduler; component C06).
+//! accounting (`spec/SPEC.md` section 5.1).
 //!
 //! Processor time is a capability: a thread runs only on the scheduling
 //! context it is bound to, and a context is time on one processor because

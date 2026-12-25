@@ -1,5 +1,5 @@
-//! Revoke completeness, by exhaustion (`spec/MILESTONES.md` M2, `spec/TESTING.md`
-//! section 3).
+//! Revoke completeness, by exhaustion (`spec/SPEC.md` sections 6.2
+//! and 7, M2).
 //!
 //! The kernel's own `revoke` runs on lists of up to [`SLOTS`] slots. The
 //! first depth ranges from zero to two and each subsequent slot is at most

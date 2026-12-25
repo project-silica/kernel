@@ -18,6 +18,7 @@ use crate::hal::Hal;
 use crate::kernel::Kernel;
 use crate::mem::{KObj, Paddr};
 use crate::smp::Word;
+use crate::vm::MAPPING_BUSY;
 use silica_abi::{Error, ObjectType, Rights, SLOT_BITS};
 
 /// Slots a CapSpace being emptied gives up between looks for a pending
@@ -96,6 +97,7 @@ pub(crate) const REAP_CS_CHUNK: u64 = 5;
 pub struct Slot {
     pub(crate) obj: Word,
     /// Bits 0..8 type (0: empty), 8..16 rights, 16..24 size bits, 24..32 flags, 32..48 depth.
+    /// Of an empty slot, the rest says since when ([`Slot::is_settled`]).
     pub(crate) meta: Word,
     pub(crate) badge: Word,
     pub(crate) aux: Word,
@@ -221,6 +223,11 @@ impl Slot {
         } else {
             self.mnext.set(notice);
         }
+    }
+    /// Whether every processor has left the kernel since the slot was
+    /// emptied ([`Kernel::delete_copy`]): `globals` entries took every lock.
+    pub(crate) fn is_settled(&self, globals: u64) -> bool {
+        self.meta.get() >> 8 <= globals
     }
     /// Whether the slot holds no capability.
     pub fn is_empty(&self) -> bool {
@@ -719,6 +726,114 @@ impl<H: Hal> Kernel<H> {
             self.clear_slot(self.slot(s).next.get());
         }
         self.clear_slot(s);
+    }
+
+    /// Take the capability tree's lock, unless this entry excludes every
+    /// other: whether to let it go ([`Kernel::unlock_cdt`]).
+    #[inline(never)]
+    pub(crate) fn lock_cdt(&self) -> bool {
+        let lock = self.ncpu() > 1 && !self.global.get();
+        if lock {
+            let me = self.me();
+            self.cdt_lock.lock_while(|began| self.lock_wait_turn(me, &self.cdt_lock, began));
+        }
+        lock
+    }
+
+    #[inline]
+    pub(crate) fn unlock_cdt(&self, locked: bool) {
+        if locked {
+            self.cdt_lock.unlock();
+        }
+    }
+
+    /// Whether the empty slot `s` may be filled in this entry. Other
+    /// processors read slots under their own lock alone, a word at a time.
+    /// One emptied by [`Kernel::delete_copy`] may be half read: what it held
+    /// is left in it, for that reader to find whole, until every processor
+    /// has left the kernel since. An entry that takes every lock shows that
+    /// for all slots emptied before it, so one in as many deletions as a
+    /// program has slots to go round pays for one.
+    pub(crate) fn may_fill(&self, s: Paddr) -> bool {
+        self.slot(s).is_settled(self.globals.get())
+    }
+
+    /// `CapDelete` of the capability in `s` holding this processor's lock,
+    /// and its queue's owner's if it has one: done if it is one of several to
+    /// a frame it does not map, or to an endpoint or notification nothing
+    /// waits on through it, and nothing derives from or watches it. The
+    /// object lives on, so whoever has just looked the capability up uses it
+    /// as if before the deletion; destroying the object takes every lock,
+    /// and so comes after. Else nothing is changed: `false`, and the
+    /// deletion takes every lock.
+    #[inline(never)]
+    pub(crate) fn delete_copy(&self, s: Paddr) -> bool {
+        let locked = self.lock_cdt();
+        let done = self.delete_copy_locked(s);
+        self.unlock_cdt(locked);
+        done
+    }
+
+    fn delete_copy_locked(&self, s: Paddr) -> bool {
+        let slot = self.slot(s);
+        let Some(cap) = slot.cap() else { return true };
+        let (p, n) = (slot.prev.get(), slot.next.get());
+        if slot.meta.get() & (META_WATCHED | META_NOTICE) != 0
+            || self.has_children(s)
+            || !(self.same_obj(p, &cap) || self.same_obj(n, &cap))
+        {
+            return false;
+        }
+        match cap.ty {
+            // Claimed as `Map` claims it, so that no processor maps it now.
+            ObjectType::Frame => {
+                let b = slot.badge.get();
+                if b & (MAPPED | MAPPING_BUSY | GROW_ASPACE | GROW_CSPACE) != 0 || !slot.badge.swap_if(b, b | MAPPING_BUSY) {
+                    return false;
+                }
+            }
+            // Whoever begins to wait looks its capability up under the
+            // queue's owner's lock.
+            ObjectType::Endpoint | ObjectType::Notification if self.owned(self.held(), cap.obj) => {
+                if self.is_waited_through(s, &cap) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        if p != 0 {
+            self.slot(p).next.set(n);
+        }
+        if n != 0 {
+            self.slot(n).prev.set(p);
+        }
+        for link in [&slot.prev, &slot.next, &slot.mprev, &slot.mnext] {
+            link.set(0);
+        }
+        slot.meta.publish((self.globals.get() + 1) << 8);
+        true
+    }
+
+    /// Whether a thread waits, or listens, through slot `s` on the endpoint
+    /// or notification `cap` names: what `CapDelete` ends
+    /// ([`Kernel::revoke_waiters`], [`Kernel::unlisten`]).
+    fn is_waited_through(&self, s: Paddr, cap: &Cap) -> bool {
+        let q = self.queue(cap.obj);
+        if cap.ty == ObjectType::Notification {
+            let l = q.listener().get();
+            if l != 0 && self.thread(l).listen_slot.get() == s {
+                return true;
+            }
+        }
+        // A parked call came through an endpoint, and is in its list.
+        let waiting = if q.kind.get() == crate::ipc::PARKED { 0 } else { q.head.get() };
+        [waiting, q.pend_head.get()].into_iter().any(|first| {
+            let mut t = first;
+            while t != 0 && self.thread(t).via_slot.get() != s {
+                t = self.thread(t).rq.right.get();
+            }
+            t != 0
+        })
     }
 
     /// Delete the capability in slot `s` (no effect on an empty slot).

@@ -1,34 +1,66 @@
-//! ARM SMMUv3 DMA confinement (IHI 0070), discovered from ACPI `IORT` (Node Type 4).
+//! Arm's SMMUv3: what a device reaches by DMA on the machines that have one.
+//! References are to the Arm System Memory Management Unit Architecture
+//! Specification, version 3 (IHI 0070); what is written in memory for the
+//! units is made by `kernel_core::smmu_v3`.
 //!
-//! Uses Stage-2 AArch64 4 KiB 4-level translation tables (matching `kernel-core`'s
-//! radix walker), a linear Stream Table per SMMUv3 unit (defaulting every StreamID
-//! to `Valid=1, Config=Abort`), Command Queue with `CMD_TLBI_S2_IPA` page-selective
-//! invalidation + synchronous `CMD_SYNC`, and Event Queue fault draining.
+//! The ACPI IORT table names the units and which PCI functions are which of
+//! their streams. A function no unit has, or whose stream is another's too, is
+//! not attached: `Unsupported`, and the device manager starts no driver that
+//! does DMA for it. From boot on every stream ends in an abort until
+//! `DeviceAttach` points it at the page tables of an address space made for
+//! devices (stage 2 alone: the tables are the kernel's, and there is one set).
+//!
+//! Interrupts: a device raises one by writing to the ITS (`its.rs`), and the
+//! unit translates that write as any other. So every address space for devices
+//! has the ITS's page, at an address of the kernel's (`Shape::doorbell`), and
+//! a device's message is given that address. The ITS knows who wrote, and
+//! looks the event up in that device's own table: a device that has the page
+//! raises only what its driver bound.
+//!
+//! A refusal is written in the unit's event queue and raises its interrupt. A
+//! device is reported once and then kept out of the queue until whoever
+//! attached it has looked ([`taken`]). A unit whose queue keeps filling for
+//! another reason is left unheard until then.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel_core::boot::RegionTable;
 use kernel_core::hal::Hal as _;
+use kernel_core::klog;
 use kernel_core::lock::Lock;
 use kernel_core::mem::{Paddr, Phys};
+use kernel_core::refusal::{Bdf, Refused, report};
+use kernel_core::smmu_v3::{self as format, Event, Place, Shape};
 use silica_abi::{Error, Rights};
+use silica_formats::acpi::{IortSmmuv3, iort_device_of, iort_smmuv3_nodes, iort_stream_of, iort_streams};
 
 const PAGE: u64 = 4096;
-const MAX_UNITS: usize = 8;
+pub const MAX_UNITS: usize = 32;
+/// Address spaces devices can be attached to at one time, and one more: a
+/// unit has at least this many domains.
 const DOMAINS: usize = 256;
-const MMIO_SIZE: u64 = 0x2_0000;
-const LOG2_CMDQ: u32 = 8; // 256 entries * 16 B = 4 KiB
-const LOG2_EVTQ: u32 = 7; // 128 entries * 32 B = 4 KiB
-const MAX_LOG2_SID: u32 = 10; // up to 1024 linear STEs = 64 KiB per unit
+/// Devices attached at one time.
+const DEVICES: usize = 256;
+/// Pages of 64 streams for the units whose stream table has two levels: each
+/// is given to the first device attached that is in it, and stays there.
+const STREAM_PAGES: u64 = 128;
+/// The most streams, as a power of two, a stream table has entries for: with
+/// two levels, a first level of 1 MiB; with one, the table itself is 4 MiB.
+const MOST_STREAMS: u32 = 17 + format::SPLIT;
+const MOST_STREAMS_FLAT: u32 = 16;
 
-// SMMUv3 register offsets (IHI 0070 §6.3).
+/// Two pages of 64 KiB.
+pub const REGISTERS: u64 = 0x2_0000;
+// Registers (section 6.3).
 const IDR0: u64 = 0x0000;
 const IDR1: u64 = 0x0004;
+const IDR3: u64 = 0x000C;
 const IDR5: u64 = 0x0014;
 const CR0: u64 = 0x0020;
 const CR0ACK: u64 = 0x0024;
 const CR1: u64 = 0x0028;
 const CR2: u64 = 0x002C;
+const GBPA: u64 = 0x0044;
 const IRQ_CTRL: u64 = 0x0050;
 const IRQ_CTRLACK: u64 = 0x0054;
 const GERROR: u64 = 0x0060;
@@ -39,498 +71,708 @@ const CMDQ_BASE: u64 = 0x0090;
 const CMDQ_PROD: u64 = 0x0098;
 const CMDQ_CONS: u64 = 0x009C;
 const EVENTQ_BASE: u64 = 0x00A0;
-const EVENTQ_PROD: u64 = 0x00A8;
-const EVENTQ_CONS: u64 = 0x00AC;
+const EVENTQ_PROD: u64 = 0x1_00A8;
+const EVENTQ_CONS: u64 = 0x1_00AC;
 
-const CR0_SMMUEN: u32 = 1 << 0;
-const CR0_EVENTQEN: u32 = 1 << 2;
-const CR0_CMDQEN: u32 = 1 << 3;
-const ANSWER_NS: u64 = 10_000_000;
+const TRANSLATES: u32 = 1 << 0;
+const LOGS: u32 = 1 << 2;
+const TAKES_COMMANDS: u32 = 1 << 3;
+/// Interrupts: for its own errors, and for events.
+const HEAR_ERRORS: u32 = 1 << 0;
+const HEAR_EVENTS: u32 = 1 << 2;
+/// The event queue was full when there was more to write.
+const OVERFLOWED: u32 = 1 << 31;
+/// In the base of a table or queue: caches may keep what is read or written.
+const ALLOCATE: u64 = 1 << 62;
+
+/// Entries in the queues, as a power of two, where the unit allows it: a page
+/// of commands (16 bytes), and eight pages of events (32), for one refused
+/// request can be logged a bus transfer at a time, and what is logged when the
+/// queue is full is lost, whoever's it is.
+const COMMANDS: u32 = 8;
+const EVENTS: u32 = 10;
+const EVENT_PAGES: u64 = 8;
+const _: () = assert!(EVENT_PAGES * PAGE == 32 << EVENTS && PAGE == 16 << COMMANDS);
 
 #[derive(Clone, Copy)]
 struct Unit {
+    /// Physical address of the registers, and where they are mapped.
     base: u64,
     mmio: u64,
-    strtab: u64,
-    cmdq: u64,
-    evtq: u64,
-    max_sids: u32,
-    oas: u32,
+    /// The stream table: entries for `1 << streams` streams, in two levels or one.
+    table: u64,
+    streams: u32,
+    two_levels: bool,
+    commands: u64,
+    events: u64,
+    /// The next command's place and the next event's.
+    tail: Place,
+    head: Place,
+    /// IDR5's output address size.
+    size: u32,
+    /// It reads memory through the processors' caches.
     coherent: bool,
+    /// It takes a range of addresses in one command.
+    ranges: bool,
     event_gsiv: u32,
+    error_gsiv: u32,
+    /// The interrupts it is to raise, and those it raises now.
+    hears: u32,
+    hearing: u32,
 }
 
-const UNIT_EMPTY: Unit = Unit { base: 0, mmio: 0, strtab: 0, cmdq: 0, evtq: 0, max_sids: 0, oas: 0, coherent: true, event_gsiv: 0 };
+/// A device attached to an address space (`root`; 0: no device).
+#[derive(Clone, Copy)]
+struct Attached {
+    root: Paddr,
+    /// `segment << 16 | requester ID`.
+    id: u32,
+    unit: u8,
+    stream: u32,
+    /// Its entry in the stream table.
+    entry: Paddr,
+}
 
 struct State {
     units: [Unit; MAX_UNITS],
     n: usize,
     iort: &'static [u8],
     domains: [u64; DOMAINS / 64],
-    four_levels: bool,
-    any_noncoherent: bool,
+    devices: [Attached; DEVICES],
+    stream_pages: u64,
+    stream_pages_left: u64,
+    shape: Shape,
+    /// The entry that gives an address space the ITS's page (0: there is none).
+    doorbell: u64,
 }
 
 struct Racy(UnsafeCell<State>);
-// SAFETY: initialized by boot CPU before APs use it; afterwards touched only under `LOCK`.
+// SAFETY: filled by the boot processor before any other runs; afterwards
+// only touched holding `LOCK`, but for what never changes again (`units`' GSIVs).
 unsafe impl Sync for Racy {}
-
 static STATE: Racy = Racy(UnsafeCell::new(State {
-    units: [UNIT_EMPTY; MAX_UNITS],
+    units: [Unit {
+        base: 0,
+        mmio: 0,
+        table: 0,
+        streams: 0,
+        two_levels: false,
+        commands: 0,
+        events: 0,
+        tail: Place::new(COMMANDS),
+        head: Place::new(EVENTS),
+        size: 0,
+        coherent: false,
+        ranges: false,
+        event_gsiv: 0,
+        error_gsiv: 0,
+        hears: 0,
+        hearing: 0,
+    }; MAX_UNITS],
     n: 0,
     iort: &[],
     domains: [1, 0, 0, 0],
-    four_levels: true,
-    any_noncoherent: false,
+    devices: [Attached { root: 0, id: 0, unit: 0, stream: 0, entry: 0 }; DEVICES],
+    stream_pages: 0,
+    stream_pages_left: 0,
+    shape: Shape::NONE,
+    doorbell: 0,
 }));
 static LOCK: Lock = Lock::new();
+/// One past the highest address a driver maps (0: no unit translates).
 static TOP: AtomicU64 = AtomicU64::new(0);
-static NONCOHERENT: AtomicBool = AtomicBool::new(false);
-
-pub struct Refused {
-    pub sids: [u32; 8],
-    pub n: usize,
-}
+/// A unit reads page tables from memory, past the processors' caches.
+static PAST_CACHES: AtomicBool = AtomicBool::new(false);
 
 #[inline(always)]
 pub fn top() -> u64 {
     TOP.load(Ordering::Acquire)
 }
 
-#[inline(always)]
+/// `f` on the state, holding its lock; `R::default()` when no unit translates.
+fn locked<R: Default>(f: impl FnOnce(&mut State) -> R) -> R {
+    if top() == 0 {
+        return R::default();
+    }
+    LOCK.lock();
+    // SAFETY: under `LOCK`.
+    let r = f(unsafe { &mut *STATE.0.get() });
+    LOCK.unlock();
+    r
+}
+
 pub fn io_pte_table(table: Paddr) -> u64 {
-    table | 0b11
+    format::table_entry(table)
 }
-
-#[inline(always)]
 pub fn io_pte_leaf(frame: Paddr, rights: Rights, level: u8) -> u64 {
-    // Stage-2 AArch64 4 KiB granule: AF=1, SH=InnerShareable(3), MemAttr=Normal WB(0xF),
-    // S2AP[0]=Read, S2AP[1]=Write, type=0b11 (L3 page) or 0b01 (L2 2 MiB block).
-    let mut e = frame | (1 << 10) | (3 << 8) | (0xF << 2) | (1 << 6);
-    if rights.has(Rights::WRITE) {
-        e |= 1 << 7;
-    }
-    e | if level == 0 { 0b11 } else { 0b01 }
+    format::page_entry(frame, rights, level != 0)
 }
 
-fn r32(mmio: u64, reg: u64) -> u32 {
-    // SAFETY: SMMUv3 MMIO register mapped as device memory at boot.
-    unsafe { ((mmio + reg) as *const u32).read_volatile() }
+fn r32(u: &Unit, reg: u64) -> u32 {
+    // SAFETY: a register of a unit, mapped as device memory in `init`.
+    unsafe { ((u.mmio + reg) as *const u32).read_volatile() }
 }
-fn w32(mmio: u64, reg: u64, v: u32) {
+fn w32(u: &Unit, reg: u64, v: u32) {
     // SAFETY: as for `r32`.
-    unsafe { ((mmio + reg) as *mut u32).write_volatile(v) }
+    unsafe { ((u.mmio + reg) as *mut u32).write_volatile(v) }
 }
-fn w64(mmio: u64, reg: u64, v: u64) {
+fn w64(u: &Unit, reg: u64, v: u64) {
     // SAFETY: as for `r32`.
-    unsafe { ((mmio + reg) as *mut u64).write_volatile(v) }
+    unsafe { ((u.mmio + reg) as *mut u64).write_volatile(v) }
 }
 
-fn word(phys: &Phys, pa: u64) -> *mut u64 {
-    phys.ptr(pa).cast::<u64>()
+/// A word of the memory carved for the units, or of an address space's header
+/// page, in the half that is the architecture's: the kernel's alone, under
+/// `LOCK`, but for the units, which read and write it as they please.
+fn get(phys: &Phys, at: u64) -> u64 {
+    // SAFETY: as above.
+    unsafe { phys.ptr(at).cast::<u64>().read_volatile() }
+}
+fn set(phys: &Phys, at: u64, v: u64) {
+    // SAFETY: as above.
+    unsafe { phys.ptr(at).cast::<u64>().write_volatile(v) }
 }
 
-fn header(phys: &Phys, root: Paddr) -> *mut u64 {
-    word(phys, root - PAGE + 2048)
-}
-
-fn sync_mem(phys: &Phys, coherent: bool, pa: u64, len: usize) {
-    if !coherent {
-        super::clean_poc(phys.ptr(pa) as u64, len as u64);
+/// What was written to the `len` bytes at `at` is there for `u` to read
+/// before anything written after this.
+fn publish(phys: &Phys, u: &Unit, at: u64, len: u64) {
+    if u.coherent {
+        // SAFETY: a barrier.
+        unsafe { core::arch::asm!("dsb ishst", options(nostack, preserves_flags)) }
     } else {
-        core::sync::atomic::fence(Ordering::SeqCst);
+        super::clean_poc(phys.ptr(at) as u64, len);
     }
 }
 
-fn wait_ack(u: &Unit, reg: u64, mask: u32, want: u32) -> bool {
-    let start = super::kernel().hal.now();
-    while (r32(u.mmio, reg) & mask) != want {
-        if super::kernel().hal.now().saturating_sub(start) > ANSWER_NS {
-            return false;
-        }
-        core::hint::spin_loop();
-    }
-    true
-}
-
-fn submit_cmds(phys: &Phys, u: &Unit, cmds: &[[u64; 2]]) {
-    let qsize = 1u32 << LOG2_CMDQ;
-    let idx_mask = qsize - 1;
-    let wrap_bit = qsize;
-    let mut prod = r32(u.mmio, CMDQ_PROD);
-    let sync_cmd = [0x46u64, 0u64]; // CMD_SYNC CS=0
-    for c in cmds.iter().chain(core::iter::once(&sync_cmd)) {
-        let slot = (prod & idx_mask) as u64;
-        let at = u.cmdq + slot * 16;
-        // SAFETY: command queue slot owned by kernel under `LOCK`.
-        unsafe {
-            word(phys, at).write_volatile(c[0]);
-            word(phys, at + 8).write_volatile(c[1]);
-        }
-        sync_mem(phys, u.coherent, at, 16);
-        let next_idx = (prod + 1) & idx_mask;
-        let next_wrap = if next_idx == 0 { (prod ^ wrap_bit) & wrap_bit } else { prod & wrap_bit };
-        prod = next_wrap | next_idx;
-    }
-    w32(u.mmio, CMDQ_PROD, prod);
-    let start = super::kernel().hal.now();
-    let want = prod & (wrap_bit | idx_mask);
-    while (r32(u.mmio, CMDQ_CONS) & (wrap_bit | idx_mask)) != want {
-        if super::kernel().hal.now().saturating_sub(start) > ANSWER_NS {
-            panic!("SMMUv3 at {:#x} command queue timeout (prod={prod:#x} cons={:#x})", u.base, r32(u.mmio, CMDQ_CONS));
+/// Spin until `done`, which a working unit makes true within microseconds. One
+/// that stopped reading commands, or does not answer, has failed: the kernel
+/// can no longer say what the devices behind it reach, so the machine stops.
+/// (Timed by the counter: the kernel's clock does not run yet at boot.)
+fn wait(u: &Unit, what: &str, done: impl Fn() -> bool) {
+    let (start, limit) = (super::counter(), (super::counter_frequency() / 100).max(1));
+    while !done() {
+        if super::counter().wrapping_sub(start) > limit {
+            panic!(
+                "the SMMU at {:#x} did not answer within 10 ms ({what}; errors {:#x}, commands {:#x})",
+                u.base,
+                r32(u, GERROR) ^ r32(u, GERRORN),
+                r32(u, CMDQ_CONS)
+            );
         }
         core::hint::spin_loop();
     }
 }
 
-fn cmd_cfgi_ste(sid: u32) -> [u64; 2] {
-    [0x03u64 | ((sid as u64) << 32), 1]
-}
+impl Unit {
+    /// Have the unit do `commands`, and return when it has.
+    fn tell(&mut self, phys: &Phys, commands: impl IntoIterator<Item = [u64; 2]>) {
+        for c in commands.into_iter().chain([format::SYNC]) {
+            let at = self.commands + self.tail.index() * 16;
+            set(phys, at, c[0]);
+            set(phys, at + 8, c[1]);
+            if !self.coherent {
+                publish(phys, self, at, 16);
+            }
+            self.tail = self.tail.next();
+        }
+        if self.coherent {
+            publish(phys, self, self.commands, PAGE);
+        }
+        w32(self, CMDQ_PROD, self.tail.value());
+        wait(self, "a command", || self.tail.is(r32(self, CMDQ_CONS)));
+    }
 
-fn cmd_tlbi_vmall(vmid: u64) -> [u64; 2] {
-    [0x28u64 | ((vmid & 0xFFFF) << 32), 0]
-}
+    /// Write `register`, which the unit says it has taken in `answer`.
+    fn control(&self, register: u64, answer: u64, value: u32) {
+        w32(self, register, value);
+        wait(self, "a control register", || r32(self, answer) == value);
+    }
 
-fn cmd_tlbi_s2_ipa(vmid: u64, vaddr: u64) -> [u64; 2] {
-    [0x2Au64 | ((vmid & 0xFFFF) << 32), vaddr & !0xFFF]
-}
+    /// Raise the interrupts in `which`, and no other.
+    fn hear(&mut self, which: u32) {
+        if self.hearing != which {
+            self.control(IRQ_CTRL, IRQ_CTRLACK, which);
+            self.hearing = which;
+        }
+    }
 
-fn oas_bits(oas: u32) -> u32 {
-    match oas & 7 {
-        0 => 32,
-        1 => 36,
-        2 => 40,
-        3 => 42,
-        4 => 44,
-        _ => 48,
+    /// Everything before `head` was read, and the overflow shown in `value`,
+    /// the producer's place, was seen.
+    fn heard(&mut self, value: u32) {
+        w32(self, EVENTQ_CONS, self.head.value() | value & OVERFLOWED);
+    }
+
+    /// Hear again from a unit that was left unheard. What it logged meanwhile
+    /// is dropped: it is old, and may have filled the queue.
+    fn listen(&mut self) {
+        if self.hearing != self.hears {
+            let written = r32(self, EVENTQ_PROD);
+            self.head = self.head.from(written);
+            self.heard(written);
+            self.hear(self.hears);
+        }
     }
 }
 
-/// Discover and initialize SMMUv3 hardware units from ACPI `IORT`.
+/// The words kept for an address space with devices attached: its domain (0:
+/// none yet), how many devices are attached to it, and the units they are
+/// behind, a bit each.
+fn header(root: Paddr) -> [u64; 3] {
+    let at = root - PAGE + 2048;
+    [at, at + 8, at + 16]
+}
+
+/// Find the units and make every one translate. Boot processor, once, before
+/// the root task gets the rest of memory. `doorbell`: the page of the ITS that
+/// devices write to.
 #[cold]
 #[inline(never)]
-pub fn init(iort: Option<&'static [u8]>, phys: &Phys, table: &mut RegionTable, map_mmio: impl Fn(u64, u64) -> Option<u64>) {
+pub fn init(
+    iort: Option<&'static [u8]>,
+    phys: &Phys,
+    table: &mut RegionTable,
+    doorbell: Option<Paddr>,
+    map: impl Fn(u64, u64) -> Option<u64>,
+) {
     let Some(iort) = iort else { return };
+    let k = super::kernel();
     // SAFETY: boot processor, alone.
     let s = unsafe { &mut *STATE.0.get() };
     s.iort = iort;
-    let mut min_oas_bits = 48u32;
-
-    for node in silica_formats::acpi::iort_smmuv3_nodes(iort) {
-        if s.n >= MAX_UNITS {
-            s.n = 0;
-            return;
-        }
-        let Some(mmio) = map_mmio(node.base, MMIO_SIZE) else {
-            s.n = 0;
-            return;
-        };
-        let idr0 = r32(mmio, IDR0);
-        let idr1 = r32(mmio, IDR1);
-        let idr5 = r32(mmio, IDR5);
-        // Require Stage-2 translation (`S2P`), AArch64 table format (`TTF[1]`), and 4 KiB granule.
-        if (idr0 & 1) == 0 || ((idr0 >> 12) & 0b10) == 0 || (idr5 & (1 << 4)) == 0 {
-            s.n = 0;
-            return;
-        }
-        let sid_bits = (idr1 & 0x3F).min(MAX_LOG2_SID);
-        let max_sids = 1u32 << sid_bits;
-        let oas = idr5 & 7;
-        min_oas_bits = min_oas_bits.min(oas_bits(oas));
-        let coherent = (node.flags & 1) != 0 || (idr0 & (1 << 4)) != 0;
-        s.any_noncoherent |= !coherent;
-
-        let strtab_pages = ((max_sids as u64) * 64).div_ceil(PAGE);
-        let Some(mem) = table.carve((strtab_pages + 2) * PAGE, (strtab_pages * PAGE).max(PAGE), 0, u64::MAX) else {
-            s.n = 0;
-            return;
-        };
-        phys.zero(mem, (strtab_pages + 2) * PAGE);
-        let strtab = mem;
-        let cmdq = mem + strtab_pages * PAGE;
-        let evtq = cmdq + PAGE;
-
-        // Pre-populate all STEs as Valid=1, Config=0b000 (Abort all DMA).
-        for sid in 0..max_sids {
-            // SAFETY: freshly carved zeroed stream table owned by kernel.
-            unsafe { word(phys, strtab + (sid as u64) * 64).write_volatile(1) };
-        }
-        sync_mem(phys, coherent, strtab, (strtab_pages * PAGE) as usize);
-
-        let u = Unit { base: node.base, mmio, strtab, cmdq, evtq, max_sids, oas, coherent, event_gsiv: node.event_gsiv };
-        // Disable SMMU before configuring tables.
-        w32(mmio, CR0, 0);
-        if !wait_ack(&u, CR0ACK, CR0_SMMUEN | CR0_CMDQEN | CR0_EVENTQEN, 0) {
-            s.n = 0;
-            return;
-        }
-        w32(mmio, CR1, (3 << 10) | (1 << 8) | (1 << 6) | (3 << 4) | (1 << 2) | 1);
-        w32(mmio, CR2, 1 << 1); // RECINVSID
-        w64(mmio, STRTAB_BASE, strtab | (1u64 << 62));
-        w32(mmio, STRTAB_BASE_CFG, sid_bits);
-        w64(mmio, CMDQ_BASE, cmdq | (1u64 << 62) | LOG2_CMDQ as u64);
-        w32(mmio, CMDQ_PROD, 0);
-        w32(mmio, CMDQ_CONS, 0);
-        w64(mmio, EVENTQ_BASE, evtq | (1u64 << 62) | LOG2_EVTQ as u64);
-        w32(mmio, EVENTQ_PROD, 0);
-        w32(mmio, EVENTQ_CONS, 0);
-        // Acknowledge any stale global errors.
-        let gerr = r32(mmio, GERROR);
-        w32(mmio, GERRORN, gerr);
-
-        w32(mmio, CR0, CR0_CMDQEN | CR0_EVENTQEN);
-        if !wait_ack(&u, CR0ACK, CR0_CMDQEN | CR0_EVENTQEN, CR0_CMDQEN | CR0_EVENTQEN) {
-            s.n = 0;
-            return;
-        }
-        // Invalidate all STE & TLB caches before enabling translation.
-        submit_cmds(phys, &u, &[[0x04, 31], [0x2C, 0]]);
-        w32(mmio, CR0, CR0_SMMUEN | CR0_CMDQEN | CR0_EVENTQEN);
-        if !wait_ack(&u, CR0ACK, CR0_SMMUEN, CR0_SMMUEN) {
-            s.n = 0;
-            return;
-        }
-        if node.event_gsiv >= super::gic::SPI_BASE {
-            w32(mmio, IRQ_CTRL, 1 << 2);
-            let _ = wait_ack(&u, IRQ_CTRLACK, 1 << 2, 1 << 2);
-            super::gic::route((node.event_gsiv - super::gic::SPI_BASE) as usize, super::gic::my_affinity(), false);
-        }
-        s.units[s.n] = u;
-        s.n += 1;
+    if let Err(why) = find(iort, s, map) {
+        klog!(k, "kernel: {why}: devices are not confined");
+        s.n = 0;
+        return;
     }
-
     if s.n == 0 {
         return;
     }
-    s.four_levels = min_oas_bits >= 40;
-    let ipa_bits = if s.four_levels { 48u32.min(min_oas_bits) } else { 39 };
-    NONCOHERENT.store(s.any_noncoherent, Ordering::Release);
-    TOP.store(1u64 << ipa_bits, Ordering::Release);
+    let units = &s.units[..s.n];
+    s.shape = Shape::of(units.iter().map(|u| format::output_bits(u.size)).min().unwrap_or(0));
+    let flat = |u: &Unit| if u.two_levels { 8 << (u.streams - format::SPLIT) } else { 64 << u.streams };
+    let pages = if units.iter().any(|u| u.two_levels) { STREAM_PAGES } else { 0 };
+    let tables = if doorbell.is_some() { s.shape.doorbell_tables() as u64 } else { 0 };
+    // Each stream table is aligned to its size, so the largest goes first.
+    let mut order = [0u8; MAX_UNITS];
+    (0..s.n).for_each(|i| order[i] = i as u8);
+    order[..s.n].sort_unstable_by_key(|&i| core::cmp::Reverse(flat(&units[i as usize])));
+    let stream_tables: u64 = units.iter().map(|u| flat(u).max(EVENT_PAGES * PAGE)).sum();
+    // (A queue is aligned to its size too.)
+    let align = flat(&units[order[0] as usize]).max(EVENT_PAGES * PAGE);
+    let total = stream_tables + ((EVENT_PAGES + 1) * s.n as u64 + pages + tables) * PAGE;
+    let Some(memory) = table.carve(total, align, 1 << 20, u64::MAX) else {
+        klog!(k, "kernel: no memory for the SMMU's tables; devices are not confined");
+        s.n = 0;
+        return;
+    };
+    phys.zero(memory, total);
+    let mut next = memory;
+    let mut take = |bytes: u64| {
+        let at = next;
+        next += bytes;
+        at
+    };
+    for &i in &order[..s.n] {
+        let u = &mut s.units[i as usize];
+        u.table = take(flat(u).max(EVENT_PAGES * PAGE));
+        if !u.two_levels {
+            (0..1u64 << u.streams).for_each(|stream| set(phys, u.table + stream * 64, format::ABORT));
+        }
+    }
+    s.units[..s.n].iter_mut().for_each(|u| u.events = take(EVENT_PAGES * PAGE));
+    (s.stream_pages, s.stream_pages_left) = (take(pages * PAGE), pages);
+    for at in (0..pages * PAGE).step_by(64) {
+        set(phys, s.stream_pages + at, format::ABORT);
+    }
+    if let Some(page) = doorbell {
+        s.doorbell = format::registers_entry(page);
+        for level in 0..s.shape.doorbell_tables() {
+            let table = take(PAGE);
+            set(phys, table + s.shape.index(level) * 8, s.doorbell);
+            s.doorbell = format::table_entry(table);
+        }
+    }
+    s.units[..s.n].iter_mut().for_each(|u| u.commands = take(PAGE));
+    assert!(take(0) == memory + total);
+    super::clean_poc(phys.ptr(memory) as u64, total);
+    PAST_CACHES.store(s.units[..s.n].iter().any(|u| !u.coherent), Ordering::Release);
+    s.units[..s.n].iter_mut().for_each(|u| start(phys, u));
+    TOP.store(s.shape.top(), Ordering::Release);
+    klog!(k, "kernel: devices are confined by Arm's SMMU ({} unit(s))", s.n);
 }
 
-pub fn clean(phys: &Phys, pa: Paddr, len: usize) {
-    if NONCOHERENT.load(Ordering::Acquire) {
-        super::clean_poc(phys.ptr(pa) as u64, len as u64);
+/// The units the IORT table names, their registers mapped, and what each can do.
+fn find(iort: &[u8], s: &mut State, map: impl Fn(u64, u64) -> Option<u64>) -> Result<(), &'static str> {
+    const UNKNOWN: &str = "this machine's SMMU is of a kind Silica does not drive";
+    for IortSmmuv3 { base, coherent, event_gsiv, error_gsiv } in iort_smmuv3_nodes(iort) {
+        if s.units[..s.n].iter().any(|u| u.base == base) {
+            continue;
+        }
+        if s.n == MAX_UNITS {
+            return Err("the IORT table names more SMMUs than Silica drives");
+        }
+        let Some(mmio) = map(base, REGISTERS) else { return Err("an SMMU does not fit the kernel's device window") };
+        let mut u = Unit { base, mmio, event_gsiv, error_gsiv, ..s.units[s.n] };
+        let (idr0, idr1, idr3, idr5) = (r32(&u, IDR0), r32(&u, IDR1), r32(&u, IDR3), r32(&u, IDR5));
+        // Stage 2, of tables in the processors' 64-bit format, little-endian,
+        // with 4 KiB pages.
+        if idr0 & 1 == 0 || idr0 >> 3 & 1 == 0 || idr0 >> 21 & 3 == 3 || idr5 >> 4 & 1 == 0 {
+            return Err(UNKNOWN);
+        }
+        // The tables and queues are where the kernel puts them, and a queue
+        // has room for the most commands given at once.
+        let (commands, events) = (idr1 >> 21 & 31, idr1 >> 16 & 31);
+        if idr1 >> 29 & 3 != 0 || commands < 5 {
+            return Err(UNKNOWN);
+        }
+        (u.tail, u.head) = (Place::new(commands.min(COMMANDS)), Place::new(events.min(EVENTS)));
+        u.two_levels = idr0 >> 27 & 3 == 1;
+        // Entries as far as the highest stream a PCI function is.
+        let last = iort_streams(iort).filter(|m| m.base == base).map(|m| m.stream + (m.last - m.first) as u32).max();
+        let needed = (32 - last.unwrap_or(0).leading_zeros()).max(format::SPLIT);
+        u.streams = needed.min(idr1 & 0x3F).min(if u.two_levels { MOST_STREAMS } else { MOST_STREAMS_FLAT });
+        u.two_levels &= u.streams >= format::SPLIT;
+        u.size = idr5 & 7;
+        u.coherent = coherent || idr0 >> 4 & 1 != 0;
+        u.ranges = idr3 >> 10 & 1 != 0;
+        s.units[s.n] = u;
+        s.n += 1;
+    }
+    Ok(())
+}
+
+/// Make `u` translate, with nothing left of what firmware had it do.
+fn start(phys: &Phys, u: &mut Unit) {
+    // While it does not translate, it refuses.
+    let idle = || r32(u, GBPA) >> 31 == 0;
+    wait(u, "its bypass register", idle);
+    w32(u, GBPA, r32(u, GBPA) | 1 << 31 | 1 << 20);
+    wait(u, "its bypass register", idle);
+    u.control(CR0, CR0ACK, 0);
+    u.control(IRQ_CTRL, IRQ_CTRLACK, 0);
+    // Tables and queues: write-back and inner shareable, or neither cached
+    // nor shared. What the processors' TLBs are told is not for it (PTM), and
+    // it logs nothing about a stream it has no entry for, which no attacher
+    // could be told of and nothing would keep out of the queue.
+    w32(u, CR1, if u.coherent { 0b11_01_01_11_01_01 } else { 0b10_00_00_10_00_00 });
+    w32(u, CR2, 1 << 2);
+    w64(u, STRTAB_BASE, u.table | ALLOCATE);
+    w32(u, STRTAB_BASE_CFG, u.streams | if u.two_levels { format::SPLIT << 6 | 1 << 16 } else { 0 });
+    w64(u, CMDQ_BASE, u.commands | ALLOCATE | u.tail.shift() as u64);
+    w32(u, CMDQ_PROD, 0);
+    w32(u, CMDQ_CONS, 0);
+    w64(u, EVENTQ_BASE, u.events | ALLOCATE | u.head.shift() as u64);
+    w32(u, EVENTQ_PROD, 0);
+    w32(u, EVENTQ_CONS, 0);
+    w32(u, GERRORN, r32(u, GERROR));
+    u.control(CR0, CR0ACK, TAKES_COMMANDS);
+    u.tell(phys, [format::FORGET_STREAMS, format::FORGET_ALL]);
+    let wired = |gsiv: u32| {
+        gsiv.checked_sub(super::gic::SPI_BASE).is_some_and(|line| super::gic::route(line as usize, super::gic::my_affinity(), false))
+    };
+    u.hears = if wired(u.event_gsiv) { HEAR_EVENTS } else { 0 } | if wired(u.error_gsiv) { HEAR_ERRORS } else { 0 };
+    if u.hears & HEAR_EVENTS == 0 {
+        klog!(super::kernel(), "kernel: the SMMU at {:#x} has no interrupt Silica can use: refused accesses are not reported", u.base);
+    }
+    u.control(CR0, CR0ACK, TAKES_COMMANDS | LOGS);
+    u.hear(u.hears);
+    u.control(CR0, CR0ACK, TAKES_COMMANDS | LOGS | TRANSLATES);
+}
+
+/// The units' registers, which are the kernel's alone.
+pub fn registers() -> impl Iterator<Item = (u64, u64)> {
+    // SAFETY: the units do not change after boot.
+    let s = unsafe { &*STATE.0.get() };
+    s.units[..s.n].iter().map(|u| (u.base, u.base + REGISTERS))
+}
+
+/// `Hal::io_clean`.
+pub fn clean(phys: &Phys, at: Paddr, len: usize) {
+    if PAST_CACHES.load(Ordering::Acquire) {
+        super::clean_poc(phys.ptr(at) as u64, len as u64);
     }
 }
 
-fn resolve_unit<'a>(s: &'a State, id: u64) -> Option<(usize, u32)> {
-    let seg = (id >> 16) as u32;
-    let rid = (id & 0xFFFF) as u32;
-    let (base, sid) = silica_formats::acpi::iort_smmuv3_stream(s.iort, seg, rid)?;
-    let idx = s.units[..s.n].iter().position(|u| u.base == base && sid < u.max_sids)?;
-    Some((idx, sid))
+impl State {
+    /// The unit device `id` is behind and its stream there, if both are its
+    /// alone.
+    fn stream(&self, id: u32) -> Option<(usize, u32)> {
+        let who = ((id >> 16) as u16, id as u16);
+        let (base, stream) = iort_stream_of(self.iort, who.0, who.1)?;
+        let unit = self.units[..self.n].iter().position(|u| u.base == base && stream >> u.streams == 0)?;
+        (iort_device_of(self.iort, base, stream) == Some(who)).then_some((unit, stream))
+    }
+
+    /// The stream table entry of `stream` of `unit`, whose page of them it is
+    /// given when it has none.
+    fn entry(&mut self, phys: &Phys, unit: usize, stream: u32) -> Result<Paddr, Error> {
+        let u = &mut self.units[unit];
+        if !u.two_levels {
+            return Ok(u.table + stream as u64 * 64);
+        }
+        let first = u.table + (stream >> format::SPLIT) as u64 * 8;
+        if get(phys, first) == 0 {
+            self.stream_pages_left = self.stream_pages_left.checked_sub(1).ok_or(Error::NoMemory)?;
+            set(phys, first, format::streams_at(self.stream_pages + self.stream_pages_left * PAGE));
+            publish(phys, u, first, 8);
+            u.tell(phys, [format::forget_stream(stream)]);
+        }
+        Ok(format::table_of(get(phys, first)) + (stream as u64 & ((1 << format::SPLIT) - 1)) * 64)
+    }
+
+    /// The device in `slot` reaches nothing from now on, and no unit holds
+    /// anything of how it did; with an address space's last, its domain is
+    /// free for another.
+    fn detach(&mut self, phys: &Phys, slot: usize) {
+        let d = core::mem::replace(&mut self.devices[slot].root, 0);
+        let Attached { unit, stream, entry, .. } = self.devices[slot];
+        let [domain, devices, _] = header(d);
+        let vmid = get(phys, domain);
+        let u = &mut self.units[unit as usize];
+        set(phys, entry, format::ABORT);
+        publish(phys, u, entry, 8);
+        u.tell(phys, [format::forget_stream(stream), format::SYNC, format::forget_domain(vmid)]);
+        set(phys, devices, get(phys, devices) - 1);
+        if get(phys, devices) == 0 {
+            set(phys, domain, 0);
+            self.domains[vmid as usize / 64] &= !(1 << (vmid % 64));
+        }
+    }
+
+    /// Keep what the device in `slot` is refused out of the event queue, or
+    /// let it in again. Says whether that was not so already.
+    fn hush(&mut self, phys: &Phys, slot: usize, quiet: bool) -> bool {
+        let Attached { unit, stream, entry, .. } = self.devices[slot];
+        let word = get(phys, entry + 16);
+        if (word & format::RECORD == 0) == quiet {
+            return false;
+        }
+        set(phys, entry + 16, word ^ format::RECORD);
+        let u = &mut self.units[unit as usize];
+        publish(phys, u, entry + 16, 8);
+        u.tell(phys, [format::forget_stream(stream)]);
+        true
+    }
+
+    fn listen(&mut self) {
+        self.units[..self.n].iter_mut().for_each(Unit::listen);
+    }
 }
 
+/// `Hal::io_attach`.
 pub fn attach(phys: &Phys, id: u64, root: Paddr) -> Result<Paddr, Error> {
-    if top() == 0 || id >> 32 != 0 {
-        return Err(Error::Unsupported);
-    }
-    LOCK.lock();
-    // SAFETY: under `LOCK`.
-    let s = unsafe { &mut *STATE.0.get() };
-    let res = (|| -> Result<Paddr, Error> {
-        let (u_idx, sid) = resolve_unit(s, id).ok_or(Error::Unsupported)?;
-        let u = s.units[u_idx];
-        let skip = if s.four_levels { 0 } else { PAGE };
-        let ste_pa = u.strtab + (sid as u64) * 64;
-        // SAFETY: STE inside kernel-owned linear Stream Table under `LOCK`.
-        unsafe {
-            let ste = word(phys, ste_pa);
-            let old_w0 = ste.read_volatile();
-            let old_w2 = ste.add(2).read_volatile();
-            let old_w3 = ste.add(3).read_volatile();
-            let old_cfg = (old_w0 >> 1) & 7;
-            let old_root = if old_cfg == 0b110 { (old_w3 & 0x000F_FFFF_FFFF_F000) - skip } else { 0 };
-            if old_root == root {
-                return Ok(old_root);
+    let (Ok(id), true) = (u32::try_from(id), top() != 0) else { return Err(Error::Unsupported) };
+    locked(|s| {
+        Some((|| {
+            let (unit, stream) = s.stream(id).ok_or(Error::Unsupported)?;
+            let had = s.devices.iter().position(|d| d.root != 0 && d.id == id);
+            let old = had.map_or(0, |slot| s.devices[slot].root);
+            if old == root {
+                return Ok(old);
             }
-            let mut vmid = 0u64;
+            // What can fail comes before anything changes.
+            let mut place = None;
             if root != 0 {
-                vmid = *header(phys, root);
+                let slot = had.or_else(|| s.devices.iter().position(|d| d.root == 0)).ok_or(Error::NoMemory)?;
+                let entry = s.entry(phys, unit, stream)?;
+                let [domain, devices, units] = header(root);
+                let mut vmid = get(phys, domain);
                 if vmid == 0 {
-                    vmid = (1..DOMAINS).find(|d| s.domains[d / 64] & (1 << (d % 64)) == 0).ok_or(Error::NoMemory)? as u64;
+                    vmid = (1..DOMAINS).find(|d| s.domains[d / 64] & 1 << (d % 64) == 0).ok_or(Error::NoMemory)? as u64;
                     s.domains[vmid as usize / 64] |= 1 << (vmid % 64);
-                    *header(phys, root) = vmid;
+                    set(phys, domain, vmid);
+                    set(phys, units, 0);
+                    let at = s.shape.doorbell_entry(root);
+                    set(phys, at, s.doorbell);
+                    clean(phys, at, 8);
                 }
+                set(phys, devices, get(phys, devices) + 1);
+                set(phys, units, get(phys, units) | 1 << unit);
+                place = Some((slot, entry, vmid));
             }
-            if old_root != 0 {
-                let old_vmid = old_w2 & 0xFFFF;
-                // Transition safely through Abort (V=1, Config=0b000).
-                ste.write_volatile(1);
-                sync_mem(phys, u.coherent, ste_pa, 64);
-                submit_cmds(phys, &u, &[cmd_cfgi_ste(sid), cmd_tlbi_vmall(old_vmid)]);
-                let h = header(phys, old_root);
-                *h.add(1) -= 1;
-                if *h.add(1) == 0 {
-                    *h = 0;
-                    s.domains[old_vmid as usize / 64] &= !(1 << (old_vmid % 64));
-                }
+            if let Some(slot) = had {
+                s.detach(phys, slot);
             }
-            if root != 0 {
-                let (t0sz, sl0) = if s.four_levels { (16u64, 2u64) } else { (25u64, 1u64) };
-                let w2 = (vmid & 0xFFFF)
-                    | (t0sz << 32)
-                    | (sl0 << 38)
-                    | (1u64 << 40) // S2IR0 WB
-                    | (1u64 << 42) // S2OR0 WB
-                    | (3u64 << 44) // S2SH0 ISH
-                    | ((u.oas as u64 & 7) << 48)
-                    | (1u64 << 51) // S2AA64
-                    | (1u64 << 53) // S2AFFD
-                    | (1u64 << 56); // S2R
-                ste.add(2).write_volatile(w2);
-                ste.add(3).write_volatile((root + skip) & 0x000F_FFFF_FFFF_F000);
-                sync_mem(phys, u.coherent, ste_pa + 16, 16);
-                // Publish V=1, Config=0b110 (Stage-2 translate).
-                ste.write_volatile(1 | (0b110 << 1));
-                sync_mem(phys, u.coherent, ste_pa, 64);
-                submit_cmds(phys, &u, &[cmd_cfgi_ste(sid), cmd_tlbi_vmall(vmid)]);
-                *header(phys, root).add(1) += 1;
+            if let Some((slot, entry, vmid)) = place {
+                let u = &mut s.units[unit];
+                let words = format::translated(root, vmid, s.shape, u.size, u.coherent);
+                // The unit reads the entry in pieces: the rest of it is there,
+                // and what the unit held of it gone, before the word that
+                // makes it count.
+                (1..4).for_each(|i| set(phys, entry + i as u64 * 8, words[i]));
+                publish(phys, u, entry, 64);
+                u.tell(phys, [format::forget_stream(stream)]);
+                set(phys, entry, words[0]);
+                publish(phys, u, entry, 8);
+                u.tell(phys, [format::forget_stream(stream)]);
+                s.devices[slot] = Attached { root, id, unit: unit as u8, stream, entry };
             }
-            Ok(old_root)
-        }
-    })();
-    LOCK.unlock();
-    res
+            s.listen();
+            Ok(old)
+        })())
+    })
+    .unwrap_or(Err(Error::Unsupported))
 }
 
-pub fn flush(phys: &Phys, root: Paddr) {
-    if top() == 0 {
-        return;
-    }
-    LOCK.lock();
-    // SAFETY: under `LOCK`.
-    let (s, vmid) = unsafe { (&*STATE.0.get(), *header(phys, root)) };
-    if vmid != 0 {
-        for u in &s.units[..s.n] {
-            submit_cmds(phys, u, &[cmd_tlbi_vmall(vmid)]);
-        }
-    }
-    LOCK.unlock();
-}
-
-pub fn flush_range(phys: &Phys, root: Paddr, vaddr: u64, bits: u8) {
-    if top() == 0 {
-        return;
-    }
-    LOCK.lock();
-    // SAFETY: under `LOCK`.
-    let (s, vmid) = unsafe { (&*STATE.0.get(), *header(phys, root)) };
-    if vmid != 0 {
-        // Page-selective `CMD_TLBI_S2_IPA` for single 4 KiB pages; domain-wide for larger ranges.
-        let cmd = if bits == 12 { cmd_tlbi_s2_ipa(vmid, vaddr) } else { cmd_tlbi_vmall(vmid) };
-        for u in &s.units[..s.n] {
-            submit_cmds(phys, u, &[cmd]);
-        }
-    }
-    LOCK.unlock();
-}
-
-pub fn release(phys: &Phys, root: Paddr) {
-    if top() == 0 {
-        return;
-    }
-    LOCK.lock();
-    // SAFETY: under `LOCK`.
-    unsafe {
-        let s = &mut *STATE.0.get();
-        let vmid = *header(phys, root);
-        let skip = if s.four_levels { 0 } else { PAGE };
-        let target = root + skip;
+/// Have every unit that devices of `root` are behind do what `commands` gives
+/// for its domain.
+fn forget<I: Iterator<Item = [u64; 2]>>(phys: &Phys, root: Paddr, commands: impl Fn(u64, &Unit) -> I) {
+    locked(|s| {
+        let [domain, _, units] = header(root);
+        let vmid = get(phys, domain);
         if vmid != 0 {
-            for u in &s.units[..s.n] {
-                let mut detached = false;
-                for sid in 0..u.max_sids {
-                    let ste_pa = u.strtab + (sid as u64) * 64;
-                    let ste = word(phys, ste_pa);
-                    let w0 = ste.read_volatile();
-                    if ((w0 >> 1) & 7) == 0b110 && (ste.add(3).read_volatile() & 0x000F_FFFF_FFFF_F000) == target {
-                        ste.write_volatile(1);
-                        sync_mem(phys, u.coherent, ste_pa, 64);
-                        submit_cmds(phys, u, &[cmd_cfgi_ste(sid)]);
-                        detached = true;
-                    }
-                }
-                if detached {
-                    submit_cmds(phys, u, &[cmd_tlbi_vmall(vmid)]);
-                }
+            let units = get(phys, units);
+            for u in s.units[..s.n].iter_mut().enumerate().filter(|(i, _)| units >> i & 1 != 0).map(|(_, u)| u) {
+                u.tell(phys, commands(vmid, u));
             }
-            let h = header(phys, root);
-            *h = 0;
-            *h.add(1) = 0;
-            s.domains[vmid as usize / 64] &= !(1 << (vmid % 64));
         }
-    }
-    LOCK.unlock();
+    });
 }
 
+/// `Hal::io_flush`.
+pub fn flush(phys: &Phys, root: Paddr) {
+    forget(phys, root, |vmid, _| [format::forget_domain(vmid)].into_iter());
+}
+
+/// `Hal::io_flush_range`.
+pub fn flush_range(phys: &Phys, root: Paddr, vaddr: u64, bits: u8, tables: u8) {
+    forget(phys, root, |vmid, u| format::forget_range(vmid, vaddr, bits, tables != 0, u.ranges));
+}
+
+/// `Hal::io_release`.
+pub fn release(phys: &Phys, root: Paddr) {
+    locked(|s| {
+        for slot in 0..DEVICES {
+            if s.devices[slot].root == root {
+                s.detach(phys, slot);
+            }
+        }
+        s.listen();
+    });
+}
+
+/// `Hal::io_taken`.
+pub fn taken(phys: &Phys, root: Paddr) {
+    locked(|s| {
+        for slot in 0..DEVICES {
+            if s.devices[slot].root == root {
+                s.hush(phys, slot, false);
+            }
+        }
+        s.listen();
+    });
+}
+
+/// The device address space device `id` is attached to now.
+pub fn space_of(id: u32) -> Paddr {
+    locked(|s| s.devices.iter().find(|d| d.root != 0 && d.id == id).map_or(0, |d| d.root))
+}
+
+/// The address device `id` writes to for the ITS's register at `register`.
+pub fn message_address(id: u64, register: u64) -> u64 {
+    locked(|s| u32::try_from(id).ok().and_then(|id| s.stream(id)).map(|_| s.shape.doorbell() | register & (PAGE - 1))).unwrap_or(register)
+}
+
+/// Whether interrupt `intid` is a unit's.
 pub fn is_event_irq(intid: u32) -> bool {
-    if top() == 0 || intid < super::gic::SPI_BASE {
+    if top() == 0 {
         return false;
     }
-    // SAFETY: `units[..n]` is immutable after boot.
+    // SAFETY: the units' interrupts do not change after boot.
     let s = unsafe { &*STATE.0.get() };
-    s.units[..s.n].iter().any(|u| u.event_gsiv == intid)
+    s.units[..s.n].iter().any(|u| u.event_gsiv == intid || u.error_gsiv == intid)
 }
 
+/// The units' interrupt: read their queues.
 pub fn fault(phys: &Phys) -> Refused {
-    let mut out = Refused { sids: [0; 8], n: 0 };
-    if top() == 0 {
-        return out;
-    }
-    LOCK.lock();
-    // SAFETY: under `LOCK`.
-    let s = unsafe { &*STATE.0.get() };
-    let qsize = 1u32 << LOG2_EVTQ;
-    let idx_mask = qsize - 1;
-    let wrap_bit = qsize;
-    for (u_idx, u) in s.units[..s.n].iter().enumerate() {
-        let mut cons = r32(u.mmio, EVENTQ_CONS);
-        let prod = r32(u.mmio, EVENTQ_PROD);
-        let mut budget = 64u32;
-        while (cons & (wrap_bit | idx_mask)) != (prod & (wrap_bit | idx_mask)) && budget > 0 {
-            budget -= 1;
-            let slot = (cons & idx_mask) as u64;
-            let at = u.evtq + slot * 32;
-            // SAFETY: event queue slot owned by kernel.
-            let w0 = unsafe { word(phys, at).read_volatile() };
-            let sid = (w0 >> 32) as u32;
-            let encoded = ((u_idx as u32) << 24) | (sid & 0x00FF_FFFF);
-            if !out.sids[..out.n].contains(&encoded) && out.n < out.sids.len() {
-                out.sids[out.n] = encoded;
-                out.n += 1;
+    let mut out = Refused::default();
+    let (k, now) = (super::kernel(), super::kernel().hal.now());
+    locked(|s| {
+        for i in 0..s.n {
+            let failed = r32(&s.units[i], GERROR);
+            if failed != r32(&s.units[i], GERRORN) {
+                w32(&s.units[i], GERRORN, failed);
+                report(k, now, format_args!("the SMMU at {:#x} reports an error of its own ({failed:#x})", s.units[i].base));
             }
-            let next_idx = (cons + 1) & idx_mask;
-            let next_wrap = if next_idx == 0 { (cons ^ wrap_bit) & wrap_bit } else { cons & wrap_bit };
-            cons = next_wrap | next_idx;
+            // As many as the queue holds: a device that logs as fast as this
+            // reads does not keep the processor.
+            let mut left = 1u32 << EVENTS;
+            let mut unheard = false;
+            let mut quieted = None;
+            let mut written = r32(&s.units[i], EVENTQ_PROD);
+            if (written ^ r32(&s.units[i], EVENTQ_CONS)) & OVERFLOWED != 0 {
+                report(k, now, format_args!("the SMMU's event queue was full: refused accesses went unreported"));
+            }
+            loop {
+                let u = &mut s.units[i];
+                if u.head.is(written) {
+                    // One that comes after this raises the interrupt again.
+                    u.heard(written);
+                    written = r32(u, EVENTQ_PROD);
+                    if u.head.is(written) {
+                        break;
+                    }
+                }
+                if left == 0 {
+                    unheard = true;
+                    break;
+                }
+                left -= 1;
+                let at = u.events + u.head.index() * 32;
+                if !u.coherent {
+                    super::clean_inv_poc(phys.ptr(at) as u64, 32);
+                }
+                // SAFETY: a barrier: the event is read after the register
+                // that says it is there.
+                unsafe { core::arch::asm!("dmb oshld", options(nostack, preserves_flags)) }
+                let words = [0, 1, 2].map(|w| get(phys, at + w * 8));
+                u.head = u.head.next();
+                let event = format::event(words);
+                let Event::Access { stream, .. } = event else {
+                    s.refused(phys, i, event, words[0] & 0xFF, now, &mut out);
+                    unheard = true;
+                    continue;
+                };
+                // The rest of what one request was refused.
+                if quieted != Some(stream) {
+                    s.refused(phys, i, event, words[0] & 0xFF, now, &mut out);
+                    quieted = Some(stream);
+                }
+            }
+            let u = &mut s.units[i];
+            u.heard(written);
+            if unheard {
+                u.hear(u.hears & !HEAR_EVENTS);
+            }
         }
-        w32(u.mmio, EVENTQ_CONS, cons);
-    }
-    LOCK.unlock();
+    });
     out
 }
 
-pub fn space_of(phys: &Phys, encoded: u32) -> Paddr {
-    if top() == 0 {
-        return 0;
-    }
-    let u_idx = (encoded >> 24) as usize;
-    let sid = encoded & 0x00FF_FFFF;
-    LOCK.lock();
-    // SAFETY: under `LOCK`.
-    let s = unsafe { &*STATE.0.get() };
-    let root = if u_idx < s.n && sid < s.units[u_idx].max_sids {
-        let u = s.units[u_idx];
-        let skip = if s.four_levels { 0 } else { PAGE };
-        // SAFETY: STE inside kernel-owned linear Stream Table.
-        unsafe {
-            let ste = word(phys, u.strtab + (sid as u64) * 64);
-            if ((ste.read_volatile() >> 1) & 7) == 0b110 { (ste.add(3).read_volatile() & 0x000F_FFFF_FFFF_F000) - skip } else { 0 }
+impl State {
+    /// Report `event`, of kind `code`, of unit `unit`. What page tables refused
+    /// a device is kept out of the queue from here until its attacher has
+    /// looked; nothing keeps out the rest.
+    fn refused(&mut self, phys: &Phys, unit: usize, event: Event, code: u64, now: u64, out: &mut Refused) {
+        let k = super::kernel();
+        let (Event::Access { stream, .. } | Event::Other { stream, .. }) = event;
+        // One that is found nowhere was attached when it was refused.
+        let Some(slot) = self.devices.iter().position(|d| d.root != 0 && d.unit as usize == unit && d.stream == stream) else { return };
+        if matches!(event, Event::Access { .. }) && !self.hush(phys, slot, true) {
+            // Logged before the unit was told to be quiet about it.
+            return;
         }
-    } else {
-        0
-    };
-    LOCK.unlock();
-    root
+        let id = self.devices[slot].id;
+        out.add(id);
+        let name = Bdf(id as u16);
+        match event {
+            Event::Access { address, write, .. } => {
+                let what = if write { "write" } else { "read" };
+                report(k, now, format_args!("device {name} was refused a {what} at {address:#x} (SMMU event {code:#x})"));
+            }
+            Event::Other { address, .. } => {
+                report(k, now, format_args!("device {name} was refused a request at {address:#x} (SMMU event {code:#x})"));
+            }
+        }
+    }
 }

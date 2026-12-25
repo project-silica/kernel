@@ -1,4 +1,4 @@
-//! `libsys`: the system library (`spec/ARCHITECTURE.md` section 4). Programs
+//! `libsys`: the system library (`spec/SPEC.md` section 3). Programs
 //! reach the kernel only through the functions here; syscall numbers and
 //! register layouts are private to this crate and the kernel.
 //!
@@ -53,7 +53,7 @@ pub use silica_abi::{
     THREAD_INACTIVE, THREAD_RECEIVING, THREAD_REGS_WORDS, THREAD_REPLY, THREAD_RUNNABLE, THREAD_SENDING, ThreadRegsBuf,
 };
 
-/// Platform API level (`spec/CI_RELEASE.md` section 7).
+/// Platform API level (`spec/SPEC.md` section 6.4).
 pub const API_LEVEL: u32 = 0;
 
 /// The result of a kernel operation.

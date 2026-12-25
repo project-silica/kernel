@@ -17,21 +17,23 @@ pub const TABLE: usize = ENTRIES * ENTRY;
 /// lies in an entry.
 pub const ESP: [u8; 16] = [0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B];
 
-/// CRC-32 (IEEE, reflected), as the GPT uses: `crc32(!0, ..)` over each
-/// run of bytes in turn, then the complement.
-fn crc32_more(mut c: u32, bytes: &[u8]) -> u32 {
+/// Continue a CRC-32 (IEEE, reflected) from `state` over `bytes` (start
+/// with `!0`, finish with `!`). A bit at a time and no table: programs have
+/// one that uses the processor's instructions (`silica_accel::crc32`).
+#[inline]
+pub fn crc32_update(mut state: u32, bytes: &[u8]) -> u32 {
     for &b in bytes {
-        c ^= b as u32;
+        state ^= b as u32;
         for _ in 0..8 {
-            c = if c & 1 != 0 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 };
+            state = state >> 1 ^ (0xEDB8_8320 & (state & 1).wrapping_neg());
         }
     }
-    c
+    state
 }
 
 /// CRC-32 (IEEE, reflected) of `bytes`.
 pub fn crc32(bytes: &[u8]) -> u32 {
-    !crc32_more(!0, bytes)
+    !crc32_update(!0, bytes)
 }
 
 fn le32(b: &[u8], at: usize) -> u32 {
@@ -68,8 +70,9 @@ impl Header {
 
 /// The header in `block` (block 1 of a disk of `disk_blocks` blocks, as
 /// many bytes as a block has, at least 512): `Ok(None)` when the disk has
-/// no GPT, `Err` when what it has is not one.
-pub fn header(block: &[u8], disk_blocks: u64) -> Result<Option<Header>, &'static str> {
+/// no GPT, `Err` when what it has is not one. `crc` continues a CRC-32:
+/// [`crc32_update`], or a hardware one.
+pub fn header(block: &[u8], disk_blocks: u64, crc: impl Fn(u32, &[u8]) -> u32) -> Result<Option<Header>, &'static str> {
     if block.len() < 512 || &block[..8] != b"EFI PART" {
         return Ok(None);
     }
@@ -78,7 +81,7 @@ pub fn header(block: &[u8], disk_blocks: u64) -> Result<Option<Header>, &'static
         return Err("its GPT header's size is not one a header has");
     }
     // The checksum is of the header with zeros where the checksum lies.
-    let sum = !crc32_more(crc32_more(crc32_more(!0, &block[..16]), &[0; 4]), &block[20..size]);
+    let sum = !crc(crc(crc(!0, &block[..16]), &[0; 4]), &block[20..size]);
     if sum != le32(block, 16) {
         return Err("its GPT header's checksum is wrong");
     }
@@ -105,8 +108,8 @@ pub fn header(block: &[u8], disk_blocks: u64) -> Result<Option<Header>, &'static
 /// the backup (the disk's last block), which says where it is itself (UEFI
 /// 2.10 5.3.2: a header found at one place that names another is not this
 /// one).
-pub fn header_at(block: &[u8], disk_blocks: u64, at: u64) -> Result<Option<Header>, &'static str> {
-    let h = header(block, disk_blocks)?;
+pub fn header_at(block: &[u8], disk_blocks: u64, at: u64, crc: impl Fn(u32, &[u8]) -> u32) -> Result<Option<Header>, &'static str> {
+    let h = header(block, disk_blocks, crc)?;
     if h.is_some() && le64(block, 24) != at {
         return Err("its GPT header names another block as its own");
     }
@@ -140,9 +143,13 @@ impl Entry<'_> {
 /// The entries in use in `bytes` (at least [`Header::entries_len`] of
 /// them, as read from [`Header::entries_at`]), in table order; `Err` when
 /// they were not all read or their checksum is wrong.
-pub fn entries<'a>(h: &Header, bytes: &'a [u8]) -> Result<impl Iterator<Item = Entry<'a>> + use<'a>, &'static str> {
+pub fn entries<'a, C: Fn(u32, &[u8]) -> u32>(
+    h: &Header,
+    bytes: &'a [u8],
+    crc: C,
+) -> Result<impl Iterator<Item = Entry<'a>> + use<'a, C>, &'static str> {
     let bytes = bytes.get(..h.entries_len()).ok_or("its GPT entries were not all read")?;
-    if crc32(bytes) != h.entries_crc {
+    if !crc(!0, bytes) != h.entries_crc {
         return Err("its GPT entries' checksum is wrong");
     }
     Ok(bytes.chunks_exact(h.entry_bytes).enumerate().filter_map(|(index, e)| {

@@ -24,13 +24,13 @@ mod tests {
             let blocks = 100_000;
             let (primary, backup, entries) = table(block, blocks);
             let (first, last) = usable(block, blocks).unwrap();
-            let h = header_at(&primary, blocks, 1).unwrap().unwrap();
+            let h = header_at(&primary, blocks, 1, crc32_update).unwrap().unwrap();
             assert_eq!((h.entries_at, h.count, h.entry_bytes, h.first_usable, h.last_usable), (2, ENTRIES, ENTRY, first, last));
-            let b = header_at(&backup, blocks, blocks - 1).unwrap().unwrap();
+            let b = header_at(&backup, blocks, blocks - 1, crc32_update).unwrap().unwrap();
             assert_eq!(b.entries_at, blocks - 1 - table_blocks(block));
             assert_eq!(b.entries_at, last + 1);
             // Each copy says where it is.
-            assert!(header_at(&backup, blocks, 1).is_err());
+            assert!(header_at(&backup, blocks, 1, crc32_update).is_err());
             let got: std::vec::Vec<_> = entries_of(&h, &entries);
             assert_eq!(got.len(), 2);
             assert_eq!((got[0].0, got[0].1, got[0].2), (ESP, first, Some(100)));
@@ -40,7 +40,7 @@ mod tests {
     }
 
     fn entries_of(h: &Header, bytes: &[u8]) -> std::vec::Vec<([u8; 16], u64, Option<u64>, std::string::String)> {
-        entries(h, bytes)
+        entries(h, bytes, crc32_update)
             .unwrap()
             .map(|e| {
                 let units = e.name.as_chunks::<2>().0.iter().map(|u| u16::from_le_bytes(*u)).take_while(|u| *u != 0);
@@ -53,19 +53,19 @@ mod tests {
     fn a_changed_bit_is_no_table() {
         let blocks = 4096;
         let (primary, _, mut entries) = table(512, blocks);
-        let h = header(&primary, blocks).unwrap().unwrap();
+        let h = header(&primary, blocks, crc32_update).unwrap().unwrap();
         for bit in (0..92 * 8).filter(|b| !(0..64).contains(b)) {
             let mut p = primary.clone();
             p[bit / 8] ^= 1 << (bit % 8);
-            assert!(header(&p, blocks).is_err(), "bit {bit}");
+            assert!(header(&p, blocks, crc32_update).is_err(), "bit {bit}");
         }
         // Without its signature it is no GPT at all.
         let mut p = primary.clone();
         p[0] ^= 1;
-        assert_eq!(header(&p, blocks), Ok(None));
+        assert_eq!(header(&p, blocks, crc32_update), Ok(None));
         entries[40] ^= 1;
-        assert!(silica_formats::gpt::entries(&h, &entries).is_err());
-        assert!(silica_formats::gpt::entries(&h, &entries[..TABLE - 1]).is_err());
+        assert!(silica_formats::gpt::entries(&h, &entries, crc32_update).is_err());
+        assert!(silica_formats::gpt::entries(&h, &entries[..TABLE - 1], crc32_update).is_err());
     }
 
     #[test]

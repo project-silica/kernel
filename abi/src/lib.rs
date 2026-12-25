@@ -1,7 +1,7 @@
 //! The kernel ABI: everything the kernel and `libsys` must agree on.
 //!
-//! Applications never use these numbers directly (`spec/ARCHITECTURE.md`
-//! section 4); they call `libsys`. The numbers may change between kernel
+//! Applications never use these numbers directly (`spec/SPEC.md`
+//! section 3); they call `libsys`. The numbers may change between kernel
 //! versions, together with the `libsys` that ships beside the kernel.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -468,7 +468,7 @@ pub const CALL_TIMEOUT_SHIFT: u32 = 32;
 /// `Call`: the bits of `a0` that name the endpoint.
 pub const CALL_SLOT: u64 = (1 << CALL_TIMEOUT_SHIFT) - 1;
 
-/// The kernel object types (`spec/ARCHITECTURE.md` section 6).
+/// The kernel object types (`spec/SPEC.md` section 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ObjectType {

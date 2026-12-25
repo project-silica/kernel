@@ -11,7 +11,7 @@ pub const fn features(_: &[u64; 4]) -> Features {
 }
 
 pub use crate::chacha20::block_in_words as chacha20_block;
-pub use crate::lanes::{Doubles, Words};
+pub use crate::lanes::{Bytes, Doubles, Half, Words};
 
 /// The portable compression: nothing better is named yet.
 pub fn blake2s(h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool) {

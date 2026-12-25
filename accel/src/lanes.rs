@@ -1,6 +1,81 @@
-//! Eight words and four double words worked on at once, in arrays: what an
+//! 32 bytes, eight words and four double words worked on at once, in arrays: what an
 //! architecture without its own (`arch/`) uses, and what the others are
 //! tested against. Arithmetic wraps.
+
+/// Thirty-two bytes. What is asked of lanes (`or`, `any`, `first`) is
+/// asked of those that are not zero.
+#[derive(Clone, Copy)]
+pub struct Bytes([u8; 32]);
+
+/// The first or the second sixteen of them.
+pub type Half = [u64; 2];
+
+impl Bytes {
+    fn each(self, o: Bytes, f: impl Fn(u8, u8) -> u8) -> Bytes {
+        Bytes(core::array::from_fn(|i| f(self.0[i], o.0[i])))
+    }
+    #[inline(always)]
+    pub fn splat(b: u8) -> Bytes {
+        Bytes([b; 32])
+    }
+    /// The first sixteen.
+    #[inline(always)]
+    pub fn half(self) -> Half {
+        let word = |i: usize| u64::from_ne_bytes(core::array::from_fn(|b| self.0[i * 8 + b]));
+        [word(0), word(1)]
+    }
+    /// # Safety
+    /// `p` is readable for 32 bytes.
+    #[inline(always)]
+    pub unsafe fn load(p: *const u8) -> Bytes {
+        // SAFETY: the caller's contract; bytes need no alignment.
+        unsafe { Bytes(p.cast::<[u8; 32]>().read()) }
+    }
+    /// [`Bytes::load`] of a whole aligned vector only some of which is the
+    /// program's.
+    ///
+    /// # Safety
+    /// `p` is a multiple of 32, and one of the bytes can be read.
+    #[inline(always)]
+    pub unsafe fn load_whole(p: *const u8) -> Bytes {
+        // SAFETY: the page that holds one of them holds all.
+        unsafe { Bytes(p.cast::<[u8; 32]>().read_volatile()) }
+    }
+    /// # Safety
+    /// `p` is writable for 32 bytes.
+    #[inline(always)]
+    pub unsafe fn store(self, p: *mut u8) {
+        // SAFETY: the caller's contract; bytes need no alignment.
+        unsafe { p.cast::<[u8; 32]>().write(self.0) }
+    }
+    #[inline(always)]
+    pub fn or(self, o: Bytes) -> Bytes {
+        self.each(o, |a, b| a | b)
+    }
+    #[inline(always)]
+    pub fn and(self, o: Bytes) -> Bytes {
+        self.each(o, |a, b| a & b)
+    }
+    /// All ones where the two are the same, zero elsewhere.
+    #[inline(always)]
+    pub fn same(self, o: Bytes) -> Bytes {
+        self.each(o, |a, b| if a == b { 0xFF } else { 0 })
+    }
+    /// Zero where the two are the same, and nowhere else.
+    #[inline(always)]
+    pub fn differ(self, o: Bytes) -> Bytes {
+        self.each(o, |a, b| a ^ b)
+    }
+    #[inline(always)]
+    pub fn any(self) -> bool {
+        self.0.iter().any(|b| *b != 0)
+    }
+    /// The first lane that is not zero. One is.
+    #[inline(always)]
+    pub fn first(self) -> usize {
+        self.0.iter().position(|b| *b != 0).unwrap_or(32)
+    }
+}
 
 /// Eight 32-bit words.
 #[derive(Clone, Copy)]

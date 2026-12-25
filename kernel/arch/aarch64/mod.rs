@@ -932,14 +932,17 @@ impl Hal for Arm {
     fn io_flush(&self, phys: &Phys, root: Paddr) {
         smmuv3::flush(phys, root);
     }
-    fn io_flush_range(&self, phys: &Phys, root: Paddr, vaddr: u64, bits: u8) {
-        smmuv3::flush_range(phys, root, vaddr, bits);
+    fn io_flush_range(&self, phys: &Phys, root: Paddr, vaddr: u64, bits: u8, tables: u8) {
+        smmuv3::flush_range(phys, root, vaddr, bits, tables);
     }
     fn io_clean(&self, phys: &Phys, pa: Paddr, len: usize) {
         smmuv3::clean(phys, pa, len);
     }
     fn io_release(&self, phys: &Phys, root: Paddr) {
         smmuv3::release(phys, root);
+    }
+    fn io_taken(&self, phys: &Phys, root: Paddr) {
+        smmuv3::taken(phys, root);
     }
 
     /// The kernel lives in TTBR1: a user root starts empty.
@@ -1345,7 +1348,8 @@ impl Hal for Arm {
         its::release(line);
     }
     fn msi_route(&self, line: usize, cpu: usize, source: u64) -> Option<(u64, u64)> {
-        its::route(line, cpu, source)
+        let (register, event) = its::route(line, cpu, source)?;
+        Some((smmuv3::message_address(source, register), event))
     }
 
     fn power_off(&self, status: u64) {
@@ -1367,8 +1371,23 @@ impl Hal for Arm {
 // ---- entry from user mode ----------------------------------------------------
 
 /// An exception from EL0: `kind` 0 synchronous (SVC or a fault), 1 interrupt.
-extern "C" fn user_trap(kind: u64) {
+/// It does not return: it schedules and goes to `restore_user` itself, as
+/// amd64's entries do, and keeps no register for a caller it never goes
+/// back to.
+extern "C" fn user_trap(kind: u64) -> ! {
     let k = kernel();
+    handle_trap(k, kind);
+    k.schedule();
+    percpu().mode.leave_to_user();
+    k.leave();
+    // SAFETY: `restore_user` loads the scheduled thread's frame and returns
+    // to user mode; it takes nothing from this stack, and puts the stack
+    // pointer back to its top for the next entry.
+    unsafe { asm!("b {r}", r = sym cpu::restore_user, options(noreturn)) }
+}
+
+#[inline(always)]
+fn handle_trap(k: &'static Kernel<Arm>, kind: u64) {
     // The entry stub has saved the frame and marked whether a system call
     // saved it (REG_BY_SVC).
     percpu().mode.enter_kernel();
@@ -1478,14 +1497,14 @@ fn irq(locked: bool) {
             id if smmuv3::is_event_irq(id) => {
                 gic::end(id);
                 let refused = smmuv3::fault(&k.phys);
-                if refused.n != 0 {
-                    let space_of = |sid| smmuv3::space_of(&k.phys, sid);
+                if !refused.devices().is_empty() {
+                    let space_of = smmuv3::space_of;
                     if locked {
-                        k.device_faults(&refused.sids[..refused.n], space_of);
+                        k.device_faults(refused.devices(), space_of);
                     } else {
                         percpu().mode.enter_kernel();
                         k.enter();
-                        k.device_faults(&refused.sids[..refused.n], space_of);
+                        k.device_faults(refused.devices(), space_of);
                         percpu().mode.idle();
                         k.leave();
                     }
@@ -1522,6 +1541,8 @@ extern "C" fn irq_idle() {
     irq(false);
 }
 
+/// The way out of the kernel for a processor that was not entered from user
+/// mode (`exit_to_user`).
 extern "C" fn schedule_rust() {
     let k = kernel();
     k.schedule();
@@ -1648,7 +1669,7 @@ extern "C" fn kmain(info: u64) -> ! {
     }
     its::enable_processor(0, gicr, gicr_phys);
     if cmdline.get("iommu") != Some(b"off") {
-        smmuv3::init(iort, &k.phys, table, map_device_range);
+        smmuv3::init(iort, &k.phys, table, its_ok.then_some(m.its + 0x1_0000), map_device_range);
     }
     let regions = table.as_slice();
 
@@ -1683,7 +1704,7 @@ extern "C" fn kmain(info: u64) -> ! {
     let width = [32u32, 36, 40, 42, 44, 48, 52].get((parange & 0xF) as usize).copied().unwrap_or(48).min(48);
     let top = regions.last().map_or(0, |r| r.base + r.len).max(1 << width);
     let uart = spcr_uart(bi.rsdp).unwrap_or(0) & !0xFFF;
-    let mut reserved = [(0u64, 0u64); 3 + MAX_GICR_REGIONS];
+    let mut reserved = [(0u64, 0u64); 3 + MAX_GICR_REGIONS + smmuv3::MAX_UNITS];
     let mut res_n = 0;
     reserved[res_n] = (m.gicd, m.gicd + 0x1_0000);
     res_n += 1;
@@ -1697,6 +1718,10 @@ extern "C" fn kmain(info: u64) -> ! {
     }
     for &(base, len) in &m.gicr[..m.gicr_count] {
         reserved[res_n] = (base, base + len);
+        res_n += 1;
+    }
+    for unit in smmuv3::registers() {
+        reserved[res_n] = unit;
         res_n += 1;
     }
     match kernel_core::boot::entropy_verdict(bi.entropy_sources, cmdline.get("entropy")) {
@@ -1752,7 +1777,7 @@ extern "C" fn kmain(info: u64) -> ! {
         regions,
         elf: image,
         machine: kernel_core::elf::EM_AARCH64,
-        // The GIC and the kernel's console stay with the kernel.
+        // The GIC, the SMMUs and the kernel's console stay with the kernel.
         reserved: &reserved[..res_n],
         device_top: top,
         ports: false,

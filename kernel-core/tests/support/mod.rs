@@ -15,6 +15,15 @@ use silica_abi::root::{RootInfo, SLOT_ASPACE, UntypedDesc};
 use silica_abi::{Error, ObjectType, Rights, Syscall};
 use std::cell::{Cell, RefCell};
 
+/// Run `f` with `pages` pages of zeroed physical memory, from address 0.
+pub fn with_memory<R>(pages: usize, f: impl FnOnce(&Phys) -> R) -> R {
+    let mut memory = vec![0u64; pages * 512];
+    // SAFETY: `memory` outlives the call `phys` is lent for, and is reached
+    // through it only.
+    let phys = unsafe { Phys::new(memory.as_mut_ptr().cast()) };
+    f(&phys)
+}
+
 /// Physical address of the first byte of the host machine's memory.
 pub const RAM_BASE: u64 = 0x10_0000;
 /// The boot secret the test machines are booted with: no byte repeated,
@@ -103,6 +112,9 @@ pub struct TestHal {
     pub io_large: Cell<bool>,
     pub attached: RefCell<std::collections::BTreeMap<u64, Paddr>>,
     pub io_flushes: Cell<u64>,
+    /// The last range it was told to forget: where, its size, and what the
+    /// page tables freed with it translated.
+    pub io_forgot: Cell<(u64, u8, u8)>,
     pub io_cleans: Cell<u64>,
     pub icache_syncs: Cell<u64>,
     pub has_pke: Cell<bool>,
@@ -245,6 +257,10 @@ impl Hal for TestHal {
     fn io_flush(&self, _phys: &Phys, root: Paddr) {
         assert!(self.attached.borrow().values().any(|r| *r == root), "a flush for an address space no device uses");
         self.io_flushes.set(self.io_flushes.get() + 1);
+    }
+    fn io_flush_range(&self, phys: &Phys, root: Paddr, vaddr: u64, bits: u8, tables: u8) {
+        self.io_flush(phys, root);
+        self.io_forgot.set((vaddr, bits, tables));
     }
     fn io_clean(&self, _phys: &Phys, _pa: Paddr, len: usize) {
         assert!(len > 0);
@@ -617,17 +633,17 @@ impl Machine {
         e
     }
 
-    /// A translation some processor has cached that allows what the address
-    /// space does not: a page it no longer has there, or a right it took
-    /// away. (One given since may still fault, and is then looked up again.)
+    /// A translation some processor has cached that is not the address
+    /// space's: a page it no longer has there, a right it took away, or one
+    /// it gave, for want of which a thread that may use the page would fault.
     pub fn stale(&self) -> Option<(usize, Paddr, u64)> {
-        let allows_more = |cached: u64, now: u64| {
+        let differs = |cached: u64, now: u64| {
             !TestHal::pte_present(now)
                 || TestHal::pte_addr(cached) != TestHal::pte_addr(now)
-                || !TestHal::pte_meta(now).0.has(TestHal::pte_meta(cached).0)
+                || TestHal::pte_meta(now).0 != TestHal::pte_meta(cached).0
         };
         let tlb = self.k.hal.tlb.borrow();
-        tlb.iter().find(|((_, root, va), e)| allows_more(**e, self.leaf(root - 4096, *va))).map(|(k, _)| *k)
+        tlb.iter().find(|((_, root, va), e)| differs(**e, self.leaf(root - 4096, *va))).map(|(k, _)| *k)
     }
 
     /// A machine with a device-memory region up to `device_top` (exposing
@@ -671,6 +687,7 @@ impl Machine {
             io_large: Cell::new(true),
             attached: RefCell::new(std::collections::BTreeMap::new()),
             io_flushes: Cell::new(0),
+            io_forgot: Cell::new((0, 0, 0)),
             io_cleans: Cell::new(0),
             icache_syncs: Cell::new(0),
             has_pke: Cell::new(false),
@@ -778,13 +795,15 @@ impl Machine {
     pub fn raw(&self, n: u64, a: [u64; 6]) -> SysResult {
         let t = self.k.current();
         let r = self.k.regs(t);
+        r[TestHal::SYS].set(n);
+        for i in 0..6 {
+            r[TestHal::ARG[i]].set(a[i]);
+        }
         loop {
+            // As the instruction does: what a call made again finds in the
+            // other registers is what the kernel left there.
             r[TestHal::IP].set(0x40_0002);
-            r[TestHal::SYS].set(n);
             r[TestHal::BY_SYSCALL].set(1);
-            for i in 0..6 {
-                r[TestHal::ARG[i]].set(a[i]);
-            }
             self.k.enter();
             self.k.syscall();
             self.k.leave();

@@ -8,7 +8,7 @@
 //! if not, so a caller never names an architecture or a processor model.
 //!
 //! What every processor of an architecture has needs no such choice: `float`
-//! takes it when the program is built.
+//! and `mem` take it when the program is built.
 //!
 //! To add an operation: a portable version here, its versions under
 //! `arch/`, and a line in the test `every_operation_has_a_known_choice`.
@@ -21,6 +21,7 @@ pub mod crc32;
 pub mod float;
 #[allow(dead_code, reason = "an architecture may have its own")]
 mod lanes;
+pub mod mem;
 pub mod poly1305;
 pub mod sha256;
 

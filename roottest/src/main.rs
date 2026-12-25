@@ -1394,7 +1394,7 @@ fn smp_stress(rounds: u64, revoke: bool) -> T {
                 ENOUGH.store(1, SeqCst);
             }
             // A revoke fails the calls in flight through the capability
-            // (spec/ARCHITECTURE.md section 6, IPC). Revoking again before
+            // (spec/SPEC.md section 3, IPC). Revoking again before
             // any call could finish would starve the clients by design, so
             // the capability stays granted for 20 microseconds: longer than
             // a cross-processor round trip, short enough that thousands of
@@ -1428,6 +1428,59 @@ fn t_smp_stress() -> T {
 
 fn t_smp_revoke() -> T {
     smp_stress(1_000_000, true)
+}
+
+/// Blocks [`clear_thread`] has had the kernel clear; `u64::MAX`: it failed.
+static CLEARED: AtomicU64 = AtomicU64::new(0);
+
+/// A thread that has a large frame made again and again, and with it the
+/// kernel clear it. `arg`: the frame's slot; its Untyped is in the one before.
+extern "C" fn clear_thread(arg: u64) -> ! {
+    let (ut, frame) = (Cap((arg & 0xFFFF_FFFF) - 1), arg & 0xFFFF_FFFF);
+    loop {
+        // SAFETY: a frame mapped nowhere, the one thing made from its Untyped.
+        if retype(ut, ObjectType::Frame, CLEAR_BITS, SPACE, frame, 1).is_err() || unsafe { cap_revoke(ut) }.is_err() {
+            CLEARED.store(u64::MAX, SeqCst);
+            finish(arg);
+        }
+        CLEARED.fetch_add(1, SeqCst);
+    }
+}
+
+const CLEAR_BITS: u8 = 25;
+
+/// A processor that clears a large block for a program stops at every
+/// 256 KiB for whoever waits for its lock, and that one must have it then.
+/// The program made its call again and took the lock back first, each time
+/// until the whole block was clear: a call on another processor that takes
+/// every lock waited 50 ms (the parallel compiler run, 2026-12-23).
+fn t_smp_clear() -> T {
+    need_cpus(2)?;
+    let _ut = new(ObjectType::Untyped, CLEAR_BITS);
+    let (cleared, moved) = (slot(), [slot(), slot()]);
+    let ep = new(ObjectType::Endpoint, 0);
+    cap_derive(SPACE, moved[0], ep, Rights::ALL, 0).map_err(|_| "copy")?;
+    CLEARED.store(0, SeqCst);
+    let (t, _) = spawn_on(1, clear_thread, cleared, Cap::NONE);
+    wait_for(&CLEARED, 1)?;
+    let mut calls = 0u64;
+    let from = CLEARED.load(SeqCst);
+    // Few enough that the time they take is within what the context has in
+    // hand (`GLOBAL_BURST_NS`).
+    while calls < 64 && CLEARED.load(SeqCst) != u64::MAX {
+        let (s, d) = (moved[(calls % 2) as usize], moved[(calls % 2 ^ 1) as usize]);
+        cap_move(SPACE, d, Cap(s)).map_err(|_| "move")?;
+        calls += 1;
+    }
+    let blocks = CLEARED.load(SeqCst);
+    // SAFETY: the test's own thread, which holds nothing.
+    let _ = unsafe { cap_delete(t) };
+    if blocks == u64::MAX {
+        return Err("the clearing thread's calls failed");
+    }
+    println!("smp_clear: {calls} calls that take every lock while {} blocks of {} MiB were cleared", blocks - from, 1 << (CLEAR_BITS - 20));
+    // A block is 128 stops: a call waits for one of them, or two.
+    if blocks - from > 8 { Err("a call waited until a whole block was clear") } else { Ok(()) }
 }
 
 static TIMEOUT_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -1783,7 +1836,7 @@ fn bench_unmap_shared() {
 
 fn bench_timer() {
     let n = new(ObjectType::Notification, 0);
-    // As many as every other micro-benchmark takes (spec/TESTING.md 4.1),
+    // As many as every other micro-benchmark takes (spec/SPEC.md section 6.3),
     // so the 99th percentile rests on a hundred samples, not five.
     let count = 10_000;
     for i in 0..count {
@@ -1801,7 +1854,7 @@ fn bench_timer() {
 /// 2 ms (the last bucket holds everything later; the maximum is kept apart).
 static LATENCY: [AtomicU64; 20_001] = [const { AtomicU64::new(0) }; 20_001];
 
-/// Scheduling latency under load (spec/TESTING.md section 4.2): every
+/// Scheduling latency under load (spec/SPEC.md section 6.3): every
 /// processor busy with a thread of its own address space that computes and
 /// never waits, and on processor 0, beside its load, a thread that sleeps
 /// 1 ms at a time for `seconds` seconds, timing how late it runs again.
@@ -1900,7 +1953,7 @@ fn bench_pairs(pairs: usize, cross: bool) -> u64 {
 #[cfg(target_arch = "x86_64")]
 static FLOOD: AtomicU64 = AtomicU64::new(0);
 /// Keep each worker's progress on its own cache line. A worker may
-/// exhaust its global share partway through a group of five calls.
+/// exhaust its global share partway through a group of calls.
 #[cfg(target_arch = "x86_64")]
 #[repr(align(64))]
 struct FloodWorker {
@@ -1922,14 +1975,16 @@ static LAT_WORST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static LAT_SLOW: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// A thread that does nothing but what takes every processor's lock:
-/// derive a capability and delete it, inspect a slot, map a frame and unmap
-/// it, as fast as it can. `arg`: its index, and from bit 8 the first of two
-/// slots of its own (a free one to derive into, then its frame), the
-/// endpoint to derive from in the slot before them.
+/// derive a capability, move it and delete it, inspect a slot, map a frame
+/// and unmap it, as fast as it can (of these the move takes every lock
+/// still, the others only what they touch). `arg`: its index, and from bit
+/// 8 the first of three slots of its own (a free one to derive into, its
+/// frame, and one to move to), the endpoint to derive from in the slot
+/// before them.
 #[cfg(target_arch = "x86_64")]
 extern "C" fn flood_thread(arg: u64) -> ! {
     let (i, base) = ((arg & 0xFF) as usize, (arg >> 8) & 0xFF_FFFF);
-    let (src, dst, frame) = (Cap(base - 1), base, Cap(base + 1));
+    let (src, dst, frame, moved) = (Cap(base - 1), base, Cap(base + 1), base + 2);
     let worker = &FLOODERS[i];
     let at = worker.at.load(SeqCst) as usize;
     while FLOOD.load(SeqCst) == 0 {
@@ -1946,8 +2001,9 @@ extern "C" fn flood_thread(arg: u64) -> ! {
     };
     while FLOOD.load(SeqCst) == 1 {
         record(cap_derive(SPACE, dst, src, Rights::WRITE, 0).is_ok());
+        record(cap_move(SPACE, moved, Cap(dst)).is_ok());
         // SAFETY: a copy this thread just made, used by nothing.
-        record(unsafe { cap_delete(Cap(dst)) }.is_ok());
+        record(unsafe { cap_delete(Cap(moved)) }.is_ok());
         record(matches!(inspect_slot(SPACE, src.0), Ok(Some(_))));
         record(map(ASPACE, frame, at, RW).is_ok());
         // SAFETY: this thread's own frame, which nothing reads.
@@ -2038,7 +2094,7 @@ fn t_smp_global_flood() -> T {
         let src = new(ObjectType::Endpoint, 0);
         let dst = slot();
         let frame = new(ObjectType::Frame, 12);
-        if src.0 + 1 != dst || dst + 1 != frame.0 {
+        if src.0 + 1 != dst || dst + 1 != frame.0 || slot() != frame.0 + 1 {
             return Err("the flood's slots are not consecutive");
         }
         FLOODERS[i].at.store(region(4096) as u64, SeqCst);
@@ -2440,6 +2496,7 @@ const TESTS: &[(&str, fn() -> T)] = &[
     ("smp_shootdown", t_smp_shootdown),
     ("smp_stress", t_smp_stress),
     ("smp_revoke", t_smp_revoke),
+    ("smp_clear", t_smp_clear),
     ("smp_timeouts", t_smp_timeouts),
     // A time judged under emulation is the emulator's: amd64 runs on KVM.
     #[cfg(target_arch = "x86_64")]

@@ -34,11 +34,33 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     for (segment, rid) in [(0, 0), (0, 0x0008), (0, 0xFFFF), (1, 0x0100), (u32::MAX, u32::MAX)] {
         let _ = acpi::iort_its_device(data, segment, rid);
     }
+    // And its SMMUs, and the functions behind them.
+    for unit in acpi::iort_smmuv3_nodes(data) {
+        assert!(unit.base != 0);
+    }
+    for m in acpi::iort_streams(data).take(64) {
+        assert!(m.first <= m.last);
+        let _ = acpi::iort_stream_of(data, m.segment, m.last);
+        let _ = acpi::iort_device_of(data, m.base, m.stream);
+    }
     // The input as a DMAR table: RMRR regions for segments 0 and 1.
     for seg in [0u16, 1] {
         for r in acpi::dmar_rmrr(data, seg).take(64) {
             assert!(r.base <= r.limit && r.segment == seg);
         }
+    }
+    // The input as an IVRS table: its IOMMUs, the devices behind each, and
+    // the memory devices keep.
+    for (unit, entries) in acpi::ivrs_ivhds(data).take(64) {
+        assert!(unit.base != 0);
+        for d in acpi::ivhd_devices(entries) {
+            if let acpi::IvhdDevice::Own { first, last, .. } | acpi::IvhdDevice::Alias { first, last, .. } = d {
+                assert!(first <= last);
+            }
+        }
+    }
+    for m in acpi::ivrs_ivmds(data) {
+        assert!(m.first <= m.last && m.start.checked_add(m.len).is_some());
     }
     // The input as an AML table (a DSDT or SSDT).
     for hid in [&b"ARMH0011"[..], b"PNP0A08", b"A"] {

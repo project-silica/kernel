@@ -1,5 +1,5 @@
 //! What the arch-free kernel needs from an architecture
-//! (`spec/ARCHITECTURE.md` section 6, HAL). Implemented once per
+//! (`spec/SPEC.md` section 3, HAL). Implemented once per
 //! architecture in `kernel/arch/` and once for the host tests.
 
 use crate::mem::{Paddr, Phys};
@@ -185,8 +185,11 @@ pub trait Hal {
     fn io_flush(&self, _phys: &Phys, _root: Paddr) {}
     /// Mappings covering `[vaddr, vaddr + (1 << bits))` in device address space
     /// `root` were removed: drop cached translations for that range before
-    /// returning (defaults to full-domain [`Hal::io_flush`]).
-    fn io_flush_range(&self, phys: &Phys, root: Paddr, _vaddr: u64, _bits: u8) {
+    /// returning (defaults to full-domain [`Hal::io_flush`]). With them went
+    /// page tables that each translated `1 << tables` bytes around `vaddr` or
+    /// fewer (0: none), whose pages are free: no IOMMU may go on holding a
+    /// pointer to one.
+    fn io_flush_range(&self, phys: &Phys, root: Paddr, _vaddr: u64, _bits: u8, _tables: u8) {
         self.io_flush(phys, root);
     }
     /// Flush CPU data-cache lines covering `[pa, pa + len)` to memory for
@@ -196,15 +199,10 @@ pub trait Hal {
     /// Clean data cache to Point of Unification and synchronize instruction
     /// cache for freshly written executable bytes at `[pa, pa + len)`.
     fn sync_icache(&self, _phys: &Phys, _pa: Paddr, _len: usize) {}
-    /// A frame was mapped in the device address space `root`, which has
-    /// devices attached (an IOMMU that caches missing translations must be
-    /// told).
-    fn io_mapped(&self, _phys: &Phys, _root: Paddr) {}
     /// A frame of `1 << bits` bytes was mapped at `vaddr` in device address
-    /// space `root` with devices attached (defaults to [`Hal::io_mapped`]).
-    fn io_mapped_range(&self, phys: &Phys, root: Paddr, _vaddr: u64, _bits: u8) {
-        self.io_mapped(phys, root);
-    }
+    /// space `root`, which has devices attached: an IOMMU that caches missing
+    /// translations must be told.
+    fn io_mapped_range(&self, _phys: &Phys, _root: Paddr, _vaddr: u64, _bits: u8) {}
     /// The device address space `root` is going away: every device attached
     /// to it reaches nothing from now on.
     fn io_release(&self, _phys: &Phys, _root: Paddr) {}

@@ -50,6 +50,7 @@ use kernel_core::hal::Hal as _;
 use kernel_core::klog;
 use kernel_core::lock::Lock;
 use kernel_core::mem::{Paddr, Phys};
+use kernel_core::refusal::{Bdf, Refused};
 use silica_abi::Error;
 
 const PAGE: u64 = 4096;
@@ -500,7 +501,7 @@ pub fn reserve_rmrrs(bi: &BootInfo, phys: &Phys, table: &mut RegionTable) {
             }
         }
     } else {
-        super::amd_vi::reserve_ivmds(bi, phys, table);
+        super::amd_vi::reserve_kept(bi, phys, table);
     }
 }
 
@@ -512,7 +513,7 @@ pub fn reserve_rmrrs(bi: &BootInfo, phys: &Phys, table: &mut RegionTable) {
 #[inline(never)]
 pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut [(u64, u64)]) {
     let Some(dmar) = super::acpi_table(bi, phys, b"DMAR") else {
-        super::amd_vi::init(bi, phys, table, reserved);
+        REMAPPING.store(super::amd_vi::init(bi, phys, table, reserved), Ordering::Release);
         return;
     };
     // SAFETY: boot processor, alone.
@@ -751,9 +752,7 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
         let sc = raw_ioapics[i];
         let seg = raw_ioapic_segs[i];
         let st: &State = s;
-        if let Some(sid) =
-            kernel_core::amd64::resolve_scope_sid(sc.start_bus, &sc.path[..sc.path_len as usize], |b, df| bridge(st, seg, b, df))
-        {
+        if let Some(sid) = source_of(st, seg, sc.start_bus, &sc.path[..sc.path_len as usize]) {
             s.ioapics[s.ioapic_count] = (sc.enum_id, sid);
             s.ioapic_count += 1;
         }
@@ -802,9 +801,7 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
             };
             if sc.kind == 1 && sc.path_len > 0 {
                 let st: &State = s;
-                if let Some(sid) =
-                    kernel_core::amd64::resolve_scope_sid(sc.start_bus, &sc.path[..sc.path_len as usize], |b, df| bridge(st, 0, b, df))
-                {
+                if let Some(sid) = source_of(st, 0, sc.start_bus, &sc.path[..sc.path_len as usize]) {
                     if nbindings < MAX_RMRR_ENTRIES {
                         rmrr_bindings[nbindings] = (sid, lo, hi);
                         nbindings += 1;
@@ -951,7 +948,11 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
         };
         let mut ok = true;
         for &(bsid, lo, hi) in &rmrr_bindings[..nbindings] {
-            if bsid == sid && !map_rmrr_range(phys, slpt_root, lo, hi, s.four_levels, s.large, &mut alloc_page) {
+            let top = if s.four_levels { 3 } else { 2 };
+            let page = |frame: u64, large: bool| frame | 3 | (large as u64) << 7;
+            if bsid == sid
+                && !kernel_core::amd64::identity_map(phys, (slpt_root, top), (lo, hi), s.large, |t, _| t | 3, page, &mut alloc_page)
+            {
                 ok = false;
                 break;
             }
@@ -981,11 +982,11 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
         };
         let bus = (sid as u64) >> 8;
         let devfn = (sid as u64) & 0xFF;
-        // SAFETY: boot processor alone; `s.root` and `s.pool` are kernel-owned
-        // zeroed tables just carved above.
         let installed = if seg0_root == 0 {
             false
         } else {
+            // SAFETY: boot processor alone; `s.root` and `s.pool` are
+            // kernel-owned zeroed tables just carved above.
             unsafe {
                 let root_entry = word(phys, seg0_root + bus * 16);
                 if *root_entry & 1 == 0 {
@@ -1082,9 +1083,7 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
                     );
                     for sc in &s.scopes[u.scope_start..u.scope_end] {
                         let st: &State = s;
-                        if let Some(sid) = kernel_core::amd64::resolve_scope_sid(sc.start_bus, &sc.path[..sc.len as usize], |b, df| {
-                            bridge(st, u.segment, b, df)
-                        }) {
+                        if let Some(sid) = source_of(st, u.segment, sc.start_bus, &sc.path[..sc.len as usize]) {
                             let kind = if sc.sub { "sub-hierarchy" } else { "endpoint" };
                             klog!(super::kernel(), "kernel:   non-IR scope ({kind}): {:02x}:{:02x}.{:x}", sid >> 8, sid >> 3 & 31, sid & 7);
                         }
@@ -1098,67 +1097,6 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut RegionTable, reserved: &mut 
     } else {
         klog!(super::kernel(), "kernel: this machine's IOMMU does not remap interrupts: a device can raise any interrupt, as anyone");
     }
-}
-
-/// Identity-map page-aligned `[lo, hi)` read+write in a VT-d second-level page
-/// table rooted at `root` (`four_levels`: PML4 root, else PDPT root). Uses
-/// 2 MiB superpages where `large` is true and aligned.
-fn map_rmrr_range(
-    phys: &Phys,
-    root: u64,
-    lo: u64,
-    hi: u64,
-    four_levels: bool,
-    large: bool,
-    alloc_page: &mut impl FnMut() -> Option<u64>,
-) -> bool {
-    const HUGE: u64 = 2 << 20;
-    const PTE_RW: u64 = 3; // R | W in VT-d second-level PTEs
-    const PTE_PS: u64 = 1 << 7;
-    let mut pa = lo;
-    while pa < hi {
-        let rem = hi - pa;
-        let use_2m = large && rem >= HUGE && pa.is_multiple_of(HUGE);
-        // SAFETY: `root` and every page returned by `alloc_page` live inside
-        // kernel-owned zeroed boot memory mapped by `phys`.
-        let step = unsafe {
-            let mut tbl = root;
-            if four_levels {
-                let pml4e = word(phys, tbl + ((pa >> 39) & 511) * 8);
-                if *pml4e & 1 == 0 {
-                    let Some(p) = alloc_page() else { return false };
-                    *pml4e = p | PTE_RW;
-                }
-                tbl = *pml4e & !0xFFF;
-            }
-            let pdpte = word(phys, tbl + ((pa >> 30) & 511) * 8);
-            if *pdpte & 1 == 0 {
-                let Some(p) = alloc_page() else { return false };
-                *pdpte = p | PTE_RW;
-            }
-            tbl = *pdpte & !0xFFF;
-            let pde = word(phys, tbl + ((pa >> 21) & 511) * 8);
-            if *pde & 1 != 0 && *pde & PTE_PS != 0 {
-                // Already covered by a 2 MiB identity leaf from an earlier RMRR.
-                let next_2m = (pa & !(HUGE - 1)).saturating_add(HUGE);
-                next_2m.min(hi) - pa
-            } else if use_2m && *pde & 1 == 0 {
-                *pde = pa | PTE_RW | PTE_PS;
-                HUGE
-            } else {
-                if *pde & 1 == 0 {
-                    let Some(p) = alloc_page() else { return false };
-                    *pde = p | PTE_RW;
-                }
-                let pt = *pde & !0xFFF;
-                let pte = word(phys, pt + ((pa >> 12) & 511) * 8);
-                *pte = pa | PTE_RW;
-                PAGE
-            }
-        };
-        pa += step;
-    }
-    true
 }
 
 /// Point unit `u` at root table `root`, switch its queue on, drop whatever
@@ -1198,23 +1136,14 @@ fn start(phys: &Phys, u: &mut Unit, root: u64, status: u64, irt: Option<u64>) {
 /// One past the highest device address; 0 when DMA is not confined.
 pub fn top() -> u64 {
     if super::amd_vi::active() {
-        return super::amd_vi::top();
+        return super::amd_vi::TOP;
     }
     TOP.load(Ordering::Acquire)
 }
 
-/// Whether the active amd64 IOMMU backend is AMD-Vi (rather than Intel VT-d).
-#[inline(always)]
-pub fn is_amd_vi() -> bool {
-    super::amd_vi::active()
-}
-
 /// Whether 2 MiB is mapped with one entry.
 pub fn large() -> bool {
-    if super::amd_vi::active() {
-        return false;
-    }
-    LARGE.load(Ordering::Acquire)
+    super::amd_vi::active() || LARGE.load(Ordering::Acquire)
 }
 
 /// Whether interrupts are remapped: a message line is then raised through
@@ -1223,9 +1152,12 @@ pub fn remapping() -> bool {
     REMAPPING.load(Ordering::Acquire)
 }
 
-/// Whether the VT-d unit covering PCI device `source`
+/// Whether the unit covering PCI device `source`
 /// (`seg << 16 | bus << 8 | dev << 3 | func`) has Interrupt Remapping enabled.
-pub fn unit_remaps(source: u64) -> bool {
+pub fn unit_remaps(phys: &Phys, source: u64) -> bool {
+    if super::amd_vi::active() {
+        return remapping() && super::amd_vi::has(phys, source);
+    }
     if !remapping() || source >> 32 != 0 {
         return false;
     }
@@ -1249,9 +1181,35 @@ pub fn unit_remaps(source: u64) -> bool {
     remaps
 }
 
-/// The source identifier of the I/O APIC with identifier `id`, as the
-/// DMAR gives it.
+/// What an I/O APIC's entry holds, high and low, to raise the line whose
+/// remapping entry is `handle` and whose vector is `vector`.
+pub fn wire(handle: u16, vector: u32) -> (u32, u32) {
+    let handle = handle as u32;
+    if super::amd_vi::active() {
+        // The handle is where the vector is: they are the same.
+        return (0, handle);
+    }
+    // Remappable format: handle bits 14..0 at 63..49, bit 15 at 11, the
+    // format bit at 48; the vector stays the entry's (EOI matching).
+    ((handle & 0x7FFF) << 17 | 1 << 16, vector | (handle >> 15 & 1) << 11)
+}
+
+/// The message, address and data, a device raises such a line with.
+pub fn message(handle: u16) -> (u64, u64) {
+    let handle = handle as u64;
+    if super::amd_vi::active() {
+        return (0xFEE0_0000, handle);
+    }
+    // Remappable format: handle bits 14..0 at 19..5, bit 15 at 2.
+    (0xFEE0_0000 | (handle & 0x7FFF) << 5 | 1 << 4 | (handle >> 15 & 1) << 2, 0)
+}
+
+/// The source identifier of the I/O APIC with identifier `id`, as firmware's
+/// tables give it.
 pub fn ioapic_source(id: u8) -> Option<u16> {
+    if super::amd_vi::active() {
+        return super::amd_vi::ioapic_source(id);
+    }
     LOCK.lock();
     // SAFETY: under `LOCK`.
     let s = unsafe { &*STATE.0.get() };
@@ -1269,6 +1227,9 @@ pub fn ioapic_source(id: u8) -> Option<u16> {
 pub fn remap(phys: &Phys, line: usize, apic_id: u32, vector: u8, level: bool, source: Option<u16>) -> Option<u16> {
     if !remapping() || line >= IRT_ENTRIES {
         return None;
+    }
+    if super::amd_vi::active() {
+        return super::amd_vi::remap(phys, line, apic_id, vector, source?);
     }
     LOCK.lock();
     // SAFETY: under `LOCK`.
@@ -1300,6 +1261,9 @@ pub fn remap(phys: &Phys, line: usize, apic_id: u32, vector: u8, level: bool, so
 pub fn retarget(phys: &Phys, line: usize, apic_id: u32) -> bool {
     if !remapping() || line >= IRT_ENTRIES {
         return false;
+    }
+    if super::amd_vi::active() {
+        return super::amd_vi::retarget(phys, line, apic_id);
     }
     LOCK.lock();
     // SAFETY: under `LOCK`.
@@ -1355,6 +1319,13 @@ pub fn attach(phys: &Phys, id: u64, root: Paddr) -> Result<Paddr, Error> {
     let r = if translated { attach_locked(phys, s, seg_idx, seg, id & 0xFFFF, root) } else { Err(Error::Unsupported) };
     LOCK.unlock();
     r
+}
+
+/// The source identifier of the device a device scope names, below any
+/// bridges on its path.
+#[inline(never)]
+fn source_of(st: &State, segment: u16, start_bus: u8, path: &[(u8, u8)]) -> Option<u16> {
+    kernel_core::amd64::resolve_scope_sid(start_bus, path, |bus, devfn| bridge(st, segment, bus, devfn))
 }
 
 /// A bridge's secondary and subordinate bus numbers, read from `segment`'s
@@ -1498,9 +1469,11 @@ pub fn flush(phys: &Phys, root: Paddr) {
 }
 
 /// `Hal::io_flush_range`: address-selective IOTLB invalidation for `[vaddr, vaddr + (1 << bits))`.
-pub fn flush_range(phys: &Phys, root: Paddr, vaddr: u64, bits: u8) {
+/// Without the hint not to (IH), these units also drop the pointers to page
+/// tables on the way there, whatever tables were freed.
+pub fn flush_range(phys: &Phys, root: Paddr, vaddr: u64, bits: u8, tables: u8) {
     if super::amd_vi::active() {
-        super::amd_vi::flush_range(phys, root, vaddr, bits);
+        super::amd_vi::flush_range(phys, root, vaddr, bits, tables);
         return;
     }
     LOCK.lock();
@@ -1513,25 +1486,15 @@ pub fn flush_range(phys: &Phys, root: Paddr, vaddr: u64, bits: u8) {
     LOCK.unlock();
 }
 
-/// `Hal::io_mapped`: a unit that caches missing translations is told.
-pub fn mapped(phys: &Phys, root: Paddr) {
-    if super::amd_vi::active() {
-        return;
-    }
-    // SAFETY: `caching` is set at boot and only read afterwards.
-    if unsafe { (*STATE.0.get()).caching } {
-        flush(phys, root);
-    }
-}
-
 /// `Hal::io_mapped_range`: address-selective invalidation for caching-mode units.
 pub fn mapped_range(phys: &Phys, root: Paddr, vaddr: u64, bits: u8) {
     if super::amd_vi::active() {
+        super::amd_vi::mapped_range(phys, root, vaddr, bits);
         return;
     }
     // SAFETY: `caching` is set at boot and only read afterwards.
     if unsafe { (*STATE.0.get()).caching } {
-        flush_range(phys, root, vaddr, bits);
+        flush_range(phys, root, vaddr, bits, 0);
     }
 }
 
@@ -1588,23 +1551,15 @@ pub fn release(phys: &Phys, root: Paddr) {
     LOCK.unlock();
 }
 
-/// The devices a fault interrupt found refused, by full PCI identity
-/// (`seg << 16 | bus << 8 | devfn`).
-pub struct Refused {
-    pub sids: [u32; 8],
-    pub n: usize,
-}
-
-static FAULT_RATE: kernel_core::log::Rate = kernel_core::log::Rate::new();
-
-pub(super) fn allow_fault_log(now: u64) -> bool {
-    FAULT_RATE.allow(now).is_some()
+/// `report` for this kernel.
+pub(super) fn report(now: u64, line: core::fmt::Arguments<'_>) {
+    kernel_core::refusal::report(super::kernel(), now, line);
 }
 
 pub fn fault(phys: &Phys, now: u64) -> Refused {
-    let mut out = Refused { sids: [0; 8], n: 0 };
+    let mut out = Refused::default();
     if super::amd_vi::active() {
-        super::amd_vi::drain_events(phys, now, &mut out);
+        super::amd_vi::fault(phys, now, &mut out);
         return out;
     }
     LOCK.lock();
@@ -1622,36 +1577,19 @@ pub fn fault(phys: &Phys, now: u64) -> Refused {
             let lo = r64(u.mmio, at);
             let (address, sid, reason, read) = (lo & !0xFFF, hi & 0xFFFF, hi >> 32 & 0xFF, hi >> 62 & 1 != 0);
             w64(u.mmio, at + 8, 1 << 63);
-            let full_id = seg_hi | (sid as u32);
-            if !out.sids[..out.n].contains(&full_id) && out.n < out.sids.len() {
-                out.sids[out.n] = full_id;
-                out.n += 1;
-            }
+            out.add(seg_hi | sid as u32);
             // SAFETY: under `LOCK`; table accesses as in `attach_locked`.
             if reason >= 0x20 || !unsafe { quiet(phys, s, seg_idx, sid) } {
                 w32(u.mmio, FECTL, 1 << 31);
             }
-            if let Some(missed) = FAULT_RATE.allow(now) {
-                let (b, d, f) = (sid >> 8, sid >> 3 & 31, sid & 7);
-                let k = super::kernel();
-                if missed != 0 {
-                    klog!(k, "kernel: {missed} refused device accesses were not reported (more than ten a second)");
-                }
-                if reason == 0x25 {
-                    klog!(
-                        k,
-                        "kernel: device {b:02x}:{d:02x}.{f} was refused an interrupt in the old format (IOMMU fault reason {reason:#x})"
-                    );
-                } else if reason >= 0x20 {
-                    klog!(
-                        k,
-                        "kernel: device {b:02x}:{d:02x}.{f} was refused interrupt entry {} (IOMMU fault reason {reason:#x})",
-                        lo >> 48
-                    );
-                } else {
-                    let what = if read { "read" } else { "write" };
-                    klog!(k, "kernel: device {b:02x}:{d:02x}.{f} was refused a {what} at {address:#x} (IOMMU fault reason {reason})");
-                }
+            let device = Bdf(sid as u16);
+            if reason == 0x25 {
+                report(now, format_args!("device {device} was refused an interrupt in the old format (IOMMU fault reason {reason:#x})"));
+            } else if reason >= 0x20 {
+                report(now, format_args!("device {device} was refused interrupt entry {} (IOMMU fault reason {reason:#x})", lo >> 48));
+            } else {
+                let what = if read { "read" } else { "write" };
+                report(now, format_args!("device {device} was refused a {what} at {address:#x} (IOMMU fault reason {reason})"));
             }
             true
         });
@@ -1659,8 +1597,8 @@ pub fn fault(phys: &Phys, now: u64) -> Refused {
             w32(u.mmio, FECTL, 1 << 31);
         }
         let status = r32(u.mmio, FSTS);
-        if status & 1 != 0 && FAULT_RATE.allow(now).is_some() {
-            klog!(super::kernel(), "kernel: the IOMMU's fault records overflowed: refused accesses went unreported");
+        if status & 1 != 0 {
+            report(now, format_args!("the IOMMU's fault records overflowed: refused accesses went unreported"));
         }
         w32(u.mmio, FSTS, status & !FSTS_QUEUE_ERRORS);
     }
@@ -1699,6 +1637,7 @@ fn listen(s: &State) {
 /// its devices' next refusals are reported again.
 pub fn taken(phys: &Phys, root: Paddr) {
     if super::amd_vi::active() {
+        super::amd_vi::taken(phys, root);
         return;
     }
     LOCK.lock();
@@ -1741,6 +1680,7 @@ pub fn space_of(phys: &Phys, id: u32) -> Paddr {
     let s = unsafe { &*STATE.0.get() };
     let skip = if s.four_levels { 0 } else { PAGE };
     let (bus, devfn) = (sid as u64 >> 8, sid as u64 & 0xFF);
+    // SAFETY: under `LOCK`; table accesses as in `attach_locked`.
     let root = s.segments[..s.nsegments].iter().find(|sg| sg.id == seg).map_or(0, |sg| unsafe {
         let root_entry = *word(phys, sg.root + bus * 16);
         if root_entry & 1 == 0 {
@@ -1761,6 +1701,9 @@ pub fn space_of(phys: &Phys, id: u32) -> Paddr {
 pub fn unremap(phys: &Phys, line: usize) {
     if !remapping() || line >= IRT_ENTRIES {
         return;
+    }
+    if super::amd_vi::active() {
+        return super::amd_vi::deliver_at(phys, line, DISCARD_VECTOR);
     }
     LOCK.lock();
     // SAFETY: under `LOCK`.
@@ -1794,11 +1737,14 @@ pub fn hold(phys: &Phys, line: usize, held: bool) {
     if !remapping() || line >= IRT_ENTRIES {
         return;
     }
+    let vector = if held { DISCARD_VECTOR } else { super::ioapic::FIRST_VECTOR + line as u64 };
+    if super::amd_vi::active() {
+        return super::amd_vi::deliver_at(phys, line, vector);
+    }
     LOCK.lock();
     // SAFETY: under `LOCK`.
     let s = unsafe { &*STATE.0.get() };
     let at = s.irt + line as u64 * 16;
-    let vector = if held { DISCARD_VECTOR } else { super::ioapic::FIRST_VECTOR + line as u64 };
     // SAFETY: entry `line` of the kernel's table; only its vector changes.
     let present = unsafe {
         let low = word(phys, at).read_volatile();

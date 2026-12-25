@@ -1025,7 +1025,7 @@ fn a_future_timer_alone_does_not_cost_global_share() {
 /// clock, and the caller pays for it.
 #[test]
 fn a_remote_shootdown_spends_the_unmapping_contexts_share() {
-    use kernel_core::smp::{GLOBAL_BURST_NS, GLOBAL_SHARE};
+    use kernel_core::smp::{ENTRY_MOST_NS, GLOBAL_BURST_NS, GLOBAL_SHARE};
     use kernel_core::thread::THROTTLED;
     use silica_abi::{SCHED_DEFAULT_WEIGHT, SCHED_FAIR};
     let m = Machine::with_cpus(HOSTILE_MIB, 2);
@@ -1041,20 +1041,24 @@ fn a_remote_shootdown_spends_the_unmapping_contexts_share() {
     m.retype(ut, T::Frame, 12, FREE + 4, 1);
     m.ok(S::Map, [SLOT_ASPACE, FREE + 4, 0x3000_0000, 3, 0, 0]);
     m.retype(ut, T::Endpoint, 0, FREE + 5, 2);
-    let delay = 2 * GLOBAL_BURST_NS;
-    let before = m.k.hal.interrupts.borrow().len();
-    m.k.hal.answer_ns.set(delay);
-    let r = m.sys_as(caller, S::Unmap, [FREE + 4, 0, 0, 0, 0, 0]);
+    // Each answer takes half of what an entry can cost: twice as many as
+    // the burst has room for.
+    m.k.hal.answer_ns.set(ENTRY_MOST_NS / 2);
+    let (unmap, delete) = ([FREE + 4, 0, 0, 0, 0, 0], [FREE + 5, 0, 0, 0, 0, 0]);
+    for _ in 0..2 * GLOBAL_BURST_NS / ENTRY_MOST_NS + 1 {
+        let before = m.k.hal.interrupts.borrow().len();
+        let r = m.sys_as(caller, S::Unmap, unmap);
+        assert!(!r.blocked && r.status == 0);
+        assert_eq!(m.k.hal.interrupts.borrow()[before..], [1]);
+        m.ok(S::Map, [SLOT_ASPACE, FREE + 4, 0x3000_0000, 3, 0, 0]);
+    }
     m.k.hal.answer_ns.set(0);
-    assert!(!r.blocked && r.status == 0);
-    assert_eq!(m.k.hal.interrupts.borrow()[before..], [1]);
-    let delete = [FREE + 5, 0, 0, 0, 0, 0];
     let r = m.sys_as(caller, S::CapDelete, delete);
     assert!(r.blocked && m.k.thread_view(caller).state == THROTTLED, "the shootdown wait was free");
     assert!(m.cap(FREE + 5).is_some());
     // A different context on the same CPU can make progress immediately.
     m.ok(S::CapDelete, [FREE + 6, 0, 0, 0, 0, 0]);
-    m.k.hal.now.set(m.k.hal.now.get() + delay * 1000 * 2 / GLOBAL_SHARE + 1);
+    m.k.hal.now.set(m.k.hal.now.get() + ENTRY_MOST_NS * 1000 * 2 / GLOBAL_SHARE + 1);
     m.tick();
     assert_eq!(m.k.thread_view(caller).state, RUNNABLE);
     let r = m.sys_as(caller, S::CapDelete, delete);
@@ -1063,17 +1067,17 @@ fn a_remote_shootdown_spends_the_unmapping_contexts_share() {
     m.k.check_runqueues().unwrap();
 }
 
-/// One entry that held every lock for long (another processor slow to let
-/// go of its own: a virtual processor the host was not running) leaves its
-/// context owing many times its burst. The context waits until what it
-/// owes has come back at its share's rate, once: before, each wait earned
-/// one burst at most and the rest of the time waited was forgotten, so the
-/// call was held back again and again, each time for what was still owed
-/// (an entry of 200 ms on eight processors kept its program waiting five
-/// minutes, not sixteen seconds; `systest` on a busy host, 2026-12-04).
+/// An entry stops itself after a bounded amount of work, so one that held
+/// every lock for long met a processor that did not run: a virtual one its
+/// host had stopped. That is not its caller's doing, and it owes no more
+/// for it than for the longest entry there is by design; it waits for that
+/// once, and its next call goes through. (Charged whole, a page the host
+/// took 40 ms to find cost a program 1.6 s on four processors, and a
+/// parallel build on such a host stood still for thirty seconds; 200 ms on
+/// eight cost sixteen seconds: `systest` on a busy host, 2026-12-04.)
 #[test]
-fn a_context_that_owes_many_bursts_waits_for_them_once() {
-    use kernel_core::smp::{GLOBAL_BURST_NS, GLOBAL_SHARE};
+fn an_entry_a_stopped_processor_held_up_costs_what_an_entry_can() {
+    use kernel_core::smp::{ENTRY_MOST_NS, GLOBAL_BURST_NS, GLOBAL_SHARE};
     use kernel_core::thread::THROTTLED;
     use silica_abi::{SCHED_DEFAULT_WEIGHT, SCHED_FAIR};
     let m = Machine::with_cpus(HOSTILE_MIB, 2);
@@ -1088,31 +1092,31 @@ fn a_context_that_owes_many_bursts_waits_for_them_once() {
     m.ok(S::ThreadControl, [FREE + 2, 2, FREE, 0, 0, 0]);
     m.retype(ut, T::Endpoint, 0, FREE + 4, 1);
     m.ok(S::CapCopy, [SLOT_CAPSPACE, FREE + 6, FREE + 4, 15, 0, 0]);
-    // One call that takes every lock, each reading of the clock during it
+    let (there, back) = ([SLOT_CAPSPACE, FREE + 5, FREE + 6, 0, 0, 0], [SLOT_CAPSPACE, FREE + 6, FREE + 5, 0, 0, 0]);
+    // A call that takes every lock, each reading of the clock during it
     // eight bursts later than the last.
-    let step = 8 * GLOBAL_BURST_NS;
-    let before = m.k.hal.now.get();
-    m.k.hal.now_step.set(step);
-    let r = m.sys_as(slow, S::CapMove, [SLOT_CAPSPACE, FREE + 5, FREE + 6, 0, 0, 0]);
+    m.k.hal.now_step.set(8 * GLOBAL_BURST_NS);
+    let r = m.sys_as(slow, S::CapMove, there);
+    assert!(!r.blocked && r.status == 0);
     m.k.hal.now_step.set(0);
-    assert!(!r.blocked && r.status == 0, "{:?}", Error::result(r.status));
-    let held = m.k.hal.now.get() - before;
-    // Its next is held back.
-    let r = m.sys_as(slow, S::CapDelete, [FREE + 5, 0, 0, 0, 0, 0]);
-    assert!(r.blocked && m.k.thread_view(slow).state == THROTTLED, "a context owing {} us was not held back", held / 1000);
-    // What it owes is at most the time the clock moved, and comes back in
-    // that time over its share of two processors.
-    let from = m.k.hal.now.get();
-    m.k.hal.now.set(from + held * 1000 * 2 / GLOBAL_SHARE + 1);
+    let r = m.sys_as(slow, S::CapMove, back);
+    assert!(!r.blocked && r.status == 0, "a program waited for what a processor that did not run took");
+    // Many long ones spend the burst all the same, and the context owes no
+    // more than the longest there is, once.
+    m.k.hal.now_step.set(2 * ENTRY_MOST_NS);
+    let mut calls = 0;
+    while m.k.thread_view(slow).state != THROTTLED {
+        let r = m.sys_as(slow, S::CapMove, if m.cap(FREE + 6).is_some() { there } else { back });
+        assert!(r.blocked || r.status == 0, "{:?}", Error::result(r.status));
+        calls += 1;
+        assert!(calls <= 4 * GLOBAL_BURST_NS / ENTRY_MOST_NS, "calls that hold every lock for long are not held back");
+    }
+    m.k.hal.now_step.set(0);
+    m.k.hal.now.set(m.k.hal.now.get() + ENTRY_MOST_NS * 1000 * 2 / GLOBAL_SHARE + 1);
     m.tick();
     assert_eq!(m.k.thread_view(slow).state, RUNNABLE);
-    let r = m.sys_as(slow, S::CapDelete, [FREE + 5, 0, 0, 0, 0, 0]);
-    assert!(
-        !r.blocked && r.status == 0,
-        "a context that owed {} us and waited {} ms for all of it was held back again",
-        held / 1000,
-        (m.k.hal.now.get() - from) / 1_000_000
-    );
+    let r = m.sys_as(slow, S::CapMove, if m.cap(FREE + 6).is_some() { there } else { back });
+    assert!(!r.blocked && r.status == 0, "held back again after waiting for the longest entry there is");
     m.k.check_runqueues().unwrap();
 }
 
@@ -1452,8 +1456,7 @@ fn destroying_an_address_space_of_many_mappings_stops_for_a_processor_waiting() 
     assert_eq!(mapped(&m), 1, "only the frame mapped again is mapped");
 }
 
-/// A fault whose fault endpoint another processor owns, or nobody yet,
-/// is sent holding every lock, and faults cost a program nothing to make:
+/// A fault whose fault endpoint another processor owns is sent holding every lock, and faults cost a program nothing to make:
 /// unlike a system call that takes every lock, they were never paid for
 /// (the 2026-11-27 audit: M10). They are now, out of the same share of the
 /// faulting thread's context: a flood of them is held back (the thread
@@ -1466,13 +1469,15 @@ fn a_flood_of_faults_that_take_every_lock_is_held_back() {
     let (ut, _) = m.big_untyped();
     m.spawn(ut, FREE + 20);
     m.move_to(FREE + 20, 1);
-    m.settle(1);
-    m.on(0);
     m.retype(ut, T::SchedContext, 0, FREE, 1);
     m.ok(S::SchedConfigure, [FREE, SCHED_FAIR, SCHED_DEFAULT_WEIGHT, 0, 0, SLOT_SCHED]);
-    // Nobody receives on the fault endpoint: it is no processor's, so each
-    // fault sent to it takes every lock.
+    // Whoever receives on the fault endpoint is on the other processor and
+    // takes the first fault only: it is that one's, so each fault sent to
+    // it takes every lock.
     m.retype(ut, T::Endpoint, 0, FREE + 1, 1);
+    m.settle(1);
+    assert!(m.raw(S::Recv as u64, [FREE + 1, 0, 0, 0, 0, 0]).blocked);
+    m.on(0);
     // During each fault every reading of the clock is 100 us later than
     // the last: a fault that takes every lock holds them that long at least,
     // so the context's burst is spent in tens of faults, not hundreds. Each
@@ -2598,10 +2603,11 @@ fn an_unmap_reaches_a_thread_stolen_with_the_address_space_it_got_last() {
 /// Three processors run threads of two address spaces and use their pages
 /// while frames are mapped, unmapped one at a time or by range, and
 /// protected from any of them: when a call returns no processor holds a
-/// translation it removed or a right it took away, not even for its next
-/// time in a space it does not have loaded now. No call takes every lock.
+/// translation it removed or changed, neither with a right it took away nor
+/// without one it gave, not even for its next time in a space it does not
+/// have loaded now. No call takes every lock.
 #[test]
-fn no_processor_keeps_a_translation_a_call_removed() {
+fn no_processor_keeps_a_translation_a_call_changed() {
     const AT: u64 = 0x3000_0000;
     const PAGES: u64 = 24;
     let m = Machine::with_cpus(HOSTILE_MIB, 3);
@@ -2707,7 +2713,7 @@ fn an_unmap_disturbs_only_processors_running_in_the_space() {
 #[test]
 fn a_ranges_unmap_pays_for_every_processor_it_interrupts() {
     const AT: u64 = 0x3000_0000;
-    const PAGES: u64 = 5 * 64;
+    const PAGES: u64 = 8 * 64;
     let m = Machine::with_cpus(HOSTILE_MIB, 2);
     let (ut, _) = m.big_untyped();
     m.retype(ut, T::AddressSpace, 16, FREE, 1);
@@ -2722,12 +2728,13 @@ fn a_ranges_unmap_pays_for_every_processor_it_interrupts() {
     m.ok(S::ThreadStart, [FREE + 2, 0x40_0000, 0, 0, 1, 0]);
     m.settle(1);
     m.on(0);
-    // Each answer takes two milliseconds, and a context has five in hand.
-    m.k.hal.answer_ns.set(2_000_000);
+    // Each answer takes as long as counts, and a context has five of those in
+    // hand, and by then some of a sixth.
+    m.k.hal.answer_ns.set(kernel_core::smp::ENTRY_MOST_NS);
     let r = m.raw(S::Unmap as u64, [FREE, AT, PAGES * 4096, 0, 0, 0]);
     let asked = m.k.hal.interrupts.borrow().len();
     assert!(r.blocked, "it interrupted another processor {asked} times without waiting for its share");
-    assert_eq!(asked, 3, "asked on 5 ms in hand");
+    assert_eq!(asked, 6, "asked on 5 ms in hand");
     // Its share comes back with time, and the call, made again where it
     // stopped, says how many mappings went in all.
     m.k.hal.answer_ns.set(0);

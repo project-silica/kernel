@@ -4,7 +4,7 @@ use crate::Features;
 use core::arch::aarch64::*;
 
 mod lanes;
-pub use lanes::{Doubles, Words};
+pub use lanes::{Bytes, Doubles, Half, Words};
 
 pub const CRC32_NATIVE: bool = true;
 pub const SHA256_NATIVE: bool = true;

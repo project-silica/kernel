@@ -2,9 +2,9 @@
 //!
 //! Each processor's `PerCpu` is at TPIDR_EL1. An exception from EL0 saves
 //! the thread's registers into its frame (the `regs` of its Thread object,
-//! pointed to by `PerCpu::regs`) on that processor's kernel stack, calls
-//! into Rust, and leaves through `exit_to_user`, which lets the scheduler
-//! pick the thread, loads its frame and returns with ERET. Frame layout
+//! pointed to by `PerCpu::regs`) on that processor's kernel stack and calls
+//! into Rust, which lets the scheduler pick the thread and leaves through
+//! `restore_user`: that loads its frame and returns with ERET. Frame layout
 //! (index * 8): x0..x30 at 0..30, SP_EL0 31, ELR 32, SPSR 33, TPIDR_EL0 34,
 //! 35 not 0 when the thread entered by SVC, 36 FPCR (low half) and FPSR.
 
@@ -107,13 +107,13 @@ pub fn percpu_of(i: usize) -> Option<&'static PerCpu> {
 /// Once per processor, early, with interrupts masked; `p` lives for ever.
 pub unsafe fn install(p: &'static PerCpu) {
     CPUS[p.index].store(core::ptr::from_ref(p).cast_mut(), Ordering::Release);
+    let (isar0, isar1, pfr0, pfr1): (u64, u64, u64, u64);
     // SAFETY: guaranteed by the caller. CNTKCTL_EL1.EL0VCTEN lets user code
     // read the virtual counter (the monotonic clock without a system call);
     // SCTLR_EL1.SPAN = 0 sets PSTATE.PAN on every exception, so the kernel
     // cannot touch user memory even by accident; FP/SIMD starts trapped for EL0
     // (`CPACR_EL1.FPEN = 0b01`) for lazy context switching; user code may
     // maintain the caches for code it writes.
-    let (isar0, isar1, pfr0, pfr1): (u64, u64, u64, u64);
     unsafe {
         core::arch::asm!(
             "msr tpidr_el1, {p}",
@@ -185,6 +185,9 @@ unsafe extern "C" {
     /// Leave the kernel for the thread the scheduler picks. The caller has
     /// entered the kernel (`Kernel::enter`).
     pub fn exit_to_user() -> !;
+    /// Return to user mode as the thread the scheduler picked: the frame at
+    /// `PerCpu::regs`. The kernel is already left (`Kernel::leave`).
+    pub fn restore_user() -> !;
 }
 
 // The vector table. Entries from EL0 (AArch64) save the thread's frame and
@@ -284,7 +287,7 @@ user_entry:
     mov x30, #0
     mov x0, x1
     bl {user_trap}
-    b exit_to_user
+    udf #0
 
 .global exit_to_user
 exit_to_user:
@@ -292,8 +295,13 @@ exit_to_user:
     ldr x1, [x0, #8]
     mov sp, x1
     bl {schedule}
+.global restore_user
+restore_user:
     mrs x0, tpidr_el1
-    ldr x0, [x0]
+    // The top of the stack, for the next entry: `user_trap` leaves from
+    // inside its frame.
+    ldp x0, x1, [x0]
+    mov sp, x1
     ldp x2, x3, [x0, #248]
     msr sp_el0, x2
     msr elr_el1, x3
