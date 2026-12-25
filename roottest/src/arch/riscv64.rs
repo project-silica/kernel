@@ -8,7 +8,9 @@ pub const HW_CAPS: u64 = 5;
 
 pub fn raw_syscall(n: u64) -> u64 {
     let r: u64;
-    unsafe { asm!("ecall", inout("a7") n => r, clobber_abi("C"), options(nostack)) }
+    unsafe {
+        asm!("ecall", inout("a7") n => r, out("fs0") _, out("fs1") _, out("fs2") _, out("fs3") _, out("fs4") _, out("fs5") _, out("fs6") _, out("fs7") _, out("fs8") _, out("fs9") _, out("fs10") _, out("fs11") _, clobber_abi("C"), options(nostack))
+    }
     r
 }
 
@@ -71,6 +73,11 @@ pub fn breakpoint_fault(kind: u64, m: &Message) -> bool {
 
 pub const RET: &[u8] = &[0x67, 0x80, 0x00, 0x00];
 
+pub fn returning(n: u8) -> [u8; 8] {
+    let [a, b, c, d] = (0x0000_0513 | u32::from(n & 0x7F) << 20).to_le_bytes();
+    [a, b, c, d, 0x67, 0x80, 0, 0]
+}
+
 pub fn sync_code(_at: usize, _len: usize) {
     unsafe { asm!("fence.i", options(nostack, preserves_flags)) }
 }
@@ -104,7 +111,7 @@ pub fn yield_holding_secret(v: u64) -> [u64; 2] {
             "fmv.d.x ft0, {v}", "fmv.d.x ft1, {v}", "fmv.d.x ft7, {v}", "fmv.d.x fa5, {v}",
             "li a7, 4", "ecall",
             "frcsr s2", "mv s3, tp",
-            v = in(reg) v, out("s2") control, out("s3") tp, clobber_abi("C"), options(nostack),
+            v = in(reg) v, out("s2") control, out("s3") tp, out("fs0") _, out("fs1") _, out("fs2") _, out("fs3") _, out("fs4") _, out("fs5") _, out("fs6") _, out("fs7") _, out("fs8") _, out("fs9") _, out("fs10") _, out("fs11") _, clobber_abi("C"), options(nostack),
         );
     }
     [control, tp]
@@ -118,7 +125,7 @@ pub fn vectors_after_yield() -> (u64, u64, bool) {
         asm!(
             "li a7, 4", "ecall",
             "fmv.x.d s2, fa5", "fmv.x.d s3, ft7",
-            out("s2") a, out("s3") b, clobber_abi("C"), options(nostack),
+            out("s2") a, out("s3") b, out("fs0") _, out("fs1") _, out("fs2") _, out("fs3") _, out("fs4") _, out("fs5") _, out("fs6") _, out("fs7") _, out("fs8") _, out("fs9") _, out("fs10") _, out("fs11") _, clobber_abi("C"), options(nostack),
         );
     }
     if a != 0 || b != 0 {
@@ -131,7 +138,7 @@ pub fn vectors_after_yield() -> (u64, u64, bool) {
             "rdtime s3", "add s2, s2, s3",
             "2: rdtime s3", "bltu s3, s2, 2b",
             "fmv.x.d s2, fa5", "fmv.x.d s3, ft7",
-            inout("s2") crate::CLOCK_CELL[0].load(SeqCst) >> 7 => late_a, out("s3") late_b, clobber_abi("C"), options(nostack),
+            inout("s2") crate::CLOCK_CELL[0].load(SeqCst) >> 7 => late_a, out("s3") late_b, out("fs0") _, out("fs1") _, out("fs2") _, out("fs3") _, out("fs4") _, out("fs5") _, out("fs6") _, out("fs7") _, out("fs8") _, out("fs9") _, out("fs10") _, out("fs11") _, clobber_abi("C"), options(nostack),
         );
     }
     (late_a, late_b, false)
@@ -144,7 +151,7 @@ pub fn fp_control_across_yield() -> ([u64; 2], [u64; 2]) {
         asm!(
             "fscsr {f}", "mv tp, {t}", "li a7, 4", "ecall",
             "frcsr s2", "mv s3, tp", "fscsr zero", "mv tp, zero",
-            f = in(reg) set[0], t = in(reg) set[1], out("s2") control, out("s3") tp, clobber_abi("C"), options(nostack),
+            f = in(reg) set[0], t = in(reg) set[1], out("s2") control, out("s3") tp, out("fs0") _, out("fs1") _, out("fs2") _, out("fs3") _, out("fs4") _, out("fs5") _, out("fs6") _, out("fs7") _, out("fs8") _, out("fs9") _, out("fs10") _, out("fs11") _, clobber_abi("C"), options(nostack),
         );
     }
     (set, [control, tp])
@@ -158,7 +165,7 @@ pub fn timed_yield(v: u64) -> u64 {
             "fence", "rdtime s2",
             "li a7, 4", "ecall",
             "fence", "rdtime s3", "sub s3, s3, s2",
-            v = in(reg) v, out("s2") _, out("s3") t, clobber_abi("C"),
+            v = in(reg) v, out("s2") _, out("s3") t, out("fs0") _, out("fs1") _, out("fs2") _, out("fs3") _, out("fs4") _, out("fs5") _, out("fs6") _, out("fs7") _, out("fs8") _, out("fs9") _, out("fs10") _, out("fs11") _, clobber_abi("C"),
             options(nostack),
         );
     }

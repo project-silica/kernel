@@ -6,8 +6,21 @@ use silica_formats::fdt::{self, Node, Tree};
 
 pub const NO_CONTEXT: u32 = u32::MAX;
 const RANGES: usize = 64;
-const RESERVED: usize = 8;
+const RESERVED: usize = 32;
 const SEED: usize = 32;
+const FREQUENCIES: core::ops::RangeInclusive<u64> = 1_000..=10_000_000_000;
+const CONTROLLERS: [&str; 10] = [
+    "riscv,plic0",
+    "sifive,plic-1.0.0",
+    "riscv,aplic",
+    "riscv,imsics",
+    "riscv,clint0",
+    "sifive,clint0",
+    "sifive,clint2",
+    "riscv,aclint-mswi",
+    "riscv,aclint-sswi",
+    "riscv,aclint-mtimer",
+];
 
 #[derive(Clone, Copy)]
 pub struct Hart {
@@ -115,22 +128,18 @@ impl Machine {
             reserved: [(0, 0); RESERVED],
             reserved_count: 0,
         };
-        if m.frequency == 0 {
-            return Err("the device tree does not give the frequency of the time counter");
+        if !FREQUENCIES.contains(&m.frequency) {
+            return Err("the device tree does not give a time counter a frequency from 1 kHz to 10 GHz");
         }
         let plic = tree.nodes().find(|n| n.enabled() && (n.is("riscv,plic0") || n.is("sifive,plic-1.0.0")));
         if let Some(p) = &plic
             && let Some((base, len)) = p.reg().next()
         {
-            let sources = p.prop("riscv,ndev").and_then(|v| fdt::cells(v).next()).unwrap_or(0);
+            let sources = p.prop("riscv,ndev").and_then(|v| fdt::cells(v).next()).unwrap_or(0).min(super::plic::SOURCES_MOST);
             m.plic = Some(Plic { base, len, sources });
-            m.keep_from_programs(base, len)?;
         }
-        for n in tree
-            .nodes()
-            .filter(|n| n.is("riscv,clint0") || n.is("sifive,clint0") || n.is("riscv,aclint-mswi") || n.is("riscv,aclint-mtimer"))
-        {
-            for (base, len) in n.reg() {
+        for n in tree.nodes().filter(|n| CONTROLLERS.iter().any(|c| n.is(c))) {
+            for (base, len) in n.whole_reg().ok_or("the device tree does not say where an interrupt controller is")? {
                 m.keep_from_programs(base, len)?;
             }
         }
@@ -169,10 +178,13 @@ impl Machine {
     }
 
     fn keep_from_programs(&mut self, base: u64, len: u64) -> Result<(), &'static str> {
-        let end = base.checked_add(len).ok_or("a device in the device tree wraps the address space")?;
+        let end = base
+            .checked_add(len)
+            .and_then(|end| end.checked_next_multiple_of(PAGE))
+            .ok_or("a device in the device tree wraps the address space")?;
         let place =
             self.reserved.get_mut(self.reserved_count).ok_or("the device tree has more interrupt controllers than this kernel can keep")?;
-        *place = (base & !(PAGE - 1), end.next_multiple_of(PAGE));
+        *place = (base & !(PAGE - 1), end);
         self.reserved_count += 1;
         Ok(())
     }
@@ -209,7 +221,7 @@ impl Machine {
             }
         }
         for node in tree.children("/reserved-memory") {
-            for (base, len) in node.reg() {
+            for (base, len) in node.whole_reg().ok_or("the device tree reserves memory without saying where")? {
                 add(base, len, RegionKind::Withheld)?;
             }
         }

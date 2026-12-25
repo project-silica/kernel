@@ -245,6 +245,17 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
+    pub(crate) fn code_waits(&self, a: Paddr, rights: Rights) -> bool {
+        !H::BROADCAST_CODE && rights.has(Rights::EXEC) && !self.global.get() && self.used_elsewhere(self.aspace(a))
+    }
+
+    pub(crate) fn tell_of_code(&self, a: Paddr, fs: Paddr, vaddr: u64, rights: Rights) {
+        if !H::BROADCAST_CODE && rights.has(Rights::EXEC) && self.used_elsewhere(self.aspace(a)) {
+            let bits = self.slot(fs).cap().map_or(PAGE_BITS, |c| c.bits);
+            self.shoot_down(a + PAGE, vaddr, vaddr + (1 << bits), true);
+        }
+    }
+
     pub(crate) fn map(&self, a: Paddr, fs: Paddr, vaddr: u64, rights: Rights) -> Result<(), Error> {
         if self.aspace(a).io.get() != 0 {
             return self.map_slow(a, fs, vaddr, rights, true, false, 0, false);

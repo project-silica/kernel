@@ -13,6 +13,8 @@ preempt
 fpu
 grown_space_forgotten
 fpu_of_the_deleted smp=2
+float_across_a_call
+new_code_elsewhere smp=2
 untyped
 caps
 irq

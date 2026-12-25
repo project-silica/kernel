@@ -43,6 +43,7 @@ pub struct PerCpu {
     pub watch: kernel_core::sched::Watch,
     pub fpu_active: Cell<bool>,
     pub fpu_need_clear: Cell<bool>,
+    pub code: Cell<u64>,
 }
 
 const SPARE: usize = 16;
@@ -68,6 +69,7 @@ impl PerCpu {
             watch: kernel_core::sched::Watch::new(),
             fpu_active: Cell::new(false),
             fpu_need_clear: Cell::new(true),
+            code: Cell::new(0),
         }
     }
 }
@@ -101,6 +103,7 @@ pub unsafe fn install(p: &'static PerCpu) {
             "csrw sscratch, zero",
             "csrc sstatus, {off}",
             "csrw scounteren, {counters}",
+            "csrw senvcfg, zero",
             "csrw sie, {lines}",
             p = in(reg) core::ptr::from_ref(p),
             off = in(reg) FS | VS | XS_SUM_MXR | SPP | SIE,
@@ -134,7 +137,7 @@ impl Pending {
 }
 
 pub fn clear_software() {
-    unsafe { asm!("csrc sip, {}", in(reg) SOFTWARE, options(nostack, preserves_flags)) }
+    unsafe { asm!("csrc sip, {}", "fence rw, rw", in(reg) SOFTWARE, options(nostack, preserves_flags)) }
 }
 
 pub fn set_compare(at: u64) {

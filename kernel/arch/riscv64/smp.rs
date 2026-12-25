@@ -66,8 +66,8 @@ pub fn prepare(harts: &[Hart], regions: &mut RegionTable) -> usize {
     if others.is_empty() {
         return 1;
     }
-    if ![sbi::HSM, sbi::IPI, sbi::RFENCE].into_iter().all(sbi::has) {
-        let _ = write!(Out, "kernel: the firmware cannot start, interrupt or flush other processors: one processor\r\n");
+    if ![sbi::HSM, sbi::IPI].into_iter().all(sbi::has) {
+        let _ = write!(Out, "kernel: the firmware cannot start or interrupt other processors: one processor\r\n");
         return 1;
     }
     let bytes = EACH * others.len() as u64;

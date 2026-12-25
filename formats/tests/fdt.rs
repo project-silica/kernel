@@ -111,6 +111,31 @@ mod tests {
     }
 
     #[test]
+    fn reserved_memory_is_read_whole_or_not_at_all() {
+        let reserving = |ranges: Option<&[u8]>, reg: &[u32]| {
+            let mut b = Blob::default();
+            b.open("").cells("#address-cells", &[2]).cells("#size-cells", &[2]);
+            b.open("reserved-memory").cells("#address-cells", &[2]).cells("#size-cells", &[2]);
+            if let Some(ranges) = ranges {
+                b.prop("ranges", ranges);
+            }
+            b.open("firmware").cells("reg", reg).close();
+            b.open("pool").cells("size", &[0, 0x10_0000]).close();
+            b.close().close();
+            let blob = b.finish(&[]);
+            let t = Tree::new(&blob).unwrap();
+            t.children("/reserved-memory").map(|n| n.whole_reg().map(Iterator::collect::<Vec<_>>)).collect::<Vec<_>>()
+        };
+        let one = [0, 0x8000_0000, 0, 0x4_0000];
+        let read = [Some(Vec::from([(0x8000_0000, 0x4_0000)])), Some(Vec::new())];
+        assert_eq!(reserving(Some(&[]), &one), read);
+        assert_eq!(reserving(None, &one), read, "without ranges it is still memory that is reserved");
+        assert_eq!(reserving(Some(&[0; 24]), &one)[0], None, "behind a translation");
+        assert_eq!(reserving(None, &one[..3])[0], None, "cut short");
+        assert_eq!(reserving(None, &[one, one].concat()[..5])[0], None, "one whole and one cut short");
+    }
+
+    #[test]
     fn a_path_names_one_node() {
         let blob = machine();
         let t = Tree::new(&blob).unwrap();

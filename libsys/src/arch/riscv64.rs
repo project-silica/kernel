@@ -12,6 +12,7 @@ pub fn syscall(n: u64, a: [u64; 6]) -> (u64, [u64; 6]) {
             inout("a3") a[3] => a3,
             inout("a4") a[4] => a4,
             inout("a5") a[5] => a5,
+            out("fs0") _, out("fs1") _, out("fs2") _, out("fs3") _, out("fs4") _, out("fs5") _, out("fs6") _, out("fs7") _, out("fs8") _, out("fs9") _, out("fs10") _, out("fs11") _,
             clobber_abi("C"),
             options(nostack),
         );

@@ -2289,6 +2289,64 @@ fn t_isolated() -> T {
 }
 type Test = (&'static str, fn() -> T);
 
+#[inline(never)]
+fn float_across(n: Cap, a: f64) -> f64 {
+    let b = a * 1.5;
+    let _ = recv(n, Wait::Until(CLOCK.now() + 2_000_000));
+    a + b
+}
+extern "C" fn yield_for_ever(_: u64) -> ! {
+    loop {
+        yield_now();
+    }
+}
+fn t_float_across_a_call() -> T {
+    let n = new(ObjectType::Notification, 0);
+    let _ = spawn(yield_for_ever, 0, Cap::NONE);
+    let got = float_across(n, core::hint::black_box(2.0));
+    (got == 5.0).then_some(()).ok_or("a value held in a floating-point register was lost in a system call")
+}
+
+extern "C" fn call_what_is_new(_: u64) -> ! {
+    let at = VICTIM.load(SeqCst);
+    let code: extern "C" fn() -> u32 = unsafe { core::mem::transmute(at as usize) };
+    let mut last = 0;
+    loop {
+        let round = SHARED[0].load(SeqCst);
+        if round != last {
+            last = round;
+            SHARED[1].store(round << 32 | u64::from(code()), SeqCst);
+        }
+    }
+}
+fn t_new_code_elsewhere() -> T {
+    need_cpus(2)?;
+    SHARED[0].store(0, SeqCst);
+    SHARED[1].store(0, SeqCst);
+    let frame = new(ObjectType::Frame, 12);
+    let (written, run) = (region(4096), region(4096));
+    VICTIM.store(run as u64, SeqCst);
+    let _ = spawn_on(1, call_what_is_new, 0, Cap::NONE);
+    for round in 1..=100u64 {
+        let _ = unsafe { unmap(frame) };
+        map(ASPACE, frame, written, RW).map_err(|_| "map to write")?;
+        unsafe { core::ptr::copy_nonoverlapping(arch::returning(round as u8).as_ptr(), written as *mut u8, 8) };
+        unsafe { unmap(frame) }.map_err(|_| "unmap")?;
+        map(ASPACE, frame, run, Rights(5)).map_err(|_| "map to run")?;
+        SHARED[0].store(round, SeqCst);
+        let end = CLOCK.now() + 5_000_000_000;
+        while SHARED[1].load(SeqCst) >> 32 != round && CLOCK.now() < end {
+            core::hint::spin_loop();
+        }
+        let got = SHARED[1].load(SeqCst);
+        if got != round << 32 | round {
+            println!("new_code_elsewhere: round {round}: {got:#x}");
+            return Err("another processor ran code that was there before");
+        }
+    }
+    Ok(())
+}
+
 fn t_grown_space_forgotten() -> T {
     for round in 0..20 {
         let endpoint = new(ObjectType::Endpoint, 0);
@@ -2382,6 +2440,8 @@ const TESTS: &[Test] = &[
     ("smp_stress", t_smp_stress),
     ("grown_space_forgotten", t_grown_space_forgotten),
     ("fpu_of_the_deleted", t_fpu_of_the_deleted),
+    ("float_across_a_call", t_float_across_a_call),
+    ("new_code_elsewhere", t_new_code_elsewhere),
     ("smp_revoke", t_smp_revoke),
     ("smp_clear", t_smp_clear),
     ("smp_timeouts", t_smp_timeouts),

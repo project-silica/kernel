@@ -2,6 +2,7 @@ use super::machine::{NO_CONTEXT, Plic};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel_core::lock::Lock;
 
+pub const SOURCES_MOST: u32 = 1023;
 const LINES: usize = silica_abi::IRQ_LINES as usize;
 const ENABLE: u64 = 0x2000;
 const ENABLE_STRIDE: u64 = 0x80;
@@ -56,16 +57,21 @@ pub fn init_processor(context: u32) {
     write(CONTEXT + context as u64 * CONTEXT_STRIDE, 0);
 }
 
-pub fn claim(context: u32) -> Option<usize> {
+pub fn take(context: u32) -> Option<usize> {
     if context == NO_CONTEXT || SOURCES.load(Ordering::Relaxed) == 0 {
         return None;
     }
-    let line = read(CONTEXT + context as u64 * CONTEXT_STRIDE + CLAIM);
+    let register = CONTEXT + context as u64 * CONTEXT_STRIDE + CLAIM;
+    ROUTES.lock();
+    let line = read(register);
+    if line != 0 {
+        if is_level(line as usize) {
+            mask(line as usize, true);
+        }
+        write(register, line);
+    }
+    ROUTES.unlock();
     (line != 0).then_some(line as usize)
-}
-
-pub fn complete(context: u32, line: usize) {
-    write(CONTEXT + context as u64 * CONTEXT_STRIDE + CLAIM, line as u32);
 }
 
 pub fn mask(line: usize, masked: bool) {

@@ -346,9 +346,7 @@ extern "C" fn kernel_fault(cause: u64, pc: u64, value: u64, fp: u64, sp: u64) ->
 extern "C" fn user_trap(cause: u64) -> ! {
     let k = kernel();
     handle_trap(k, cause);
-    k.schedule();
-    percpu().mode.leave_to_user();
-    k.leave();
+    schedule_rust();
     unsafe { asm!("tail {r}", r = sym cpu::restore_user, options(noreturn)) }
 }
 
@@ -387,6 +385,7 @@ fn irq(locked: bool) {
         }
         if pending.software() {
             cpu::clear_software();
+            k.interrupted();
             if PANICKING.load(Ordering::Acquire) {
                 STOPPED.fetch_add(1, Ordering::AcqRel);
                 halt();
@@ -404,11 +403,7 @@ fn irq(locked: bool) {
         }
         if pending.external() {
             let context = percpu().hart.context;
-            while let Some(line) = plic::claim(context) {
-                if plic::is_level(line) {
-                    plic::mask(line, true);
-                }
-                plic::complete(context, line);
+            while let Some(line) = plic::take(context) {
                 if locked {
                     k.irq(line);
                 } else {
@@ -426,7 +421,9 @@ fn irq(locked: bool) {
 extern "C" fn schedule_rust() {
     let k = kernel();
     k.schedule();
-    percpu().mode.leave_to_user();
+    let me = percpu();
+    me.mode.leave_to_user();
+    hal::take_new_code(me);
     k.leave();
 }
 

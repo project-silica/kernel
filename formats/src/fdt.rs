@@ -119,6 +119,12 @@ impl<'a> Node<'a> {
         self.prop("status").is_none_or(|v| strings(v).next().is_some_and(|s| s == b"okay" || s == b"ok"))
     }
 
+    pub fn whole_reg(&self) -> Option<impl Iterator<Item = (u64, u64)> + use<'a>> {
+        let entry = (self.parent.address + self.parent.size) as usize * 4;
+        let given = self.prop("reg").map_or(0, <[u8]>::len);
+        (given == 0 || entry != 0 && given == self.reg().count() * entry).then(|| self.reg())
+    }
+
     pub fn reg(&self) -> impl Iterator<Item = (u64, u64)> + use<'a> {
         let (address, size) = (self.parent.address as usize, self.parent.size as usize);
         let known = self.parent.plain && matches!(address, 1 | 2) && size <= 2;
@@ -134,7 +140,11 @@ impl<'a> Node<'a> {
         Level {
             address: cell("#address-cells", 2),
             size: cell("#size-cells", 1),
-            plain: self.parent.plain && (self.depth == 0 || self.name == b"cpus" || self.prop("ranges").is_some_and(|r| r.is_empty())),
+            plain: self.parent.plain
+                && match self.prop("ranges") {
+                    Some(ranges) => ranges.is_empty(),
+                    None => self.depth == 0 || self.depth == 1 && matches!(self.name, b"cpus" | b"reserved-memory"),
+                },
         }
     }
 }

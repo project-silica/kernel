@@ -18,6 +18,10 @@ irq_follow smp=2
 inspect
 ipc_caps
 ipc_parked
+grown_space_forgotten
+fpu_of_the_deleted smp=2
+float_across_a_call
+new_code_elsewhere smp=2
 smp_run smp=8
 smp_ipc smp=2
 smp_shootdown smp=2

@@ -3,7 +3,7 @@ use super::paging::{self, PPN, SV48, leaf, table, target};
 use super::{CONSOLE_DUE, console_drain, counter, plic, read_satp, sbi};
 use core::arch::asm;
 use core::cell::Cell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel_core::Kernel;
 use kernel_core::hal::{Cache, Hal, Watched};
 use kernel_core::mem::{Paddr, Phys};
@@ -20,6 +20,7 @@ const FLUSH_MOST: u64 = 32 * 4096;
 
 pub static MEMORY_TYPES: AtomicBool = AtomicBool::new(false);
 pub static COMPARE: AtomicBool = AtomicBool::new(false);
+static CODE: AtomicU64 = AtomicU64::new(1);
 
 pub struct Riscv {
     pub count0: Cell<u64>,
@@ -69,6 +70,14 @@ fn flush_asid(asid: u64) {
 
 pub fn flush_current() {
     flush_asid(current_asid());
+}
+
+#[inline(always)]
+pub fn take_new_code(me: &PerCpu) {
+    let code = CODE.load(Ordering::Acquire);
+    if me.code.replace(code) != code {
+        unsafe { asm!("fence.i", options(nostack, preserves_flags)) }
+    }
 }
 
 fn load(satp: u64) {
@@ -184,7 +193,7 @@ impl Hal for Riscv {
     const SYSCALL_LEN: u64 = 4;
     const USER_TOP: u64 = 0x0000_7FFF_FFFF_F000;
     const KERNEL_IN_ROOT: bool = true;
-    const BROADCAST_TLB: bool = true;
+    const BROADCAST_CODE: bool = false;
     const ARCH_ID: u32 = silica_abi::ARCH_RISCV64;
     const TLS_REG: usize = cpu::REG_TP;
 
@@ -266,10 +275,7 @@ impl Hal for Riscv {
     fn init_thread(&self, _phys: &Phys, _thread: Paddr) {}
 
     fn sync_icache(&self, _phys: &Phys, _pa: Paddr, _len: usize) {
-        unsafe { asm!("fence rw, rw", "fence.i", options(nostack, preserves_flags)) }
-        if kernel().cpu_count() > 1 {
-            sbi::fence_code_everywhere();
-        }
+        CODE.fetch_add(1, Ordering::Release);
     }
 
     fn switch_thread(&self, phys: &Phys, from: Paddr, to: Paddr, root: Paddr, other: bool) {
@@ -283,6 +289,8 @@ impl Hal for Riscv {
                 } else if me.fpu_need_clear.get() && !by_call {
                     self.flush_thread_state(phys, from);
                 }
+            } else if me.fpu_active.replace(false) {
+                cpu::float_off();
             }
             let regs = k.regs(to);
             me.fpu_need_clear.set(regs[cpu::REG_BY_ECALL].get() != 0);
@@ -315,15 +323,6 @@ impl Hal for Riscv {
 
     fn tlb_flush_every_root(&self) {
         flush_all();
-    }
-
-    fn tlb_flush_all(&self, root: Paddr, vaddr: u64, len: u64) {
-        unsafe { asm!("fence rw, rw", options(nostack, preserves_flags)) }
-        if only_leaves_changed(root, vaddr, len) {
-            sbi::fence_memory_everywhere(vaddr, len);
-        } else {
-            sbi::fence_memory_everywhere(0, u64::MAX);
-        }
     }
 
     fn now(&self) -> u64 {
