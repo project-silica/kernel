@@ -3,6 +3,7 @@ mod cpu;
 mod hal;
 #[cfg(feature = "harness")]
 mod harness;
+mod iommu;
 mod paging;
 mod plic;
 mod sbi;
@@ -314,7 +315,9 @@ fn irq(locked: bool) {
         if pending.external() {
             let context = percpu().hart.context;
             while let Some(line) = if aia::ready() { aia::take() } else { plic::take(context) } {
-                if locked {
+                if aia::own_line() == Some(line) {
+                    refused_devices(k, locked);
+                } else if locked {
                     k.irq(line);
                 } else {
                     percpu().mode.enter_kernel();
@@ -325,6 +328,23 @@ fn irq(locked: bool) {
                 }
             }
         }
+    }
+}
+
+#[cold]
+fn refused_devices(k: &'static Kernel<Riscv>, locked: bool) {
+    let refused = iommu::fault(&k.phys);
+    if refused.devices().is_empty() {
+        return;
+    }
+    if locked {
+        k.device_faults(refused.devices(), iommu::space_of);
+    } else {
+        percpu().mode.enter_kernel();
+        k.enter();
+        k.device_faults(refused.devices(), iommu::space_of);
+        percpu().mode.idle();
+        k.leave();
     }
 }
 
@@ -384,6 +404,10 @@ fn phys_read(regions: &[Region], p: u64, len: u64) -> Option<*const u8> {
         at = regions.iter().find(|r| paging::held(r) && r.base <= at && at - r.base < r.len).map(|r| r.base + r.len)?;
     }
     Some((PHYS_MAP_BASE + p) as *const u8)
+}
+
+fn counter_frequency() -> u64 {
+    unsafe { &*MACHINE.0.get() }.frequency
 }
 
 fn acpi_table(regions: &[Region], rsdp: u64, sig: &[u8; 4]) -> Option<&'static [u8]> {
@@ -468,6 +492,14 @@ extern "C" fn kmain(info: u64, hart: u64) -> ! {
         _ => smp::prepare(machine.harts(), table),
     };
     k.set_cpu_count(slots);
+    if cmdline.get("iommu") != Some(b"off") {
+        iommu::init(of_firmware(b"RIMT"), &k.phys, table, &boot.hart);
+        for (base, len) in iommu::registers() {
+            if let Err(why) = machine.keep(base, len) {
+                refuse(format_args!("{why}"));
+            }
+        }
+    }
     k.enter();
 
     let regions = table.as_slice();

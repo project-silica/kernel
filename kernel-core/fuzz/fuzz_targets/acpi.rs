@@ -35,6 +35,14 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         let _ = acpi::iort_stream_of(data, m.segment, m.last);
         let _ = acpi::iort_device_of(data, m.base, m.stream);
     }
+    for unit in acpi::rimt_units(data) {
+        assert!(unit != acpi::RimtUnit::At(0));
+    }
+    for m in acpi::rimt_streams(data).take(64) {
+        assert!(m.first <= m.last);
+        let _ = acpi::rimt_stream_of(data, m.segment, m.last);
+        let _ = acpi::rimt_device_of(data, m.base, m.stream);
+    }
     for seg in [0u16, 1] {
         for r in acpi::dmar_rmrr(data, seg).take(64) {
             assert!(r.base <= r.limit && r.segment == seg);

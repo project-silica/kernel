@@ -609,16 +609,20 @@ pub struct IortSmmuv3 {
     pub error_gsiv: u32,
 }
 
-fn iort_nodes(iort: &[u8]) -> impl Iterator<Item = (usize, &[u8])> + '_ {
-    let known = iort.len() >= 48 && iort.starts_with(b"IORT");
-    let mut left = if known { u32_at(iort, 36).unwrap_or(0).min(1024) } else { 0 };
-    let mut at = u32_at(iort, 40).unwrap_or(0) as usize;
+fn nodes<'a>(table: &'a [u8], name: &[u8; 4], length_at: usize) -> impl Iterator<Item = (usize, &'a [u8])> + 'a {
+    let known = table.len() >= 48 && table.starts_with(name);
+    let mut left = if known { u32_at(table, 36).unwrap_or(0).min(1024) } else { 0 };
+    let mut at = u32_at(table, 40).unwrap_or(0) as usize;
     core::iter::from_fn(move || {
         left = left.checked_sub(1)?;
-        let (here, len) = (at, u16_at(iort, at.checked_add(1)?)? as usize);
+        let (here, len) = (at, u16_at(table, at.checked_add(length_at)?)? as usize);
         at = here.checked_add(len)?;
-        (len >= 16).then_some((here, iort.get(here..at)?))
+        (len >= 16).then_some((here, table.get(here..at)?))
     })
+}
+
+fn iort_nodes(iort: &[u8]) -> impl Iterator<Item = (usize, &[u8])> + '_ {
+    nodes(iort, b"IORT", 1)
 }
 
 fn iort_smmuv3(node: &[u8]) -> Option<IortSmmuv3> {
@@ -639,7 +643,7 @@ pub fn iort_smmuv3_nodes(iort: &[u8]) -> impl Iterator<Item = IortSmmuv3> + '_ {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IortStreams {
+pub struct Streams {
     pub segment: u16,
     pub first: u16,
     pub last: u16,
@@ -647,7 +651,7 @@ pub struct IortStreams {
     pub stream: u32,
 }
 
-pub fn iort_streams(iort: &[u8]) -> impl Iterator<Item = IortStreams> + '_ {
+pub fn iort_streams(iort: &[u8]) -> impl Iterator<Item = Streams> + '_ {
     iort_nodes(iort).filter(|(_, node)| node[0] == 2 && node.len() >= 32).flat_map(move |(at, node)| {
         let (n, maps) = (u32_at(node, 8).unwrap_or(0).min(4096) as usize, u32_at(node, 12).unwrap_or(0) as usize);
         let segment = u32_at(node, 28).and_then(|s| u16::try_from(s).ok());
@@ -663,23 +667,76 @@ pub fn iort_streams(iort: &[u8]) -> impl Iterator<Item = IortStreams> + '_ {
             let to = field(3)? as usize;
             let len = u16_at(iort, to.checked_add(1)?)? as usize;
             let smmu = iort_smmuv3(iort.get(to..to.checked_add(len)?).filter(|_| len >= 16)?)?;
-            Some(IortStreams { segment: segment?, first, last: first + more as u16, base: smmu.base, stream })
+            Some(Streams { segment: segment?, first, last: first + more as u16, base: smmu.base, stream })
         })
     })
 }
 
 pub fn iort_stream_of(iort: &[u8], segment: u16, rid: u16) -> Option<(u64, u32)> {
-    let m = iort_streams(iort).find(|m| m.segment == segment && (m.first..=m.last).contains(&rid))?;
-    Some((m.base, m.stream + (rid - m.first) as u32))
+    stream_of(iort_streams(iort), segment, rid)
 }
 
 pub fn iort_device_of(iort: &[u8], base: u64, stream: u32) -> Option<(u16, u16)> {
-    let mut who = iort_streams(iort).filter(|m| m.base == base).filter_map(|m| {
+    device_of(iort_streams(iort), base, stream)
+}
+
+fn stream_of(mut all: impl Iterator<Item = Streams>, segment: u16, rid: u16) -> Option<(u64, u32)> {
+    let m = all.find(|m| m.segment == segment && (m.first..=m.last).contains(&rid))?;
+    Some((m.base, m.stream + (rid - m.first) as u32))
+}
+
+fn device_of(all: impl Iterator<Item = Streams>, base: u64, stream: u32) -> Option<(u16, u16)> {
+    let mut who = all.filter(|m| m.base == base).filter_map(|m| {
         let i = stream.checked_sub(m.stream).filter(|i| *i <= (m.last - m.first) as u32)?;
         Some((m.segment, m.first + i as u16))
     });
     let one = who.next()?;
     who.all(|other| other == one).then_some(one)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RimtUnit {
+    At(u64),
+    OnPci,
+}
+
+fn rimt_unit(node: &[u8]) -> Option<RimtUnit> {
+    if node[0] != 0 || node.len() < 40 {
+        return None;
+    }
+    if u32_at(node, 24)? & 1 != 0 {
+        return Some(RimtUnit::OnPci);
+    }
+    let base = u64_at(node, 16)?;
+    (base != 0 && base.is_multiple_of(4096)).then_some(RimtUnit::At(base))
+}
+
+pub fn rimt_units(rimt: &[u8]) -> impl Iterator<Item = RimtUnit> + '_ {
+    nodes(rimt, b"RIMT", 2).filter_map(|(_, node)| rimt_unit(node))
+}
+
+pub fn rimt_streams(rimt: &[u8]) -> impl Iterator<Item = Streams> + '_ {
+    nodes(rimt, b"RIMT", 2).filter(|(_, node)| node[0] == 1 && node.len() >= 20).flat_map(move |(at, node)| {
+        let (maps, n) = (u16_at(node, 16).unwrap_or(0) as usize, u16_at(node, 18).unwrap_or(0) as usize);
+        (0..n).filter_map(move |i| {
+            let field = |f: usize| u32_at(node, maps + i * 20 + f * 4);
+            let (first, more, stream) = (u16::try_from(field(0)?).ok()?, field(1)?.checked_sub(1)?, field(2)?);
+            let more = more.min((u16::MAX - first) as u32);
+            stream.checked_add(more)?;
+            let to = field(3)? as usize;
+            let len = u16_at(rimt, to.checked_add(2)?)? as usize;
+            let RimtUnit::At(base) = rimt_unit(rimt.get(to..to.checked_add(len)?).filter(|_| at != to && len >= 16)?)? else { return None };
+            Some(Streams { segment: u16_at(node, 14)?, first, last: first + more as u16, base, stream })
+        })
+    })
+}
+
+pub fn rimt_stream_of(rimt: &[u8], segment: u16, rid: u16) -> Option<(u64, u32)> {
+    stream_of(rimt_streams(rimt), segment, rid)
+}
+
+pub fn rimt_device_of(rimt: &[u8], base: u64, stream: u32) -> Option<(u16, u16)> {
+    device_of(rimt_streams(rimt), base, stream)
 }
 
 #[cfg(test)]
@@ -784,6 +841,44 @@ mod iommu_acpi_tests {
     }
 
     #[test]
+    fn a_rimt_says_which_unit_a_device_is_behind() {
+        let mut t = std::vec![0u8; 48];
+        t[..4].copy_from_slice(b"RIMT");
+        t[36..40].copy_from_slice(&2u32.to_le_bytes());
+        t[40..44].copy_from_slice(&48u32.to_le_bytes());
+        let mut unit = [0u8; 40];
+        unit[2..4].copy_from_slice(&40u16.to_le_bytes());
+        unit[8..16].copy_from_slice(b"RSCV0004");
+        unit[16..24].copy_from_slice(&0x301_0000u64.to_le_bytes());
+        let mut bridge = [0u8; 20];
+        bridge[0] = 1;
+        bridge[2..4].copy_from_slice(&60u16.to_le_bytes());
+        bridge[14..16].copy_from_slice(&3u16.to_le_bytes());
+        bridge[16..18].copy_from_slice(&20u16.to_le_bytes());
+        bridge[18..20].copy_from_slice(&2u16.to_le_bytes());
+        t.extend(unit);
+        t.extend(bridge);
+        for map in [[0u32, 0x100, 0x1_0000, 48, 0], [0x8000, 0x1_0000, 0, 48, 0]] {
+            t.extend(map.iter().flat_map(|w| w.to_le_bytes()));
+        }
+        assert!(rimt_units(&t).eq([RimtUnit::At(0x301_0000)]));
+        assert_eq!(rimt_stream_of(&t, 3, 0xFF), Some((0x301_0000, 0x1_00FF)));
+        assert_eq!(rimt_stream_of(&t, 3, 0x100), None, "a range is a count of devices, not its last one");
+        assert_eq!(rimt_stream_of(&t, 3, 0xFFFF), Some((0x301_0000, 0x7FFF)), "a range ends with its bus numbers");
+        assert_eq!(rimt_stream_of(&t, 0, 0), None);
+        assert_eq!(rimt_device_of(&t, 0x301_0000, 0x1_0001), Some((3, 1)));
+        for cut in 0..t.len() {
+            assert!(rimt_streams(&t[..cut]).count() <= 2 && rimt_units(&t[..cut]).count() <= 1);
+        }
+        let mut shared = t.clone();
+        shared[48 + 40 + 20 + 20 + 8..][..4].copy_from_slice(&0x1_0000u32.to_le_bytes());
+        assert_eq!(rimt_device_of(&shared, 0x301_0000, 0x1_0001), None, "two devices of one name are not told apart");
+        t[48 + 24] = 1;
+        assert!(rimt_units(&t).eq([RimtUnit::OnPci]));
+        assert_eq!(rimt_streams(&t).count(), 0);
+    }
+
+    #[test]
     fn parses_iort_smmuv3_nodes_and_stream_mapping() {
         let mut iort = [0u8; 48 + 64 + 56];
         iort[..4].copy_from_slice(b"IORT");
@@ -814,7 +909,7 @@ mod iommu_acpi_tests {
 
         let unit = IortSmmuv3 { base: 0x0905_0000, coherent: true, event_gsiv: 106, error_gsiv: 108 };
         assert!(iort_smmuv3_nodes(&iort).eq([unit]));
-        let streams = IortStreams { segment: 0, first: 0, last: 0xFFFF, base: unit.base, stream: 0x1000 };
+        let streams = Streams { segment: 0, first: 0, last: 0xFFFF, base: unit.base, stream: 0x1000 };
         assert!(iort_streams(&iort).eq([streams]));
         assert_eq!(iort_stream_of(&iort, 0, 0x0018), Some((0x0905_0000, 0x1018)));
         assert_eq!(iort_stream_of(&iort, 1, 0x0018), None);

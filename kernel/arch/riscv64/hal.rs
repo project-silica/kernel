@@ -1,6 +1,6 @@
 use super::cpu::{self, Pending, PerCpu, percpu};
 use super::paging::{self, PPN, SV48, leaf, table, target};
-use super::{CONSOLE_DUE, aia, console_drain, counter, plic, read_satp, sbi};
+use super::{CONSOLE_DUE, aia, console_drain, counter, iommu, plic, read_satp, sbi};
 use core::arch::asm;
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8,6 +8,7 @@ use kernel_core::Kernel;
 use kernel_core::hal::{Cache, Hal, Watched};
 use kernel_core::mem::{Paddr, Phys};
 use kernel_core::riscv::{PTE_A, PTE_D, PTE_R, PTE_U, PTE_V, PTE_W, PTE_X};
+use kernel_core::riscv_iommu;
 use kernel_core::thread::FPU_OFFSET;
 use silica_abi::Rights;
 
@@ -513,8 +514,40 @@ impl Hal for Riscv {
         if aia::ready() { aia::FIRST_LINE } else { usize::MAX }
     }
 
-    fn msi_route(&self, line: usize, cpu: usize, _source: u64) -> Option<(u64, u64)> {
-        aia::message(line, &cpu::percpu_of(cpu)?.hart)
+    fn msi_route(&self, line: usize, cpu: usize, source: u64) -> Option<(u64, u64)> {
+        iommu::message(&super::kernel().phys, line, &cpu::percpu_of(cpu)?.hart, source)
+    }
+
+    fn msi_release(&self, line: usize) {
+        iommu::unmessage(&super::kernel().phys, line);
+    }
+
+    fn io_pte_table(&self, table: Paddr, _child_level: u8) -> u64 {
+        riscv_iommu::table_entry(table)
+    }
+    fn io_pte_leaf(&self, frame: Paddr, rights: Rights, _level: u8) -> u64 {
+        riscv_iommu::page_entry(frame, rights)
+    }
+    fn io_top(&self) -> u64 {
+        iommu::top()
+    }
+    fn io_large(&self) -> bool {
+        true
+    }
+    fn io_attach(&self, phys: &Phys, id: u64, root: Paddr) -> Result<Paddr, silica_abi::Error> {
+        iommu::attach(phys, id, root)
+    }
+    fn io_flush(&self, phys: &Phys, root: Paddr) {
+        iommu::flush(phys, root);
+    }
+    fn io_flush_range(&self, phys: &Phys, root: Paddr, vaddr: u64, bits: u8, tables: u8) {
+        iommu::flush_range(phys, root, vaddr, bits, tables);
+    }
+    fn io_release(&self, phys: &Phys, root: Paddr) {
+        iommu::release(phys, root);
+    }
+    fn io_taken(&self, phys: &Phys, root: Paddr) {
+        iommu::taken(phys, root);
     }
 
     fn port_io(&self, _port: u16, _width: u8, _write: bool, _value: u32) -> u32 {

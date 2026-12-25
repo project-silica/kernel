@@ -195,7 +195,7 @@ impl Machine {
         Ok(())
     }
 
-    fn keep(&mut self, base: u64, len: u64) -> Result<(), &'static str> {
+    pub fn keep(&mut self, base: u64, len: u64) -> Result<(), &'static str> {
         if len == 0 {
             return Ok(());
         }

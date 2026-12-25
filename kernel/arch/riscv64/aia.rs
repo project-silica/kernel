@@ -24,6 +24,10 @@ const FALLING: u32 = 5;
 const HIGH: u32 = 6;
 const LOW: u32 = 7;
 
+pub fn own_line() -> Option<usize> {
+    (IDENTITIES.load(Ordering::Relaxed) as usize >= LINES).then_some(LINES)
+}
+
 static IDENTITIES: AtomicU32 = AtomicU32::new(0);
 static BASE: AtomicU64 = AtomicU64::new(0);
 static SOURCES: AtomicU32 = AtomicU32::new(0);
@@ -64,7 +68,7 @@ pub fn init_processor() {
     }
     set(DELIVERY, 0);
     for word in 0..=identities / 64 {
-        let known = (0..64).filter(|bit| (1..LINES as u64).contains(&(word * 64 + bit)));
+        let known = (0..64).filter(|bit| (1..=LINES as u64).contains(&(word * 64 + bit)));
         set(PENDING + word * 2, 0);
         set(ENABLED + word * 2, known.fold(0, |all, bit| all | 1 << bit));
     }
