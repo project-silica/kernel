@@ -9,6 +9,10 @@ mod arch;
 #[path = "arch/aarch64.rs"]
 #[allow(unsafe_code)]
 mod arch;
+#[cfg(target_arch = "riscv64")]
+#[path = "arch/riscv64.rs"]
+#[allow(unsafe_code)]
+mod arch;
 
 mod buffer;
 
@@ -68,13 +72,13 @@ pub enum Wait {
     Until(u64),
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
 fn sys(n: Syscall, a: [u64; 6]) -> Result<[u64; 6]> {
     let (status, out) = arch::syscall(n as u64, a);
     Error::result(status).map(|()| out)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
 pub fn raw(n: Syscall, a: [u64; 6]) -> Result<[u64; 6]> {
     sys(n, a)
 }

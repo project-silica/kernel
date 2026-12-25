@@ -5,10 +5,12 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 #[cfg_attr(target_arch = "x86_64", path = "arch/amd64.rs")]
 #[cfg_attr(target_arch = "aarch64", path = "arch/aarch64.rs")]
+#[cfg_attr(target_arch = "riscv64", path = "arch/riscv64.rs")]
 mod arch;
 
 use libsys::root::*;
 use libsys::*;
+#[cfg(not(target_arch = "riscv64"))]
 use silica_formats::acpi;
 
 const PORTS: Cap = Cap(SLOT_PORTS);
@@ -769,6 +771,58 @@ fn t_irq_follow() -> T {
     result
 }
 
+#[cfg(target_arch = "riscv64")]
+fn t_irq_mmio() -> T {
+    const LINES: Cap = Cap(SLOT_IRQS);
+    const LINE: u32 = 11;
+    let clock = phys_window(0x10_1000).ok_or("the real-time clock's registers are not in memory handed to the root task")?;
+    let (get, set) = (
+        |off: u64| unsafe { core::ptr::read_volatile((clock + off) as *const u32) },
+        |off: u64, v: u32| unsafe { core::ptr::write_volatile((clock + off) as *mut u32, v) },
+    );
+    let ring = || {
+        let low = get(0x00) as u64;
+        let at = ((get(0x04) as u64) << 32 | low) + 1_000_000;
+        set(0x0C, (at >> 32) as u32);
+        set(0x08, at as u32);
+    };
+    set(0x14, 1);
+    set(0x1C, 1);
+    set(0x10, 1);
+    let n = new(ObjectType::Notification, 0);
+    let badged = slot();
+    cap_derive(SPACE, badged, n, Rights::ALL, 0x40).map_err(|_| "derive")?;
+    if irq_bind(LINES, 96, Cap(badged), IRQ_LEVEL) != Err(Error::Unsupported)
+        || irq_bind(LINES, 0, Cap(badged), IRQ_LEVEL) != Err(Error::Unsupported)
+    {
+        return Err("an interrupt line the controller does not have was bound");
+    }
+    irq_bind(LINES, LINE, Cap(badged), IRQ_LEVEL).map_err(|_| "cannot bind the real-time clock's interrupt line")?;
+    if recv(n, Wait::Until(CLOCK.now() + 20_000_000)) != Err(Error::Timeout) {
+        return Err("an interrupt arrived before the device was asked for one");
+    }
+    for _ in 0..3 {
+        ring();
+        match recv(n, Wait::Until(CLOCK.now() + 1_000_000_000)) {
+            Ok(m) if m.badge == 0x40 => {}
+            Ok(_) => return Err("the interrupt was delivered with the wrong badge"),
+            Err(_) => return Err("the clock's alarm never arrived as a notification"),
+        }
+        if recv(n, Wait::Until(CLOCK.now() + 5_000_000)) != Err(Error::Timeout) {
+            return Err("a level interrupt was delivered again before it was acknowledged");
+        }
+        set(0x1C, 1);
+        irq_ack(LINES, LINE).map_err(|_| "ack")?;
+    }
+    irq_unbind(LINES, LINE).map_err(|_| "unbind")?;
+    ring();
+    let quiet = recv(n, Wait::Until(CLOCK.now() + 20_000_000)) == Err(Error::Timeout);
+    set(0x10, 0);
+    set(0x1C, 1);
+    quiet.then_some(()).ok_or("an unbound interrupt line still signalled")
+}
+
+#[cfg(not(target_arch = "riscv64"))]
 fn t_irq_mmio() -> T {
     const LINES: Cap = Cap(SLOT_IRQS);
     let rsdp = unsafe { (*(INFO.load(SeqCst) as *const RootInfo)).rsdp };
@@ -920,6 +974,7 @@ fn phys_window(phys: u64) -> Option<u64> {
     Some(at - 1 + (phys - d.base))
 }
 
+#[cfg(not(target_arch = "riscv64"))]
 fn read_phys(at: u64, buf: &mut [u8]) -> bool {
     for (i, b) in buf.iter_mut().enumerate() {
         let Some(v) = phys_window(at + i as u64) else { return false };
@@ -928,6 +983,7 @@ fn read_phys(at: u64, buf: &mut [u8]) -> bool {
     true
 }
 
+#[cfg(not(target_arch = "riscv64"))]
 static mut DSDT: [u8; 1 << 17] = [0; 1 << 17];
 static ROOT_BUFFER: AtomicU64 = AtomicU64::new(0);
 

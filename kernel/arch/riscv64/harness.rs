@@ -68,3 +68,7 @@ fn deliberate_overflow(n: u64) -> u64 {
 pub fn deliberate_panic(cpu: usize) -> ! {
     panic!("deliberate panic on processor {cpu}, asked for with panic=");
 }
+
+pub fn outcome(status: u64) -> ExitStatus {
+    if status == 0 { ExitStatus::Success } else { ExitStatus::Failure }
+}

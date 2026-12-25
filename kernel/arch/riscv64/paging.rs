@@ -11,7 +11,7 @@ pub const SV48: u64 = 9 << 60;
 pub const PPN: u64 = (1 << 44) - 1;
 pub const DEVICE_BASE: u64 = 0xFFFF_FF00_0000_0000;
 pub const DIRECT_MAX: u64 = DEVICE_BASE - PHYS_MAP_BASE;
-const EARLY_MAX: u64 = 512 << 30;
+pub const EARLY_MAX: u64 = 512 << 30;
 
 pub const READ: u64 = PTE_V | PTE_R | PTE_A | PTE_G;
 pub const WRITE: u64 = READ | PTE_W | PTE_D;
