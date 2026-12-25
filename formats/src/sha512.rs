@@ -117,6 +117,22 @@ impl Sha512 {
         }
     }
 
+    pub fn sha384() -> Sha512 {
+        Sha512 {
+            h: [
+                0xcbbb9d5dc1059ed8,
+                0x629a292a367cd507,
+                0x9159015a3070dd17,
+                0x152fecd8f70e5939,
+                0x67332667ffc00b31,
+                0x8eb44a8768581511,
+                0xdb0c2e0d64f98fa7,
+                0x47b5481dbefa4fa4,
+            ],
+            ..Sha512::new()
+        }
+    }
+
     fn block(h: &mut [u64; 8], block: &[u8; BLOCK]) {
         let mut w = [0u64; 80];
         for (i, word) in block.as_chunks::<8>().0.iter().enumerate() {
@@ -221,9 +237,34 @@ pub fn hash(parts: &[&[u8]]) -> [u8; LEN] {
     h.finish()
 }
 
+pub const LEN_384: usize = 48;
+
+pub fn hash384(parts: &[&[u8]]) -> [u8; LEN_384] {
+    let mut h = Sha512::sha384();
+    for p in parts {
+        h.update(p);
+    }
+    let mut out = [0; LEN_384];
+    out.copy_from_slice(&h.finish()[..LEN_384]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Sha512;
+    use super::{Sha512, hash384};
+
+    #[test]
+    fn sha384_of_known_messages() {
+        let hex = |d: [u8; 48]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            hex(hash384(&[b"a", b"bc"])),
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        );
+        assert_eq!(
+            hex(hash384(&[&[0; 1000]])),
+            "aae017d4ae5b6346dd60a19d52130fb55194b6327dd40b89c11efc8222292de81e1a23c9b59f9f58b7f6ad463fa108ca"
+        );
+    }
 
     #[test]
     fn state_and_buffer_are_zeroed_on_forget() {
