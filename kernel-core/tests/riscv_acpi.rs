@@ -102,6 +102,52 @@ mod tests {
         }
     }
 
+    fn messaged(id: u64, uid: u32, page: u64, size: u32) -> Vec<u8> {
+        let mut e = hart(id, uid, 1, 0);
+        put(&mut e, 24, &page.to_le_bytes());
+        put(&mut e, 32, &size.to_le_bytes());
+        e
+    }
+
+    fn files(identities: u16, bits: [u8; 4]) -> Vec<u8> {
+        let mut e = vec![0x19, 16, 1, 0, 0, 0, 0, 0];
+        e.extend(identities.to_le_bytes());
+        e.extend([0, 0]);
+        e.extend(bits);
+        e
+    }
+
+    fn wires(sources: u16, first: u32) -> Vec<u8> {
+        let mut e = vec![0u8; 36];
+        put(&mut e, 0, &[0x1A, 36, 1, 0]);
+        put(&mut e, 18, &sources.to_le_bytes());
+        put(&mut e, 20, &first.to_le_bytes());
+        put(&mut e, 24, &0xD00_0000u64.to_le_bytes());
+        put(&mut e, 32, &0x8000u32.to_le_bytes());
+        e
+    }
+
+    #[test]
+    fn messages_are_used_where_every_processor_takes_them() {
+        const AIA: &[u8] = b"rv64imafdc_ssaia_sstc\0";
+        let (a, b) = (0x2800_0000, 0x2900_1000);
+        let bits = [0, 1, 1, 24];
+        let of = |entries: &[Vec<u8>], isa: &[u8]| read(&madt(entries), &rhct(MHZ_10, isa, 1, &[0, 1]), None, 4).unwrap();
+        let m = of(&[files(255, bits), messaged(4, 0, a, 0x1000), messaged(7, 1, b, 0x1000), wires(96, 96), wires(96, 0)], AIA);
+        assert_eq!(m.messages.unwrap().identities, 255);
+        assert_eq!(m.wires, Some(Plic { base: 0xD00_0000, len: 0x8000, sources: 96 }));
+        assert_eq!(m.harts().iter().map(|h| (h.messages, h.message_index)).collect::<Vec<_>>(), [(a, 0), (b, 3)]);
+        assert!(m.kept().contains(&(a, a + 0x1000)) && m.kept().contains(&(b, b + 0x1000)));
+
+        let without = |entries: &[Vec<u8>], isa: &[u8]| assert_eq!(of(entries, isa).messages, None);
+        without(&[files(255, bits), messaged(4, 0, a, 0x1000), messaged(7, 1, b, 0x1000)], ISA);
+        without(&[files(255, bits), messaged(4, 0, a, 0x1000), hart(7, 1, 1, 0)], AIA);
+        without(&[files(255, bits), messaged(4, 0, a, 0x1000), messaged(7, 1, b, 0)], AIA);
+        without(&[files(255, bits), messaged(4, 0, a, 0x1000), messaged(7, 1, b + 4, 0x1000)], AIA);
+        without(&[files(62, bits), messaged(4, 0, a, 0x1000)], AIA);
+        without(&[files(255, [0, 16, 0, 24]), messaged(4, 0, a, 0x1000)], AIA);
+        without(&[files(255, [0, 1, 1, 60]), messaged(4, 0, a, 0x1000)], AIA);
+    }
     #[test]
     fn no_controller_reaches_a_program() {
         let mut aplic = vec![0u8; 36];

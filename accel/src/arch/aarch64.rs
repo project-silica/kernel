@@ -19,6 +19,7 @@ pub const fn features(block: &[u64; 4]) -> Features {
 }
 
 pub use crate::chacha20::block_in_words as chacha20_block;
+pub(crate) use crate::mem::wide as memory;
 
 pub fn blake2s(h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool) {
     <silica_formats::blake2s::Portable as silica_formats::blake2s::Compress>::compress(h, block, t, last)

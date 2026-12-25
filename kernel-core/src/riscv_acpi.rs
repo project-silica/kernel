@@ -5,9 +5,11 @@ pub const NO_CONTEXT: u32 = u32::MAX;
 pub const SOURCES_MOST: u32 = 1023;
 const KEPT: usize = 2 * MAX_CPUS + 16;
 const PAGE: u64 = 4096;
+const APLIC_BYTES: u64 = 0x4000;
 const FREQUENCIES: core::ops::RangeInclusive<u64> = 1_000..=10_000_000_000;
 
 const HART: u8 = 0x18;
+const IMSIC: u8 = 0x19;
 const APLIC: u8 = 0x1A;
 const PLIC: u8 = 0x1B;
 const ENABLED: u32 = 1;
@@ -21,11 +23,13 @@ const SV39: u8 = 0;
 pub struct Hart {
     pub id: u64,
     pub context: u32,
+    pub messages: u64,
+    pub message_index: u32,
     pub isa: Isa,
 }
 
 impl Hart {
-    pub const NONE: Hart = Hart { id: 0, context: NO_CONTEXT, isa: Isa::NONE };
+    pub const NONE: Hart = Hart { id: 0, context: NO_CONTEXT, messages: 0, message_index: 0, isa: Isa::NONE };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,9 +39,34 @@ pub struct Plic {
     pub sources: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Messages {
+    pub identities: u32,
+    guest_bits: u8,
+    hart_bits: u8,
+    group_bits: u8,
+    group_shift: u8,
+}
+
+impl Messages {
+    fn read(e: &[u8]) -> Option<Messages> {
+        let [guest_bits, hart_bits, group_bits, group_shift] = *e.get(12..16)? else { return None };
+        let sound = guest_bits <= 3 && hart_bits <= 15 && group_bits <= 3 && hart_bits + group_bits <= 14 && group_shift < 60;
+        let identities = u32::from(u16_at(e, 8)?);
+        (sound && (63..=2047).contains(&identities)).then_some(Messages { identities, guest_bits, hart_bits, group_bits, group_shift })
+    }
+
+    fn index(&self, page: u64) -> u32 {
+        let within = |shift: u8, bits: u8| (page >> shift) as u32 & ((1 << bits) - 1);
+        within(self.group_shift, self.group_bits) << self.hart_bits | within(12 + self.guest_bits, self.hart_bits)
+    }
+}
+
 pub struct Machine {
     pub frequency: u64,
     pub plic: Option<Plic>,
+    pub messages: Option<Messages>,
+    pub wires: Option<Plic>,
     harts: [Hart; MAX_CPUS],
     hart_count: usize,
     kept: [(u64, u64); KEPT],
@@ -93,8 +122,16 @@ fn isa_of(rhct: &[u8], uid: u32) -> Option<Isa> {
 }
 
 impl Machine {
-    pub const NONE: Machine =
-        Machine { frequency: 0, plic: None, harts: [Hart::NONE; MAX_CPUS], hart_count: 0, kept: [(0, 0); KEPT], kept_count: 0 };
+    pub const NONE: Machine = Machine {
+        frequency: 0,
+        plic: None,
+        messages: None,
+        wires: None,
+        harts: [Hart::NONE; MAX_CPUS],
+        hart_count: 0,
+        kept: [(0, 0); KEPT],
+        kept_count: 0,
+    };
 
     pub fn read(&mut self, madt: &[u8], rhct: &[u8], spcr: Option<&[u8]>, boot_hart: u64) -> Result<(), &'static str> {
         let m = self;
@@ -115,7 +152,15 @@ impl Machine {
                         plic_id = e[3];
                     }
                 }
-                APLIC => m.keep(u64_at(e, 24).ok_or(CUT)?, u32_at(e, 32).ok_or(CUT)?.into())?,
+                APLIC => {
+                    let (base, len) = (u64_at(e, 24).ok_or(CUT)?, u32_at(e, 32).ok_or(CUT)?.into());
+                    let (sources, first) = (u16_at(e, 18).ok_or(CUT)?.into(), u32_at(e, 20).ok_or(CUT)?);
+                    m.keep(base, len)?;
+                    if first == 0 && m.wires.is_none() && len >= APLIC_BYTES {
+                        m.wires = Some(Plic { base, len, sources: SOURCES_MOST.min(sources) });
+                    }
+                }
+                IMSIC => m.messages = Messages::read(e),
                 HART => m.keep(u64_at(e, 24).ok_or(CUT)?, u32_at(e, 32).ok_or(CUT)?.into())?,
                 _ => {}
             }
@@ -136,15 +181,21 @@ impl Machine {
             if id == boot_hart {
                 boot = Some(m.hart_count);
             }
-            m.harts[m.hart_count] = Hart { id, context: if wired { wire & 0xFFFF } else { NO_CONTEXT }, isa };
+            let sized = u32_at(e, 32).is_some_and(|len| u64::from(len) >= PAGE);
+            let messages = u64_at(e, 24).filter(|_| sized).unwrap_or(0);
+            let message_index = m.messages.map_or(0, |files| files.index(messages));
+            m.harts[m.hart_count] = Hart { id, context: if wired { wire & 0xFFFF } else { NO_CONTEXT }, messages, message_index, isa };
             m.hart_count += 1;
         }
         let boot = boot.ok_or("the firmware does not describe the boot processor as one this kernel runs on (rv64gc with Sv48)")?;
         m.harts.swap(0, boot);
+        if m.harts().iter().any(|h| h.messages == 0 || !h.messages.is_multiple_of(PAGE) || !h.isa.ssaia) {
+            m.messages = None;
+        }
         Ok(())
     }
 
-    fn keep(&mut self, base: u64, len: u64) -> Result<(), &'static str> {
+    pub fn keep(&mut self, base: u64, len: u64) -> Result<(), &'static str> {
         if len == 0 {
             return Ok(());
         }

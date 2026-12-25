@@ -158,12 +158,14 @@ extern "C" fn ap_main(slot: usize) -> ! {
         &*page
     };
     unsafe { cpu::install(p) };
+    cpu::agree_on_vectors(&p.hart);
     paging::verify_stack(p.kstack_top.load(Ordering::Relaxed));
     let k = kernel();
     k.hal.load_kernel_root();
     super::hal::flush_all();
     k.hal.disarm();
     super::plic::init_processor(p.hart.context);
+    super::aia::init_processor();
     p.online.store(true, Ordering::Release);
     #[cfg(feature = "harness")]
     if index == 1 && super::harness::SECONDARY.load(Ordering::Acquire) {

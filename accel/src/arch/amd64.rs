@@ -5,6 +5,7 @@ use core::arch::x86_64::*;
 mod lanes;
 #[cfg(not(target_feature = "avx2"))]
 pub use crate::lanes::{Bytes, Doubles, Half, Words};
+pub(crate) use crate::mem::wide as memory;
 #[cfg(target_feature = "avx2")]
 pub use lanes::{Bytes, Doubles, Half, Words};
 

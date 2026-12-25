@@ -467,6 +467,11 @@ extern "C" fn fpu_secret_holder(arg: u64) -> ! {
 }
 
 fn t_fpu() -> T {
+    #[cfg(target_arch = "riscv64")]
+    match arch::vector_bits() {
+        0 => println!("fpu: without vectors"),
+        bits => println!("fpu: with vectors of {bits} bits"),
+    }
     SHARED[0].store(0, SeqCst);
     SHARED[1].store(0, SeqCst);
     let _ = spawn(fpu_worker, 0, Cap::NONE);
@@ -832,8 +837,9 @@ fn t_features() -> T {
     let [bits, more, x, y] = unsafe { (*(INFO.load(SeqCst) as *const RootInfo)).cpu_features };
     println!("features: {bits:#x} {more:#x}");
     const BASE: u64 = 1 | 1 << 2 | 1 << 3 | 1 << 5 | 1 << 8 | 1 << 12;
-    const VECTOR: u64 = 1 << 21 | 0xFFFF << 48;
-    if bits & BASE != BASE || bits & VECTOR != 0 || (x, y) != (0, 0) {
+    const PARTS: u64 = 0xF << 60;
+    let vectors = bits & arch::VECTOR != 0;
+    if bits & BASE != BASE || !vectors && bits >> 48 != 0 || vectors && bits & PARTS != PARTS || (x, y) != (0, 0) {
         return Err("the published features are not those of a program on this kernel");
     }
     let (a, b, c): (u64, u64, u64);
@@ -862,13 +868,15 @@ fn t_features() -> T {
 
 #[cfg(target_arch = "riscv64")]
 fn t_irq_mmio() -> T {
+    let lines = unsafe { (*(INFO.load(SeqCst) as *const RootInfo)).msi_first };
+    println!("irq: messages from line {lines} of {}", IRQ_LINES);
     const LINES: Cap = Cap(SLOT_IRQS);
     const LINE: u32 = Alarm::LINE;
     let clock = Alarm::new()?;
     let n = new(ObjectType::Notification, 0);
     let badged = slot();
     cap_derive(SPACE, badged, n, Rights::ALL, 0x40).map_err(|_| "derive")?;
-    if irq_bind(LINES, 96, Cap(badged), IRQ_LEVEL) != Err(Error::Unsupported)
+    if irq_bind(LINES, 127, Cap(badged), IRQ_LEVEL) != Err(Error::Unsupported)
         || irq_bind(LINES, 0, Cap(badged), IRQ_LEVEL) != Err(Error::Unsupported)
     {
         return Err("an interrupt line the controller does not have was bound");

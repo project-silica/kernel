@@ -24,6 +24,8 @@ const FS: u64 = 3 << 13;
 const FS_CLEAN: u64 = 2 << 13;
 const FS_DIRTY: u64 = 3 << 13;
 const VS: u64 = 3 << 9;
+const VS_CLEAN: u64 = 2 << 9;
+const VS_DIRTY: u64 = 3 << 9;
 const XS_SUM_MXR: u64 = 3 << 18;
 const SPP: u64 = 1 << 8;
 const SIE: u64 = 1 << 1;
@@ -150,19 +152,83 @@ pub fn wait() {
 
 #[inline(always)]
 pub fn float_off() {
-    unsafe { asm!("csrc sstatus, {}", in(reg) FS, options(nomem, nostack, preserves_flags)) }
+    unsafe { asm!("csrc sstatus, {}", in(reg) FS | VS, options(nomem, nostack, preserves_flags)) }
 }
 
 #[inline(always)]
-fn float_state() -> u64 {
+fn status() -> u64 {
     let v: u64;
     unsafe { asm!("csrr {}, sstatus", out(reg) v, options(nomem, nostack, preserves_flags)) }
-    v & FS
+    v
 }
 
 #[inline(always)]
 pub fn float_changed() -> bool {
-    float_state() == FS_DIRTY
+    status() & FS == FS_DIRTY
+}
+
+pub const VECTORS: usize = 512;
+const VECTORS_LIVE: usize = 256;
+const VECTOR_BYTES_MOST: u64 = (silica_abi::THREAD_FPU_BYTES - VECTORS) as u64 / 32;
+
+static VECTOR_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub fn vector_bytes() -> u64 {
+    VECTOR_BYTES.load(Ordering::Relaxed)
+}
+
+fn measured_vectors(hart: &Hart) -> u64 {
+    if !hart.isa.has_vectors() {
+        return 0;
+    }
+    let bytes: u64;
+    unsafe {
+        asm!("csrs sstatus, {vs}", "csrr {bytes}, 0xC22", "csrc sstatus, {vs}", vs = in(reg) VS, bytes = out(reg) bytes, options(nomem, nostack))
+    }
+    if bytes <= VECTOR_BYTES_MOST { bytes } else { 0 }
+}
+
+pub fn offer_vectors(hart: &Hart) {
+    VECTOR_BYTES.store(measured_vectors(hart), Ordering::Relaxed);
+}
+
+pub fn agree_on_vectors(hart: &Hart) {
+    if measured_vectors(hart) != vector_bytes() {
+        VECTOR_BYTES.store(0, Ordering::Relaxed);
+    }
+}
+
+unsafe fn vectors_live(area: *mut u8) -> *mut u64 {
+    unsafe { area.add(VECTORS_LIVE).cast() }
+}
+
+pub unsafe fn vectors_leave(area: *mut u8) {
+    match status() & VS {
+        VS_DIRTY => unsafe { silica_vector_save(area) },
+        0 => unsafe { vectors_live(area).write(0) },
+        _ => {}
+    }
+}
+
+pub unsafe fn vectors_return(area: *mut u8) {
+    if unsafe { vectors_live(area).read() } != 0 {
+        unsafe {
+            asm!("csrs sstatus, {}", in(reg) VS, options(nomem, nostack));
+            silica_vector_load(area);
+            asm!("csrc sstatus, {}", "csrs sstatus, {}", in(reg) VS, in(reg) VS_CLEAN, options(nomem, nostack));
+        }
+    }
+}
+
+pub fn vectors_start() -> bool {
+    if vector_bytes() == 0 || status() & VS != 0 {
+        return false;
+    }
+    unsafe {
+        asm!("csrs sstatus, {}", in(reg) VS, options(nomem, nostack));
+        silica_vector_clear();
+    }
+    true
 }
 
 pub unsafe fn float_load(area: *const u8, control: u64) {
@@ -193,6 +259,9 @@ unsafe extern "C" {
     pub fn silica_float_save(area: *mut u8);
     fn silica_float_load(area: *const u8);
     fn silica_float_clear();
+    fn silica_vector_save(area: *mut u8);
+    fn silica_vector_load(area: *const u8);
+    fn silica_vector_clear();
 }
 
 global_asm!(
@@ -309,5 +378,66 @@ silica_float_clear:
     fmv.d.x f\n, zero
 .endr
     ret
-"#
+.option push
+.option arch, +v
+.global silica_vector_save
+silica_vector_save:
+    li t0, 1
+    csrr t1, vl
+    csrr t2, vtype
+    csrr t3, vstart
+    csrr t4, vcsr
+    sd t0, {live}(a0)
+    sd t1, {live}+8(a0)
+    sd t2, {live}+16(a0)
+    sd t3, {live}+24(a0)
+    sd t4, {live}+32(a0)
+    addi a0, a0, {vectors}
+    csrr t0, vlenb
+    slli t0, t0, 3
+    csrw vstart, zero
+    vs8r.v v0, (a0)
+    add a0, a0, t0
+    vs8r.v v8, (a0)
+    add a0, a0, t0
+    vs8r.v v16, (a0)
+    add a0, a0, t0
+    vs8r.v v24, (a0)
+    ret
+.global silica_vector_load
+silica_vector_load:
+    ld t1, {live}+8(a0)
+    ld t2, {live}+16(a0)
+    ld t3, {live}+24(a0)
+    ld t4, {live}+32(a0)
+    addi a0, a0, {vectors}
+    csrr t0, vlenb
+    slli t0, t0, 3
+    csrw vstart, zero
+    vl8re8.v v0, (a0)
+    add a0, a0, t0
+    vl8re8.v v8, (a0)
+    add a0, a0, t0
+    vl8re8.v v16, (a0)
+    add a0, a0, t0
+    vl8re8.v v24, (a0)
+    vsetvl zero, t1, t2
+    csrw vcsr, t4
+    csrw vstart, t3
+    ret
+.global silica_vector_clear
+silica_vector_clear:
+    csrw vstart, zero
+    csrw vcsr, zero
+    vsetvli t0, zero, e8, m8, ta, ma
+    vmv.v.i v0, 0
+    vmv.v.i v8, 0
+    vmv.v.i v16, 0
+    vmv.v.i v24, 0
+    vsetivli zero, 0, e8, m1, ta, ma
+    ret
+.option pop
+"#,
+    live = const VECTORS_LIVE,
+    vectors = const VECTORS,
 );

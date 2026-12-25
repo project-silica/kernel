@@ -1,6 +1,6 @@
 use super::cpu::{self, Pending, PerCpu, percpu};
 use super::paging::{self, PPN, SV48, leaf, table, target};
-use super::{CONSOLE_DUE, console_drain, counter, plic, read_satp, sbi};
+use super::{CONSOLE_DUE, aia, console_drain, counter, iommu, plic, read_satp, sbi};
 use core::arch::asm;
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8,6 +8,7 @@ use kernel_core::Kernel;
 use kernel_core::hal::{Cache, Hal, Watched};
 use kernel_core::mem::{Paddr, Phys};
 use kernel_core::riscv::{PTE_A, PTE_D, PTE_R, PTE_U, PTE_V, PTE_W, PTE_X};
+use kernel_core::riscv_iommu;
 use kernel_core::thread::FPU_OFFSET;
 use silica_abi::Rights;
 
@@ -16,6 +17,7 @@ const PTE_SW_MAX_X: u64 = 1 << 9;
 const PTE_NON_CACHEABLE: u64 = 1 << 61;
 const PTE_IO: u64 = 2 << 61;
 const FLOATS: u64 = 256;
+const UNUSED: u64 = FLOATS + 8;
 const FLUSH_MOST: u64 = 32 * 4096;
 
 pub static MEMORY_TYPES: AtomicBool = AtomicBool::new(false);
@@ -161,8 +163,12 @@ impl Riscv {
     }
 
     fn float_leave(&self, phys: &Phys, me: &PerCpu, thread: Paddr, keep: bool) {
+        let area = phys.ptr(thread + FPU_OFFSET as u64);
         if keep && cpu::float_changed() {
-            unsafe { cpu::silica_float_save(phys.ptr(thread + FPU_OFFSET as u64)) }
+            unsafe { cpu::silica_float_save(area) }
+        }
+        if keep && cpu::vector_bytes() != 0 {
+            unsafe { cpu::vectors_leave(area) }
         }
         kernel().regs(thread)[cpu::REG_FPCTL].set(cpu::float_control());
         me.fpu_active.set(false);
@@ -171,12 +177,19 @@ impl Riscv {
 
     pub fn float_wanted(&self, phys: &Phys, thread: Paddr) -> bool {
         let me = percpu();
-        if thread == 0 || me.fpu_active.replace(true) {
+        if thread == 0 {
             return false;
         }
+        if me.fpu_active.replace(true) {
+            return cpu::vectors_start();
+        }
+        let area = phys.ptr(thread + FPU_OFFSET as u64);
         let fresh = me.fpu_need_clear.replace(false);
-        let area = if fresh { core::ptr::null() } else { phys.ptr(thread + FPU_OFFSET as u64).cast_const() };
-        unsafe { cpu::float_load(area, kernel().regs(thread)[cpu::REG_FPCTL].get()) }
+        let floats = if fresh { core::ptr::null() } else { area.cast_const() };
+        unsafe { cpu::float_load(floats, kernel().regs(thread)[cpu::REG_FPCTL].get()) }
+        if !fresh && cpu::vector_bytes() != 0 {
+            unsafe { cpu::vectors_return(area) }
+        }
         true
     }
 }
@@ -198,7 +211,10 @@ impl Hal for Riscv {
     const TLS_REG: usize = cpu::REG_TP;
 
     fn fpu_size(&self) -> usize {
-        FLOATS as usize
+        match cpu::vector_bytes() as usize {
+            0 => FLOATS as usize,
+            bytes => cpu::VECTORS + 32 * bytes,
+        }
     }
 
     #[cold]
@@ -208,7 +224,7 @@ impl Hal for Riscv {
         if me.fpu_active.get() {
             self.float_leave(phys, me, thread, true);
         } else if me.fpu_need_clear.replace(false) {
-            phys.zero(thread + FPU_OFFSET as u64, FLOATS);
+            phys.zero(thread + FPU_OFFSET as u64, UNUSED);
         }
     }
 
@@ -475,21 +491,63 @@ impl Hal for Riscv {
     }
 
     fn irq_route(&self, line: usize, cpu: usize, level: bool, active_low: bool) -> bool {
-        !active_low && cpu::percpu_of(cpu).is_some_and(|c| plic::route(line, c.hart.context, level))
+        let Some(to) = cpu::percpu_of(cpu) else { return false };
+        if aia::ready() { aia::route(line, &to.hart, level, active_low) } else { !active_low && plic::route(line, to.hart.context, level) }
     }
 
     fn irq_mask(&self, line: usize, masked: bool) {
-        plic::mask(line, masked);
+        if aia::ready() { aia::mask(line, masked) } else { plic::mask(line, masked) }
     }
 
     fn irq_hold(&self, line: usize, held: bool) {
-        if held || !plic::is_level(line) {
-            plic::mask(line, held);
+        if held || !(aia::is_level(line) || plic::is_level(line)) {
+            self.irq_mask(line, held);
         }
     }
 
     fn irq_move(&self, line: usize, cpu: usize) -> bool {
-        cpu::percpu_of(cpu).is_some_and(|c| plic::retarget(line, c.hart.context))
+        let Some(to) = cpu::percpu_of(cpu) else { return false };
+        if aia::ready() { aia::retarget(line, &to.hart) } else { plic::retarget(line, to.hart.context) }
+    }
+
+    fn msi_first(&self) -> usize {
+        if aia::ready() { aia::FIRST_LINE } else { usize::MAX }
+    }
+
+    fn msi_route(&self, line: usize, cpu: usize, source: u64) -> Option<(u64, u64)> {
+        iommu::message(&super::kernel().phys, line, &cpu::percpu_of(cpu)?.hart, source)
+    }
+
+    fn msi_release(&self, line: usize) {
+        iommu::unmessage(&super::kernel().phys, line);
+    }
+
+    fn io_pte_table(&self, table: Paddr, _child_level: u8) -> u64 {
+        riscv_iommu::table_entry(table)
+    }
+    fn io_pte_leaf(&self, frame: Paddr, rights: Rights, _level: u8) -> u64 {
+        riscv_iommu::page_entry(frame, rights)
+    }
+    fn io_top(&self) -> u64 {
+        iommu::top()
+    }
+    fn io_large(&self) -> bool {
+        true
+    }
+    fn io_attach(&self, phys: &Phys, id: u64, root: Paddr) -> Result<Paddr, silica_abi::Error> {
+        iommu::attach(phys, id, root)
+    }
+    fn io_flush(&self, phys: &Phys, root: Paddr) {
+        iommu::flush(phys, root);
+    }
+    fn io_flush_range(&self, phys: &Phys, root: Paddr, vaddr: u64, bits: u8, tables: u8) {
+        iommu::flush_range(phys, root, vaddr, bits, tables);
+    }
+    fn io_release(&self, phys: &Phys, root: Paddr) {
+        iommu::release(phys, root);
+    }
+    fn io_taken(&self, phys: &Phys, root: Paddr) {
+        iommu::taken(phys, root);
     }
 
     fn port_io(&self, _port: u16, _width: u8, _write: bool, _value: u32) -> u32 {

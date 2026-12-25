@@ -66,6 +66,23 @@ const fn bit(name: &[u8]) -> Option<(usize, u32)> {
         b"zksh" => (0, 45),
         b"zkt" => (0, 46),
         b"ztso" => (0, 47),
+        b"zvbb" => (0, 48),
+        b"zvbc" => (0, 49),
+        b"zvfh" => (0, 50),
+        b"zvfhmin" => (0, 51),
+        b"zvkb" => (0, 52),
+        b"zvkg" => (0, 53),
+        b"zvkned" => (0, 54),
+        b"zvknha" => (0, 55),
+        b"zvknhb" => (0, 56),
+        b"zvksed" => (0, 57),
+        b"zvksh" => (0, 58),
+        b"zvkt" => (0, 59),
+        b"zve32x" => (0, 60),
+        b"zve32f" => (0, 61),
+        b"zve64x" => (0, 62),
+        b"zve64f" => (0, 63),
+        b"zve64d" => (1, 0),
         b"zimop" => (1, 1),
         b"zca" => (1, 2),
         b"zcb" => (1, 3),
@@ -74,6 +91,8 @@ const fn bit(name: &[u8]) -> Option<(usize, u32)> {
         b"zawrs" => (1, 7),
         b"zifencei" => (1, 11),
         b"zmmul" => (1, 12),
+        b"zvfbfmin" => (1, 18),
+        b"zvfbfwma" => (1, 19),
         b"zaamo" => (1, 21),
         b"zalrsc" => (1, 22),
         b"zabha" => (1, 23),
@@ -82,22 +101,30 @@ const fn bit(name: &[u8]) -> Option<(usize, u32)> {
 }
 
 const NEEDED: u64 = 1 | 1 << 2 | 1 << 3 | 1 << 5 | 1 << 8 | 1 << 12;
+const V: u64 = 1 << 21;
+const VECTORS: [u64; 2] = [V | 0xFFFF << 48, 1 | 1 << 18 | 1 << 19];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Isa {
     pub user: [u64; 4],
     pub sstc: bool,
     pub svpbmt: bool,
+    pub ssaia: bool,
 }
 
 impl Isa {
-    pub const NONE: Isa = Isa { user: [0; 4], sstc: false, svpbmt: false };
+    pub const NONE: Isa = Isa { user: [0; 4], sstc: false, svpbmt: false, ssaia: false };
 
     fn add(&mut self, name: &[u8]) {
         match name {
             b"g" => [b"i", b"m", b"a", b"f", b"d"].iter().for_each(|n| self.add(*n)),
+            b"v" => {
+                self.user[0] |= V;
+                [b"zve32x", b"zve32f", b"zve64x", b"zve64f", b"zve64d"].iter().for_each(|n| self.add(*n));
+            }
             b"sstc" => self.sstc = true,
             b"svpbmt" => self.svpbmt = true,
+            b"ssaia" => self.ssaia = true,
             _ => {
                 if let Some((word, bit)) = bit(name) {
                     self.user[word] |= 1 << bit;
@@ -120,6 +147,17 @@ impl Isa {
         isa
     }
 
+    pub fn has_vectors(&self) -> bool {
+        self.user[0] & V != 0
+    }
+
+    pub fn without_vectors(mut self) -> Isa {
+        for (word, bits) in self.user.iter_mut().zip(VECTORS) {
+            *word &= !bits;
+        }
+        self
+    }
+
     pub fn runs_the_kernel(&self) -> bool {
         self.user[0] & NEEDED == NEEDED
     }
@@ -129,6 +167,7 @@ impl Isa {
             user: core::array::from_fn(|i| self.user[i] & other.user[i]),
             sstc: self.sstc && other.sstc,
             svpbmt: self.svpbmt && other.svpbmt,
+            ssaia: self.ssaia && other.ssaia,
         }
     }
 }

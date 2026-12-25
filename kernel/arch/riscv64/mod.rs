@@ -1,7 +1,9 @@
+mod aia;
 mod cpu;
 mod hal;
 #[cfg(feature = "harness")]
 mod harness;
+mod iommu;
 mod paging;
 mod plic;
 mod sbi;
@@ -312,8 +314,10 @@ fn irq(locked: bool) {
         }
         if pending.external() {
             let context = percpu().hart.context;
-            while let Some(line) = plic::take(context) {
-                if locked {
+            while let Some(line) = if aia::ready() { aia::take() } else { plic::take(context) } {
+                if aia::own_line() == Some(line) {
+                    refused_devices(k, locked);
+                } else if locked {
                     k.irq(line);
                 } else {
                     percpu().mode.enter_kernel();
@@ -324,6 +328,23 @@ fn irq(locked: bool) {
                 }
             }
         }
+    }
+}
+
+#[cold]
+fn refused_devices(k: &'static Kernel<Riscv>, locked: bool) {
+    let refused = iommu::fault(&k.phys);
+    if refused.devices().is_empty() {
+        return;
+    }
+    if locked {
+        k.device_faults(refused.devices(), iommu::space_of);
+    } else {
+        percpu().mode.enter_kernel();
+        k.enter();
+        k.device_faults(refused.devices(), iommu::space_of);
+        percpu().mode.idle();
+        k.leave();
     }
 }
 
@@ -355,8 +376,12 @@ fn install_boot_cpu(hart: Hart) -> &'static PerCpu {
 }
 
 fn start_interrupts(machine: &Machine) {
+    if machine.messages.is_some() {
+        aia::init(machine, machine.wires.and_then(|wires| paging::device(wires.base, wires.len)));
+        return;
+    }
     let Some(plic) = &machine.plic else {
-        let _ = write!(Out, "kernel: the firmware describes no PLIC: devices have no interrupts\r\n");
+        let _ = write!(Out, "kernel: the firmware describes no interrupt controller this kernel knows: devices have no interrupts\r\n");
         return;
     };
     let Some(registers) = paging::device(plic.base, plic.len) else {
@@ -379,6 +404,10 @@ fn phys_read(regions: &[Region], p: u64, len: u64) -> Option<*const u8> {
         at = regions.iter().find(|r| paging::held(r) && r.base <= at && at - r.base < r.len).map(|r| r.base + r.len)?;
     }
     Some((PHYS_MAP_BASE + p) as *const u8)
+}
+
+fn counter_frequency() -> u64 {
+    unsafe { &*MACHINE.0.get() }.frequency
 }
 
 fn acpi_table(regions: &[Region], rsdp: u64, sig: &[u8; 4]) -> Option<&'static [u8]> {
@@ -439,12 +468,14 @@ extern "C" fn kmain(info: u64, hart: u64) -> ! {
     let root = paging::build(table);
     paging::verify_image();
     let boot = install_boot_cpu(machine.harts()[0]);
+    cpu::offer_vectors(&boot.hart);
     #[cfg(feature = "harness")]
     if last_panic.is_empty() {
         harness::deliberate(cmdline);
     }
     start_interrupts(machine);
     plic::init_processor(boot.hart.context);
+    aia::init_processor();
     boot.online.store(true, Ordering::Release);
 
     let k = kernel();
@@ -461,6 +492,14 @@ extern "C" fn kmain(info: u64, hart: u64) -> ! {
         _ => smp::prepare(machine.harts(), table),
     };
     k.set_cpu_count(slots);
+    if cmdline.get("iommu") != Some(b"off") {
+        iommu::init(of_firmware(b"RIMT"), &k.phys, table, &boot.hart);
+        for (base, len) in iommu::registers() {
+            if let Err(why) = machine.keep(base, len) {
+                refuse(format_args!("{why}"));
+            }
+        }
+    }
     k.enter();
 
     let regions = table.as_slice();
@@ -491,7 +530,8 @@ extern "C" fn kmain(info: u64, hart: u64) -> ! {
     let launch_start = h.now();
     let cpus = if slots > 1 { smp::launch(slots, freq) } else { 1 };
     k.set_cpu_count(cpus);
-    let user = (1..cpus).map(|i| smp::wait_online(i, freq).hart.isa).fold(boot.hart.isa, Isa::and).user;
+    let user = (1..cpus).map(|i| smp::wait_online(i, freq).hart.isa).fold(boot.hart.isa, Isa::and);
+    let user = if cpu::vector_bytes() == 0 { user.without_vectors() } else { user }.user;
     let _ = write!(Out, "kernel: boot: {cpus} processors started in {} us\r\n", h.now().saturating_sub(launch_start) / 1000);
     #[cfg(feature = "harness")]
     harness::ALL_ONLINE.store(true, Ordering::Release);
