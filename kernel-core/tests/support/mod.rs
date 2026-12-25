@@ -1,6 +1,3 @@
-//! A host machine for the kernel: memory from a `Vec`, a fake architecture,
-//! and helpers to drive syscalls as a thread would. Shared by the tests and
-//! the fuzz target.
 #![allow(dead_code)]
 
 pub mod fuzz;
@@ -15,19 +12,13 @@ use silica_abi::root::{RootInfo, SLOT_ASPACE, UntypedDesc};
 use silica_abi::{Error, ObjectType, Rights, Syscall};
 use std::cell::{Cell, RefCell};
 
-/// Run `f` with `pages` pages of zeroed physical memory, from address 0.
 pub fn with_memory<R>(pages: usize, f: impl FnOnce(&Phys) -> R) -> R {
     let mut memory = vec![0u64; pages * 512];
-    // SAFETY: `memory` outlives the call `phys` is lent for, and is reached
-    // through it only.
     let phys = unsafe { Phys::new(memory.as_mut_ptr().cast()) };
     f(&phys)
 }
 
-/// Physical address of the first byte of the host machine's memory.
 pub const RAM_BASE: u64 = 0x10_0000;
-/// The boot secret the test machines are booted with: no byte repeated,
-/// so a copy of any eight of them is found anywhere it lands.
 pub const BOOT_SECRET: [u8; 32] = {
     let mut s = [0u8; 32];
     let mut i = 0;
@@ -37,11 +28,9 @@ pub const BOOT_SECRET: [u8; 32] = {
     }
     s
 };
-/// Processors a test machine can have.
 pub const TEST_CPUS: usize = 4;
 
 impl TestHal {
-    /// The deadline the current processor's timer was last set to.
     pub fn timer(&self) -> u64 {
         self.timers[self.cpu.get()].get()
     }
@@ -49,79 +38,41 @@ impl TestHal {
 
 pub struct TestHal {
     pub now: Cell<u64>,
-    /// How much later each reading of the clock is than the last (0: time
-    /// moves only when a test moves it): what makes a kernel entry take
-    /// time, for a test that judges what holding a lock costs.
     pub now_step: Cell<u64>,
-    /// Each simulated processor's timer: its deadline, and whether it is
-    /// armed (set and not yet fired).
     pub timers: [Cell<u64>; TEST_CPUS],
     pub armed: [Cell<bool>; TEST_CPUS],
-    /// When set, `irq_pending` is true this many more times.
     pub pending: Cell<u32>,
     pub console: RefCell<Vec<u8>>,
     pub flushes: Cell<u64>,
     pub switches: Cell<u64>,
-    /// The last switch: the thread whose state was saved (0: none) and the
-    /// one loaded.
     pub last_switch: Cell<(Paddr, Paddr)>,
     pub left: Cell<u64>,
-    /// The address-space root each simulated processor has loaded (0: the
-    /// kernel's own), as CR3 would hold it. This HAL keeps the kernel in
-    /// every root, as amd64 does, so no root may be built in memory a
-    /// processor still has loaded (`init_root` checks).
     pub roots: [Cell<Paddr>; TEST_CPUS],
-    /// How many times a processor answered a request to leave a root.
     pub answers: Cell<u64>,
-    /// The simulated processor the test is currently acting as.
     pub cpu: Cell<usize>,
-    /// (processor, waited) for every kick, in order.
     pub kicks: RefCell<Vec<(usize, bool)>>,
-    /// Processors waited on via `wait_in_kernel`.
     pub waited: RefCell<Vec<usize>>,
-    /// Processors interrupted ([`Hal::interrupt`]), in order.
     pub interrupts: RefCell<Vec<usize>>,
-    /// Simulated time one of them takes to answer.
     pub answer_ns: Cell<u64>,
-    /// What the other processors do during the next idle wait, once.
     pub in_idle: RefCell<Option<Box<dyn Fn()>>>,
-    /// The kernel this is the hardware of, to take interrupts with.
     pub kernel: Cell<*const Kernel<TestHal>>,
     pub resets: Cell<u64>,
     pub forgets: Cell<u64>,
-    /// What the kernel asked of the interrupt controller, in order.
     pub irq_log: RefCell<Vec<String>>,
-    /// Idle waits a watched word ended (`IrqWatch`), and watches over words
-    /// that ended with nothing.
     pub watch_wakes: Cell<u64>,
     pub watch_ends: Cell<u64>,
-    /// A word of the machine's memory (its host address; 0: none) read in
-    /// each watch over words: what a device would see while the processor
-    /// watches.
     pub spy: Cell<*const u32>,
     pub spied: Cell<u32>,
-    /// Another processor's count of turns waiting for a lock
-    /// (`Kernel::lock_wait_turns`; null: none): each look for a pending
-    /// interrupt counts one more, as a processor waiting while the kernel
-    /// works would (the test machine's processors do not run at once).
     pub contender: Cell<*const core::sync::atomic::AtomicU64>,
-    /// The machine's IOMMU: how far device addresses reach (0: no IOMMU),
-    /// whether it maps 2 MiB with one entry, which device identity is
-    /// attached to which root table, and how often its cache was flushed.
     pub io_top: Cell<u64>,
     pub io_large: Cell<bool>,
     pub attached: RefCell<std::collections::BTreeMap<u64, Paddr>>,
     pub io_flushes: Cell<u64>,
-    /// The last range it was told to forget: where, its size, and what the
-    /// page tables freed with it translated.
     pub io_forgot: Cell<(u64, u8, u8)>,
     pub io_cleans: Cell<u64>,
     pub icache_syncs: Cell<u64>,
     pub has_pke: Cell<bool>,
     pub has_bti: Cell<bool>,
-    /// The translations each processor has cached, as hardware keeps them:
-    /// (processor, root, page address) to the entry it was filled from
-    /// ([`Machine::touch`]), until the kernel has that processor drop it.
     pub tlb: RefCell<std::collections::BTreeMap<(usize, Paddr, u64), u64>>,
 }
 
@@ -248,7 +199,6 @@ impl Hal for TestHal {
         if self.io_top.get() == 0 || id >> 16 != 0 {
             return Err(Error::Unsupported);
         }
-        // Whatever the device had cached of its previous address space goes.
         self.io_flushes.set(self.io_flushes.get() + 1);
         let mut attached = self.attached.borrow_mut();
         let old = if root == 0 { attached.remove(&id) } else { attached.insert(id, root) };
@@ -291,14 +241,12 @@ impl Hal for TestHal {
             assert_ne!(loaded.get(), root, "a root is built in memory processor {c} still runs on");
         }
         phys.write_val(root + 511 * 8, &0xDEAD_0000_0000_0003u64);
-        // A new space has no identifier on any processor yet.
         self.tlb.borrow_mut().retain(|k, _| k.1 != root);
     }
     fn init_thread(&self, phys: &Phys, thread: Paddr) {
         phys.write_val(thread + kernel_core::thread::FPU_OFFSET as u64, &0x1F80u64);
     }
     fn switch_thread(&self, _phys: &Phys, _from: Paddr, _to: Paddr, root: Paddr, other: bool) {
-        // Whether it is another is what the kernel goes by alone.
         assert_eq!(other, self.roots[self.cpu.get()].get() != root, "the kernel does not know what is loaded");
         self.switches.set(self.switches.get() + 1);
         self.last_switch.set((_from, _to));
@@ -324,27 +272,19 @@ impl Hal for TestHal {
         self.cpu.get()
     }
     fn kick(&self, cpu: usize, wait: bool) {
-        // Simulated processors take turns: none is in user mode while
-        // another is in the kernel, so there is nothing to wait for.
         self.kicks.borrow_mut().push((cpu, wait));
     }
     fn wait_in_kernel(&self, cpu: usize) {
         self.waited.borrow_mut().push(cpu);
     }
     fn interrupt(&self, cpu: usize) {
-        // It takes the interrupt at once, as a processor running a program
-        // does: the kernel's own answer, made on that processor.
         self.interrupts.borrow_mut().push(cpu);
         self.now.set(self.now.get() + self.answer_ns.get());
         let me = self.cpu.replace(cpu);
-        // SAFETY: the kernel this HAL is part of, kept in place by the machine
-        // (`Machine::build_with_device`), whose call this is inside.
         unsafe { &*self.kernel.get() }.interrupted();
         self.cpu.set(me);
     }
     fn wait_left(&self, cpu: usize, request: &kernel_core::lock::Leave) {
-        // The simulated processor is not running: it answers as it would
-        // while waiting for its lock (`Kernel::enter`).
         let asked = request.asked();
         if asked & 1 == 0 {
             let loaded = &self.roots[cpu];
@@ -377,8 +317,6 @@ impl Hal for TestHal {
     fn irq_pending(&self) -> bool {
         let c = self.contender.get();
         if !c.is_null() {
-            // SAFETY: set by a test to a counter of the kernel it runs,
-            // which outlives every call into that kernel.
             unsafe { &*c }.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         let n = self.pending.get();
@@ -393,15 +331,9 @@ impl Hal for TestHal {
         if let Some(others) = others {
             others();
         }
-        // A watched word already changed: the watch sees it before any
-        // timer (as the architecture's watch loop does). Otherwise a watch
-        // over words ends with nothing (`watch_ends` of them, then halts as
-        // the caller asks next).
         if let Some(words) = words.filter(|w| !w.is_empty()) {
             let changed = || {
                 words.iter().any(|w| {
-                    // SAFETY: the words are this machine's own memory, in the
-                    // window the kernel was given.
                     let v = unsafe { w.at.read_volatile() };
                     v & w.mask != w.seen
                 })
@@ -412,16 +344,11 @@ impl Hal for TestHal {
             }
             let spy = self.spy.get();
             if !spy.is_null() {
-                // SAFETY: a word in this machine's memory the test named.
                 self.spied.set(unsafe { spy.read_volatile() });
             }
             self.watch_ends.set(self.watch_ends.get() + 1);
             return false;
         }
-        // As hardware: a timer armed sooner is left; each processor's timer
-        // fires once, at its deadline (at once if that has passed), and not
-        // again until it is set anew. Idling with none armed would sleep
-        // for ever (here: the kernel would spin).
         let c = self.cpu.get();
         if !self.armed[c].get() || until < self.timers[c].get() {
             self.set_timer(until);
@@ -454,8 +381,6 @@ impl Hal for TestHal {
     fn power_off(&self, _: u64) {}
 }
 
-/// A minimal ELF64 executable: one read-execute segment at 0x40_0000 and
-/// one read-write segment of `bss` zero bytes at 0x60_0000.
 pub fn tiny_elf(code: &[u8], bss: u64) -> Vec<u8> {
     let mut f = vec![0u8; 64 + 2 * 56];
     f[..4].copy_from_slice(b"\x7fELF");
@@ -484,7 +409,6 @@ pub fn tiny_elf(code: &[u8], bss: u64) -> Vec<u8> {
     f
 }
 
-/// Page-aligned memory for the machine, freed with it.
 struct Ram {
     ptr: *mut u8,
     layout: std::alloc::Layout,
@@ -492,25 +416,19 @@ struct Ram {
 impl Ram {
     fn new(bytes: usize) -> Ram {
         let layout = std::alloc::Layout::from_size_align(bytes, 4096).unwrap();
-        // SAFETY: the layout has a non-zero size.
         let ptr = unsafe { std::alloc::alloc(layout) };
         assert!(!ptr.is_null());
-        // Not zero: the kernel must clear memory itself before using it.
-        // SAFETY: `ptr` is valid for `bytes` bytes.
         unsafe { std::ptr::write_bytes(ptr, 0xA5, bytes) };
         Ram { ptr, layout }
     }
 }
 impl Drop for Ram {
     fn drop(&mut self) {
-        // SAFETY: allocated in `new` with this layout; the kernel using it
-        // is dropped with the Machine before this field.
         unsafe { std::alloc::dealloc(self.ptr, self.layout) }
     }
 }
 
 impl Machine {
-    /// As processor `cpu`: let its scheduler run (as on any kernel exit).
     pub fn settle(&self, cpu: usize) {
         self.on(cpu);
         if self.k.can_run() {
@@ -520,7 +438,6 @@ impl Machine {
         }
     }
 
-    /// The fault path as the architecture drives it.
     pub fn fault(&self, kind: silica_abi::Fault, addr: u64, code: u64) {
         self.k.enter();
         self.k.fault(kind, addr, code);
@@ -530,7 +447,6 @@ impl Machine {
         self.k.leave();
     }
 
-    /// A device interrupt on line `line`, on the current processor.
     pub fn irq(&self, line: usize) {
         self.k.enter();
         self.k.irq(line);
@@ -540,16 +456,12 @@ impl Machine {
         self.k.leave();
     }
 
-    /// The current processor, with nothing to run, waits for work in the
-    /// scheduler's idle loop until something wakes a thread (it must: a
-    /// timer armed, or a watched word changed).
     pub fn idle(&self) {
         self.k.enter();
         self.k.schedule();
         self.k.leave();
     }
 
-    /// A timer interrupt on the current processor.
     pub fn tick(&self) {
         self.k.enter();
         self.k.on_timer();
@@ -561,45 +473,32 @@ impl Machine {
 }
 
 pub struct Machine {
-    /// Boxed: a test may keep several machines alive at once, and a
-    /// kernel is too large for a test thread's stack several times over.
     pub k: std::rc::Rc<Kernel<TestHal>>,
     _ram: Ram,
     pub root: Paddr,
-    /// The root CapSpace.
     pub cs: Cap,
     pub info: Paddr,
     pub mib: u64,
-    /// The root thread's argument registers as the kernel started it.
     pub start_args: [u64; 6],
 }
 
 impl Machine {
-    /// A machine with `mib` MiB of memory, one processor and a root task.
     pub fn new(mib: u64) -> Machine {
         Machine::with_cpus(mib, 1)
     }
 
-    /// Act as processor `cpu` from now on. The simulated processors take
-    /// turns: each kernel entry runs to completion before the next.
     pub fn on(&self, cpu: usize) {
         self.k.hal.cpu.set(cpu);
     }
 
-    /// A machine with `cpus` processors; the root task runs on processor 0.
     pub fn with_cpus(mib: u64, cpus: usize) -> Machine {
         Machine::build_with_device(mib, cpus, RAM_BASE, 0)
     }
 
-    /// A machine whose usable memory starts at `from` (at or above
-    /// `RAM_BASE`), as an aarch64 machine's starts at a large aligned
-    /// address: what lies below is not described to the kernel.
     pub fn with_usable_from(mib: u64, from: u64) -> Machine {
         Machine::build_with_device(mib, 1, from, 0)
     }
 
-    /// The page-table entry that maps `va` in the address space object `asp`
-    /// (0: nothing does), whose root is its second page.
     pub fn leaf(&self, asp: Paddr, va: u64) -> u64 {
         let mut table = asp + 4096;
         for level in (0..4u8).rev() {
@@ -612,9 +511,6 @@ impl Machine {
         unreachable!("the last level is leaves")
     }
 
-    /// The current processor's user code uses the page at `va`: through the
-    /// translation it has cached, or one it caches now from the address
-    /// space it has loaded. Returns the entry it used (0: it faults).
     pub fn touch(&self, va: u64) -> u64 {
         let cpu = self.k.hal.cpu.get();
         let root = self.k.hal.roots[cpu].get();
@@ -633,9 +529,6 @@ impl Machine {
         e
     }
 
-    /// A translation some processor has cached that is not the address
-    /// space's: a page it no longer has there, a right it took away, or one
-    /// it gave, for want of which a thread that may use the page would fault.
     pub fn stale(&self) -> Option<(usize, Paddr, u64)> {
         let differs = |cached: u64, now: u64| {
             !TestHal::pte_present(now)
@@ -646,8 +539,6 @@ impl Machine {
         tlb.iter().find(|((_, root, va), e)| differs(**e, self.leaf(root - 4096, *va))).map(|(k, _)| *k)
     }
 
-    /// A machine with a device-memory region up to `device_top` (exposing
-    /// `KIND_DEVICE` untypeds to the root task for device-frame tests).
     pub fn with_device(mib: u64, device_top: u64) -> Machine {
         Machine::build_with_device(mib, 1, RAM_BASE, device_top)
     }
@@ -695,9 +586,6 @@ impl Machine {
             tlb: RefCell::new(std::collections::BTreeMap::new()),
         };
         let base = ram.ptr.wrapping_sub(RAM_BASE as usize);
-        // SAFETY: every physical address the kernel is told about lies in
-        // [RAM_BASE, RAM_BASE + len), which `base` maps onto `ram`; `ram`
-        // lives as long as the kernel and is used by nothing else.
         let k = std::rc::Rc::new(Kernel::new(hal, unsafe { Phys::new(base) }));
         k.hal.kernel.set(std::rc::Rc::as_ptr(&k));
         let regions = [
@@ -744,21 +632,14 @@ impl Machine {
     }
 
     pub fn info(&self) -> &RootInfo {
-        // SAFETY: `info` is the frame the kernel filled with a RootInfo,
-        // inside `ram`; the kernel never writes it again.
         unsafe { &*self.k.phys.ptr(self.info).cast::<RootInfo>() }
     }
 
-    /// Bytes of the machine's memory.
     pub fn mem(&self, p: Paddr, len: u64) -> &[u8] {
         assert!(p >= RAM_BASE && p + len <= RAM_BASE + (self.mib << 20));
-        // SAFETY: the range was just checked to lie inside `ram`; the kernel
-        // runs only inside syscalls made through this machine.
         unsafe { self.k.phys.bytes(p, len) }
     }
 
-    /// Whether a range of the machine's memory is all zero. A slice
-    /// comparison, which Miri runs natively; a byte loop takes minutes there.
     pub fn is_zero(&self, p: Paddr, len: u64) -> bool {
         *self.mem(p, len) == vec![0u8; len as usize][..]
     }
@@ -768,18 +649,14 @@ impl Machine {
         (0..i.untyped_count).map(|n| (silica_abi::root::SLOT_FIRST_UNTYPED + n, i.untyped[n as usize])).collect()
     }
 
-    /// Slot and descriptor of the largest ordinary-memory Untyped.
     pub fn big_untyped(&self) -> (u64, UntypedDesc) {
         self.untyped().into_iter().filter(|(_, d)| d.kind == 0).max_by_key(|(_, d)| d.bits).unwrap()
     }
 
-    /// Run until thread `t` is current, then make syscall `n` as it. Returns
-    /// the status once the call has completed or the thread has blocked.
     pub fn sys_as(&self, t: Paddr, n: Syscall, a: [u64; 6]) -> SysResult {
         let mut spins = 0;
         while self.k.current() != t {
             let c = self.k.current();
-            // Everyone else yields until `t` gets its turn.
             self.k.regs(c)[TestHal::SYS].set(Syscall::Yield as u64);
             self.k.enter();
             self.k.syscall();
@@ -791,7 +668,6 @@ impl Machine {
         self.raw(n as u64, a)
     }
 
-    /// Make syscall number `n` as the current thread, restarting it while preempted.
     pub fn raw(&self, n: u64, a: [u64; 6]) -> SysResult {
         let t = self.k.current();
         let r = self.k.regs(t);
@@ -800,22 +676,15 @@ impl Machine {
             r[TestHal::ARG[i]].set(a[i]);
         }
         loop {
-            // As the instruction does: what a call made again finds in the
-            // other registers is what the kernel left there.
             r[TestHal::IP].set(0x40_0002);
             r[TestHal::BY_SYSCALL].set(1);
             self.k.enter();
             self.k.syscall();
             self.k.leave();
-            // A preempted syscall has its instruction pointer moved back onto
-            // the syscall instruction; anything else means it is over (the
-            // call may have given this very thread a new instruction pointer).
             if r[TestHal::IP].get() != 0x40_0000 || self.k.current() != t {
                 break;
             }
         }
-        // Back in user mode: a later look at this thread (here, as on a
-        // machine, through an interrupt) finds a frame no system call saved.
         r[TestHal::BY_SYSCALL].set(0);
         let out = SysResult { thread: t, status: r[TestHal::SYS].get(), blocked: self.k.thread_view(t).state != 1 };
         if self.k.can_run() {
@@ -830,13 +699,11 @@ impl Machine {
         self.sys_as(self.root, n, a)
     }
 
-    /// The syscall as the root thread; panics unless it succeeds.
     pub fn ok(&self, n: Syscall, a: [u64; 6]) {
         let r = self.sys(n, a);
         assert!(!r.blocked && r.status == 0, "{n:?}{a:x?} failed: {:?}", Error::result(r.status));
     }
 
-    /// The error the syscall returns to the root thread.
     pub fn err(&self, n: Syscall, a: [u64; 6]) -> Error {
         let r = self.sys(n, a);
         assert!(!r.blocked, "{n:?} blocked");
@@ -850,7 +717,6 @@ impl Machine {
         self.k.regs(t)[TestHal::SYS].get()
     }
 
-    /// The capability in root CapSpace slot `i`.
     pub fn cap(&self, i: u64) -> Option<Cap> {
         self.k.view(self.k.slot_addr(&self.cs, i).unwrap()).map(|v| v.cap)
     }
@@ -859,9 +725,6 @@ impl Machine {
         self.ok(Syscall::Retype, [ut, ty as u64, bits, silica_abi::root::SLOT_CAPSPACE, slot, count]);
     }
 
-    /// The slot of a fair scheduling context of the default weight on
-    /// processor `cpu`: the root's own on processor 0, else one the root
-    /// makes on first use (it holds every processor's time).
     pub fn time_on(&self, cpu: u64) -> u64 {
         use silica_abi::root::{SLOT_CONTEXT, SLOT_SCHED};
         if cpu == 0 {
@@ -876,16 +739,11 @@ impl Machine {
         slot
     }
 
-    /// Take the thread in `slot` to processor `cpu`: bind it to time
-    /// there (`Machine::time_on`), which is the only way a thread moves.
     pub fn move_to(&self, slot: u64, cpu: u64) {
         let time = self.time_on(cpu);
         self.ok(Syscall::ThreadControl, [slot, 2, time, 0, 0, 0]);
     }
 
-    /// A new thread sharing the root's CapSpace, address space and
-    /// scheduling context (so on processor 0), runnable.
-    /// Uses slots `slot` (thread) and returns the thread object.
     pub fn spawn(&self, ut: u64, slot: u64) -> Paddr {
         self.retype(ut, ObjectType::Thread, 0, slot, 1);
         self.ok(Syscall::ThreadConfigure, [slot, silica_abi::root::SLOT_CAPSPACE, SLOT_ASPACE, 0, 0, 0]);
@@ -902,7 +760,6 @@ pub struct SysResult {
     pub blocked: bool,
 }
 
-/// xorshift64*: the tests' deterministic random source.
 pub struct Rng(pub u64);
 impl Rng {
     pub fn next(&mut self) -> u64 {

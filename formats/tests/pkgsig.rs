@@ -13,7 +13,6 @@ mod tests {
         let mut other = digest;
         other[31] ^= 1;
         assert!(!verify(&keys, &other, &signature));
-        // Another signer; and each key alone replaced.
         let theirs = sign::keys(&[8u8; 32]);
         assert!(!verify(&theirs, &digest, &signature));
         for half in [0..ed25519::PUBLIC_KEY, ed25519::PUBLIC_KEY..KEYS] {
@@ -26,8 +25,6 @@ mod tests {
             bad[at] ^= 1 << (at % 8);
             assert!(!verify(&keys, &digest, &bad), "byte {at}");
         }
-        // A boot signer's signatures over the same bytes are not a
-        // package's: the seed is the same, the purpose is not.
         let boot = silica_formats::bootsig::sign::keys(&seed);
         assert_ne!(boot[..], keys[..]);
     }

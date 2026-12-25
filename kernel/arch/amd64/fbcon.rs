@@ -1,16 +1,3 @@
-//! The kernel's own lines on the firmware's framebuffer (component C30),
-//! for a machine with no serial port, and its panic on any machine.
-//!
-//! From boot until the root task's first instruction every line the kernel
-//! writes is drawn here too, light grey on black, eight by sixteen pixels a
-//! character (`silica_formats::font`), on the framebuffer the loader found
-//! (GOP; 32 bits a pixel). Then the screen is the display driver's: the
-//! kernel draws nothing more, until a panic, which is drawn over whatever is
-//! there, in white, from the top, since the machine is stopping anyway. A
-//! line past the bottom wraps to the top, clearing the line below it: no
-//! scrolling, which on uncached device memory would cost more than the
-//! lines are worth.
-
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel_core::boot::BootInfo;
 use kernel_core::mem::Phys;
@@ -19,21 +6,15 @@ use silica_formats::font::{self, HEIGHT, WIDTH};
 const GREY: u32 = 0x00AA_AAAA;
 const WHITE: u32 = 0x00FF_FFFF;
 
-/// The framebuffer: its address in the kernel's map (0: none), its size in
-/// pixels and its stride.
 static BASE: AtomicU64 = AtomicU64::new(0);
 static WIDTH_PX: AtomicU32 = AtomicU32::new(0);
 static HEIGHT_PX: AtomicU32 = AtomicU32::new(0);
 static STRIDE: AtomicU32 = AtomicU32::new(0);
-/// Where the next character goes, in cells.
 static COL: AtomicU32 = AtomicU32::new(0);
 static ROW: AtomicU32 = AtomicU32::new(0);
-/// Lines are drawn (until the root task runs, and after a panic).
 static DRAWING: AtomicBool = AtomicBool::new(false);
 static PANICKING: AtomicBool = AtomicBool::new(false);
 
-/// Find the framebuffer and start drawing. Boot processor, once, with the
-/// physical map up.
 #[cold]
 #[inline(never)]
 pub fn init(bi: &BootInfo, phys: &Phys, table: &mut kernel_core::boot::RegionTable, regions: &[kernel_core::boot::Region]) {
@@ -42,8 +23,6 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut kernel_core::boot::RegionTab
     if bi.fb_base == 0 || !matches!(bi.fb_format, 1 | 2) || w < WIDTH as u64 || h < HEIGHT as u64 || stride < w {
         return;
     }
-    // A framebuffer the firmware places inside usable memory would have
-    // the kernel draw over what programs are given: not drawn.
     if !kernel_core::boot::framebuffer_is_apart(regions, bi.fb_base, bytes) {
         return;
     }
@@ -59,24 +38,20 @@ pub fn init(bi: &BootInfo, phys: &Phys, table: &mut kernel_core::boot::RegionTab
     WIDTH_PX.store(w as u32, Ordering::Relaxed);
     HEIGHT_PX.store(h as u32, Ordering::Relaxed);
     STRIDE.store(stride as u32, Ordering::Relaxed);
-    // The firmware's text goes; the kernel's starts at the top.
     for y in 0..h {
         fill_row(y, 0);
     }
     DRAWING.store(true, Ordering::Release);
 }
 
-/// Whether the kernel has a framebuffer to draw on.
 pub fn present() -> bool {
     BASE.load(Ordering::Relaxed) != 0
 }
 
-/// The root task is about to run: the screen is the display driver's.
 pub fn release() {
     DRAWING.store(false, Ordering::Release);
 }
 
-/// A panic: draw what follows from the top, in white, over the screen.
 pub fn panic() {
     if present() {
         PANICKING.store(true, Ordering::Relaxed);
@@ -88,8 +63,6 @@ pub fn panic() {
 
 fn pixel(x: u64, y: u64, colour: u32) {
     let at = BASE.load(Ordering::Relaxed) + (y * STRIDE.load(Ordering::Relaxed) as u64 + x) * 4;
-    // SAFETY: inside the framebuffer, which `init` checked lies in the
-    // physical map; nothing of the kernel's is there.
     #[allow(unsafe_code)]
     unsafe {
         (at as *mut u32).write_volatile(colour)
@@ -102,16 +75,12 @@ fn fill_row(y: u64, colour: u32) {
     }
 }
 
-/// Clear the cell row `row`.
 fn clear_line(row: u32) {
     for y in 0..HEIGHT as u64 {
         fill_row(row as u64 * HEIGHT as u64 + y, 0);
     }
 }
 
-/// Draw `bytes` (the kernel's text: ASCII, `\n` ending a line, `\r` back
-/// to its start), if lines are being drawn. Called with the console's line
-/// lock held, or on the panic path alone.
 pub fn write(bytes: &[u8]) {
     if !DRAWING.load(Ordering::Acquire) {
         return;

@@ -1,5 +1,3 @@
-/* Silica kernel, aarch64. Linked position-independent at the kernel base;
-   the loader adds a random slide and applies the relative relocations. */
 ENTRY(_start)
 PHDRS {
   text PT_LOAD FLAGS(5);
@@ -25,7 +23,6 @@ SECTIONS {
   .data : { *(.data .data.*) *(.got .got.*) } :data
   .bss : { *(.bss .bss.*) *(COMMON) } :data
   . = ALIGN(4096);
-  /* The loader maps only PT_LOAD pages. Leave one unmapped below SP. */
   . += 4096;
   .boot_stack (NOLOAD) : { *(.boot_stack) } :stack
   __kernel_end = .;

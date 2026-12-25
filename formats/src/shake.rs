@@ -1,6 +1,3 @@
-//! SHAKE128 and SHAKE256 (FIPS 202): the extendable-output functions
-//! ML-DSA is built on.
-
 const ROUNDS: [u64; 24] = [
     0x0000000000000001,
     0x0000000000008082,
@@ -30,7 +27,6 @@ const ROUNDS: [u64; 24] = [
 const ROTATE: [u32; 24] = [1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44];
 const LANE: [usize; 24] = [10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1];
 
-/// Keccak-f[1600].
 fn permute(a: &mut [u64; 25]) {
     for rc in ROUNDS {
         let mut c = [0u64; 5];
@@ -59,12 +55,9 @@ fn permute(a: &mut [u64; 25]) {
     }
 }
 
-/// An extendable-output function: absorb, then squeeze as much as wanted.
 #[derive(Clone)]
 pub struct Shake {
     a: [u64; 25],
-    /// Bytes of the state taken in or given out a block: 168 (SHAKE128)
-    /// or 136 (SHAKE256).
     rate: usize,
     at: usize,
     squeezing: bool,
@@ -83,7 +76,6 @@ impl Shake {
         self.a[at / 8] ^= u64::from(b) << (8 * (at % 8));
     }
 
-    /// Take in `data`. Only before the first [`Shake::squeeze`].
     pub fn absorb(&mut self, data: &[u8]) -> &mut Shake {
         debug_assert!(!self.squeezing);
         for b in data {
@@ -97,7 +89,6 @@ impl Shake {
         self
     }
 
-    /// Fill `out` with the next bytes of output.
     pub fn squeeze(&mut self, out: &mut [u8]) {
         if !self.squeezing {
             self.xor(self.at, 0x1f);

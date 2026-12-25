@@ -1,5 +1,3 @@
-//! SHA-512 (FIPS 180-4): the hash inside Ed25519 (RFC 8032).
-
 pub const LEN: usize = 64;
 const BLOCK: usize = 128;
 
@@ -86,7 +84,6 @@ const K: [u64; 80] = [
     0x6c44198c4a475817,
 ];
 
-/// A hash under way.
 #[derive(Clone)]
 pub struct Sha512 {
     h: [u64; 8],
@@ -186,7 +183,6 @@ impl Sha512 {
         let bits = self.bytes.wrapping_mul(8);
         let mut pad = [0u8; BLOCK];
         pad[0] = 0x80;
-        // To 112 bytes into a block, then the length.
         let zeros = (BLOCK + 112 - 1 - self.filled) % BLOCK;
         self.absorb(&pad[..1 + zeros]);
         self.absorb(&bits.to_be_bytes());
@@ -212,14 +208,11 @@ impl Sha512 {
 }
 
 impl Drop for Sha512 {
-    /// A hash of a secret (an Ed25519 key or nonce) leaves nothing of it
-    /// behind even if dropped before `finish`.
     fn drop(&mut self) {
         self.forget();
     }
 }
 
-/// The hash of `parts`, one after another.
 pub fn hash(parts: &[&[u8]]) -> [u8; LEN] {
     let mut h = Sha512::new();
     for p in parts {

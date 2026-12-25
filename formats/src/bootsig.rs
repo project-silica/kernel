@@ -1,57 +1,23 @@
-//! The boot signature (`SILICA\BOOT.SIG` on the boot volume): what the
-//! loader checks before it hands the machine to a kernel.
-//!
-//! A statement of exactly what boots, and two signatures over it:
-//!
-//! ```text
-//! statement (144 bytes)
-//!   0   "SILICA BOOT\0"
-//!   12  version, u32 (1)
-//!   16  epoch, u64: a machine that has booted epoch n boots none below n
-//!   24  kernel image:  length u64, BLAKE2s-256
-//!   64  boot archive:  length u64, BLAKE2s-256
-//!   104 command line:  length u64, BLAKE2s-256
-//! 144 Ed25519 signature (64 bytes) over "silica boot v1" then the statement
-//! 208 ML-DSA-87 signature (4627 bytes) over the statement, context "silica boot v1"
-//! ```
-//!
-//! Integers are little-endian. Both signatures must verify, each under
-//! its own key: forging a boot takes breaking both an elliptic curve and
-//! a lattice problem, so neither a quantum computer nor a flaw found in
-//! the younger scheme is enough alone. The command line is signed because
-//! it decides what the kernel does (`iommu=off`); a missing file is the
-//! empty one, and is signed as such.
 use crate::blake2s::Blake2s;
 use crate::{ed25519, mldsa};
 
-/// What both signatures name as their purpose.
 pub const CONTEXT: &[u8] = b"silica boot v1";
 const MAGIC: &[u8; 12] = b"SILICA BOOT\0";
 const VERSION: u32 = 1;
-/// The statement's length.
 pub const STATEMENT: usize = 144;
-/// The file's length.
 pub const LEN: usize = STATEMENT + ed25519::SIGNATURE + mldsa::SIGNATURE;
-/// The two public keys a loader is built with: Ed25519's, then ML-DSA-87's.
 pub const KEYS: usize = ed25519::PUBLIC_KEY + mldsa::PUBLIC_KEY;
 
-/// Why a boot is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// No signature, or not one of this format and version.
     Format,
-    /// A signature is not this loader's keys' over the statement.
     Signature,
-    /// The kernel image is not the one signed.
     Kernel,
-    /// The boot archive is not the one signed.
     Archive,
-    /// The command line is not the one signed.
     CommandLine,
 }
 
 impl Refused {
-    /// The refusal, for whoever reads the console.
     pub fn text(self) -> &'static str {
         match self {
             Refused::Format => "the boot volume has no boot signature of this loader's format",
@@ -71,15 +37,12 @@ fn entry(bytes: &[u8]) -> [u8; 40] {
     e
 }
 
-/// One of the three things a statement names: its length and its
-/// BLAKE2s-256.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Piece {
     pub len: u64,
     pub hash: [u8; 32],
 }
 
-/// What a boot signature states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Statement {
     pub epoch: u64,
@@ -88,8 +51,6 @@ pub struct Statement {
     pub cmdline: Piece,
 }
 
-/// The epoch of the statement in `file`, when `file` is a boot signature
-/// by `keys` of exactly this kernel image, boot archive and command line.
 pub fn verify(keys: &[u8; KEYS], file: &[u8], kernel: &[u8], archive: &[u8], cmdline: &[u8]) -> Result<u64, Refused> {
     let s = statement(keys, file)?;
     for (piece, bytes, what) in
@@ -102,10 +63,6 @@ pub fn verify(keys: &[u8; KEYS], file: &[u8], kernel: &[u8], archive: &[u8], cmd
     Ok(s.epoch)
 }
 
-/// What `file` states, when it is a boot signature by `keys`: for whoever
-/// has the three pieces somewhere other than in memory at once (a slot
-/// just written, hashed as it is read back) and compares each with what
-/// is stated here.
 pub fn statement(keys: &[u8; KEYS], file: &[u8]) -> Result<Statement, Refused> {
     let file: &[u8; LEN] = file.try_into().map_err(|_| Refused::Format)?;
     let (statement, signatures) = file.split_at(STATEMENT);
@@ -114,8 +71,6 @@ pub fn statement(keys: &[u8; KEYS], file: &[u8]) -> Result<Statement, Refused> {
     }
     let (classical, lattice) = signatures.split_at(ed25519::SIGNATURE);
     let (key, lattice_key) = keys.split_at(ed25519::PUBLIC_KEY);
-    // Both are checked whatever the first says: which one failed is no
-    // one's to learn.
     let a = ed25519::verify(key.try_into().expect("split at its length"), &[CONTEXT, statement], classical.try_into().expect("split"));
     let b = mldsa::verify(lattice_key.try_into().expect("the rest"), CONTEXT, &[statement], lattice.try_into().expect("the rest"));
     if !(a & b) {
@@ -126,20 +81,16 @@ pub fn statement(keys: &[u8; KEYS], file: &[u8]) -> Result<Statement, Refused> {
     Ok(Statement { epoch: n(16), kernel: piece(24), archive: piece(64), cmdline: piece(104) })
 }
 
-/// Signing: for the tool that builds an image.
 #[cfg(any(test, feature = "sign"))]
 pub mod sign {
     use super::*;
 
-    /// What an image's signing key is made from: 32 secret bytes, from
-    /// which the key of each scheme is derived.
     pub const SEED: usize = 32;
 
     fn seeds(seed: &[u8; SEED]) -> ([u8; 32], [u8; 32]) {
         (Blake2s::keyed(seed).update(b"silica boot: ed25519").finish(), Blake2s::keyed(seed).update(b"silica boot: ml-dsa-87").finish())
     }
 
-    /// The public keys of `seed`: what a loader is built with.
     pub fn keys(seed: &[u8; SEED]) -> [u8; KEYS] {
         let (a, b) = seeds(seed);
         let mut keys = [0u8; KEYS];
@@ -148,8 +99,6 @@ pub mod sign {
         keys
     }
 
-    /// The boot signature, by `seed`, of this kernel image, boot archive
-    /// and command line at `epoch`.
     pub fn sign(seed: &[u8; SEED], epoch: u64, kernel: &[u8], archive: &[u8], cmdline: &[u8]) -> [u8; LEN] {
         let (a, b) = seeds(seed);
         let mut file = [0u8; LEN];

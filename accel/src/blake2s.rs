@@ -1,9 +1,5 @@
-//! BLAKE2s-256 with the architecture's compression function: the hash of
-//! `silica_formats::blake2s` in all but that.
-
 use silica_formats::blake2s::{Compress, Hasher};
 
-/// The architecture's compression function.
 #[derive(Clone)]
 pub struct Accelerated;
 
@@ -14,14 +10,12 @@ impl Compress for Accelerated {
     }
 }
 
-/// BLAKE2s-256 as programs use it.
 pub type Blake2s = Hasher<Accelerated>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Every length around the block's, keyed and not, in one piece and two.
     #[test]
     fn it_is_the_portable_hash() {
         let data: [u8; 300] = core::array::from_fn(|i| (i * 29 + 7) as u8);
@@ -35,7 +29,6 @@ mod tests {
         }
     }
 
-    /// Counts and states no short message reaches.
     #[test]
     fn the_compression_functions_agree() {
         let mut h = silica_formats::blake2s::IV;

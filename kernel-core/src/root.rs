@@ -1,9 +1,3 @@
-//! Creating the root task: the one thread the kernel starts itself, holding
-//! a capability to everything (component D01's kernel half).
-//!
-//! The root task's objects are made the way any others are, by retyping an
-//! Untyped, so it owns and is accounted for its own memory.
-
 use crate::boot::{Region, RegionKind};
 use crate::cap::{Cap, FLAG_CONSOLE, FLAG_DEVICE, FLAG_DMA, FLAG_IRQS, FLAG_KEPT, FLAG_PORTS, FLAG_POWER, FLAG_SCHED};
 use crate::elf::{Elf, ElfError, PF_W, PF_X};
@@ -21,72 +15,40 @@ const STACK_BITS: u8 = 16;
 const INFO_BITS: u8 = 15;
 const _: () = assert!(size_of::<RootInfo>() <= 1 << INFO_BITS);
 
-/// Where the kernel maps the [`RootInfo`].
 pub const INFO_VADDR: u64 = 0x7F00_0000_0000;
-/// Where the kernel maps the root thread's IPC buffer.
 pub const IPCBUF_VADDR: u64 = 0x7F00_0001_0000;
-/// Lowest address of the root thread's stack.
 pub const STACK_VADDR: u64 = 0x7F00_0010_0000;
 
-/// What the architecture knows that the root task needs.
 pub struct RootSpec<'a> {
-    /// Physical memory, sorted by base, not overlapping.
     pub regions: &'a [Region],
-    /// The root task's ELF image.
     pub elf: &'a [u8],
-    /// `e_machine` the image must have.
     pub machine: u16,
-    /// Device ranges the kernel keeps. Firmware may describe them in any order.
     pub reserved: &'a [(u64, u64)],
-    /// Device memory is handed out up to this address.
     pub device_top: u64,
-    /// Whether the machine has I/O ports.
     pub ports: bool,
-    /// Ramdisk archive address and length.
     pub ramdisk: [u64; 2],
-    /// ACPI RSDP.
     pub rsdp: u64,
-    /// Framebuffer, as in [`RootInfo::framebuffer`].
     pub framebuffer: [u64; 5],
-    /// As in [`RootInfo::clock`].
     pub clock: [u64; 3],
-    /// Wall-clock time, as in [`RootInfo::wall_clock`].
     pub wall_clock: [u64; 2],
-    /// The boot secret, given to the root thread in its start registers
-    /// (`silica_abi::root::secret`); never written to a frame.
     pub entropy: [u8; 32],
-    /// As in [`RootInfo::entropy_sources`].
     pub entropy_sources: u64,
-    /// Kernel command line.
     pub cmdline: &'a [u8],
-    /// Number of processors.
     pub cpus: u64,
-    /// Last-level cache / cluster domain ID per logical processor (`0..cpus`).
     pub cpu_llc: &'a [u16],
-    /// SMT sibling logical processor index per processor (`SMT_NONE` if none).
     pub cpu_smt_sibling: &'a [u16],
-    /// NUMA proximity domain ID per logical processor (`0` on UMA).
     pub cpu_numa: &'a [u8],
-    /// Core performance class per logical processor (`CPU_KIND_STANDARD` or `CPU_KIND_EFFICIENCY`).
     pub cpu_kind: &'a [u8],
-    /// Physical memory NUMA proximity ranges `(base, end, numa_node)` from ACPI SRAT / FDT.
     pub numa_ranges: &'a [(u64, u64, u8)],
-    /// Sanitized CPU ISA feature block intersected across all online processors.
     pub cpu_features: [u64; 4],
-    /// The last boot's crash record, as the kernel found it (empty: none).
     pub last_panic: &'a [u8],
 }
 
-/// Why the root task could not be created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootError {
-    /// No free region is large enough for the root task's objects.
     NoMemory,
-    /// The root image is not a loadable ELF file.
     Image(ElfError),
-    /// A segment is writable and executable, overlaps another or lies outside user space.
     Segment,
-    /// A kernel operation failed while building the task.
     Kernel(Error),
 }
 
@@ -104,7 +66,6 @@ impl<H: Hal> Kernel<H> {
         Ok(())
     }
 
-    /// Create the root task and make its thread runnable. Returns the thread.
     #[cold]
     #[inline(never)]
     pub fn boot_root(&self, spec: &RootSpec<'_>) -> Result<Paddr, BootError> {
@@ -113,18 +74,10 @@ impl<H: Hal> Kernel<H> {
         if hi > INFO_VADDR {
             return Err(BootError::Segment);
         }
-        // An Untyped twice the size of what the task needs to start, at least 4 MiB.
         let image: u64 = elf.segments().map(|s| (s.vaddr + s.memsz).div_ceil(4096) - s.vaddr / 4096).sum::<u64>() << PAGE_BITS;
         let need = (1u64 << (CS_BITS + SLOT_BITS)) + (1 << AS_BITS) + image + (1 << STACK_BITS) + (1 << INFO_BITS) + (4 << PAGE_BITS);
         let bits = (64 - (2 * need - 1).leading_zeros()).max(22) as u8;
         let size = 1u64 << bits;
-        // Where it costs least: usable memory cut into the largest aligned
-        // blocks (as the root task's Untypeds are cut below), and the
-        // smallest of them that holds it taken, the highest of equals. A
-        // larger block, the only kind a big service's memory can come from
-        // on a small machine, stays whole (taking the region's lowest
-        // aligned address once split the one 64 MiB block of a 256 MB
-        // aarch64 machine, and its device manager could not start).
         let mut base = None::<(u8, u64)>;
         for r in spec.regions.iter().filter(|r| r.kind == RegionKind::Usable as u32) {
             let (mut a, end) = (r.base.max(1 << 20), r.base.saturating_add(r.len));
@@ -138,8 +91,6 @@ impl<H: Hal> Kernel<H> {
         }
         let base = base.ok_or(BootError::NoMemory)?.1;
 
-        // The CapSpace comes first, by hand: until it exists there is no slot
-        // to hold the Untyped it is made from.
         let cs_size = 1u64 << (CS_BITS + SLOT_BITS);
         self.phys.zero(base, cs_size);
         let cs = Cap { ty: ObjectType::CapSpace, rights: Rights::ALL, bits: CS_BITS, flags: 0, obj: base, badge: 0 };
@@ -164,8 +115,6 @@ impl<H: Hal> Kernel<H> {
         self.insert_root(slot(SLOT_SCHED), &hw(FLAG_SCHED, spec.cpus.max(1)));
         let asp = self.slot(slot(SLOT_ASPACE)).obj.get();
 
-        // Read-only kernel log ring frame (C30) in SLOT_KLOG, narrowed to READ|GRANT
-        // so the root task can lend it read-only to `logd` but never write to it.
         self.boot_retype(us, ObjectType::Frame, KLOG_BITS, &cs, SLOT_KLOG, 1)?;
         let klog_slot = slot(SLOT_KLOG);
         let klog_pa = self.slot(klog_slot).obj.get();
@@ -177,7 +126,6 @@ impl<H: Hal> Kernel<H> {
         crate::log::init_klog_ring(&self.phys, klog_pa);
         self.klog_pa.store(klog_pa, core::sync::atomic::Ordering::Release);
 
-        // Every other piece of memory, as Untyped capabilities.
         let info_slot = SLOT_INFO;
         self.boot_retype(us, ObjectType::Frame, INFO_BITS, &cs, info_slot, 1)?;
         let info = self.slot(slot(info_slot)).obj.get();
@@ -185,8 +133,6 @@ impl<H: Hal> Kernel<H> {
         let mut emit = |mut a: u64, b: u64, kind: u8| {
             while a < b && count < MAX_UNTYPED as u64 {
                 let bits = (a.trailing_zeros().min(63 - (b - a).leading_zeros()) as u8).min(silica_abi::UNTYPED_MAX_BITS);
-                // The ramdisk is ordinary memory whose contents are kept: it
-                // maps as memory, not as a device.
                 let flags = match kind {
                     KIND_RAM => 0,
                     KIND_RAMDISK | KIND_FIRMWARE => FLAG_KEPT,
@@ -223,7 +169,6 @@ impl<H: Hal> Kernel<H> {
             }
             cursor = b;
             if r.kind == RegionKind::Usable as u32 || r.kind == RegionKind::Loader as u32 {
-                // Page 0 is never ordinary memory: address 0 means "none" in the kernel.
                 let a = if a == 0 {
                     unreserved(0, 4096.min(b), KIND_DEVICE, &mut emit);
                     4096.min(b)
@@ -239,10 +184,6 @@ impl<H: Hal> Kernel<H> {
             } else if r.kind == RegionKind::FirmwareMemory as u32 {
                 emit(a, b, KIND_FIRMWARE);
             }
-            // RegionKind::Withheld (the firmware's runtime I/O: its flash,
-            // the machine's secret in it), like the kernel's own memory:
-            // nothing is made of it, and it is no gap to fill with device
-            // memory either.
         }
         if spec.device_top > cursor {
             unreserved(cursor, spec.device_top, KIND_DEVICE, &mut emit);
@@ -251,7 +192,6 @@ impl<H: Hal> Kernel<H> {
             crate::klog!(self, "boot: more than {} memory ranges; the rest are not handed to the root task", MAX_UNTYPED);
         }
 
-        // The image, one frame per page.
         let mut next = SLOT_FIRST_UNTYPED + count;
         for seg in elf.segments() {
             if seg.flags & PF_W != 0 && seg.flags & PF_X != 0 {
@@ -266,7 +206,6 @@ impl<H: Hal> Kernel<H> {
                 next += 1;
                 let frame = self.slot(s).obj.get();
                 let page = first + p * 4096;
-                // The part of the segment's file data that falls in this page.
                 let from = page.max(seg.vaddr);
                 let off = (from - seg.vaddr) as usize;
                 if off < seg.data.len() {
@@ -326,7 +265,6 @@ impl<H: Hal> Kernel<H> {
         }
         put(offset_of!(RootInfo, cpu_features), &spec.cpu_features);
 
-        // The thread: its CapSpace, address space and IPC buffer, then go.
         let t = self.slot(slot(SLOT_THREAD)).obj.get();
         let emb = Thread::embedded_slots(t);
         for (src, dst) in [(SLOT_CAPSPACE, emb[0]), (SLOT_ASPACE, emb[1]), (SLOT_IPCBUF, emb[3])] {
@@ -343,19 +281,13 @@ impl<H: Hal> Kernel<H> {
         r[H::IP].set(elf.entry);
         r[H::SP].set(STACK_VADDR + (1 << STACK_BITS));
         r[H::ARG[0]].set(INFO_VADDR);
-        // The identities Inspect shows are keyed from it (`ident.rs`).
         let key = crate::ident::key_from(&spec.entropy);
         self.ident_key[0].set(key[0]);
         self.ident_key[1].set(key[1]);
-        // The boot secret, in registers only (`silica_abi::root::secret`):
-        // derived from the boot's entropy under a label of its own, so the
-        // identities' key above is not to be worked out from it.
         for (i, w) in crate::ident::root_secret(&spec.entropy).into_iter().enumerate() {
             r[H::ARG[1 + i]].set(w);
         }
         r[H::FLAGS].set(H::FLAGS_INIT);
-        // The first time there is: one fair share of this processor, which
-        // the root task holds like any context it will make for others.
         let sc = self.slot(slot(SLOT_CONTEXT)).obj.get();
         let here = self.hal.cpu() as u64;
         self.sched_configure(

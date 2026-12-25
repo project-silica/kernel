@@ -1,12 +1,3 @@
-//! The kernel's in-OS test program, run as the root task.
-//!
-//! With `test=<name>` on the kernel command line it runs that test and
-//! prints `TEST <name> PASS` or `TEST <name> FAIL <reason>`; with no test it
-//! prints `BOOT OK`. Either way it leaves through the emulator's exit device
-//! (I/O port 0xF4) using the root task's port capability.
-//!
-//! `unsafe` here is the test subject itself: deliberate faults, thread entry
-//! points and shared test state (`spec/UNSAFE_MODULES.md`).
 #![no_std]
 #![no_main]
 
@@ -23,7 +14,6 @@ use silica_formats::acpi;
 const PORTS: Cap = Cap(SLOT_PORTS);
 const SPACE: Cap = Cap(SLOT_CAPSPACE);
 const ASPACE: Cap = Cap(SLOT_ASPACE);
-/// The machine's processor time (a weight above the default, a reservation).
 const TIME: Cap = Cap(SLOT_SCHED);
 const RW: Rights = Rights(3);
 
@@ -62,19 +52,16 @@ fn slot() -> u64 {
     NEXT_SLOT.fetch_add(1, SeqCst)
 }
 
-/// A new object from the test Untyped.
 fn new(ty: ObjectType, bits: u8) -> Cap {
     let s = slot();
     retype(Cap(UNTYPED.load(SeqCst)), ty, bits, SPACE, s, 1).expect("retype");
     Cap(s)
 }
 
-/// Address of a fresh region of `bytes`, with an unmapped gap before it.
 fn region(bytes: u64) -> usize {
     (NEXT_VADDR.fetch_add(bytes + 0x20_0000, SeqCst) + 0x10_0000) as usize
 }
 
-/// A new 64 KiB read-write mapping; returns (frame, address).
 fn memory() -> (Cap, usize) {
     let f = new(ObjectType::Frame, 16);
     let at = region(1 << 16);
@@ -82,10 +69,6 @@ fn memory() -> (Cap, usize) {
     (f, at)
 }
 
-/// Time on each processor for the tests' threads: one fair context of the
-/// default weight a processor, made on first use (processor 0's is the
-/// root task's own). A thread runs only once it is bound to one, on that
-/// context's processor; binding it to another's takes it there.
 static CONTEXTS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 fn time_on(cpu: usize) -> Cap {
     if cpu == 0 {
@@ -99,18 +82,15 @@ fn time_on(cpu: usize) -> Cap {
     Cap(CONTEXTS[cpu].load(SeqCst))
 }
 
-/// A thread in this address space running `entry(arg)`, reporting faults to `fault`.
 fn spawn(entry: extern "C" fn(u64) -> !, arg: u64, fault: Cap) -> (Cap, usize) {
     let t = new(ObjectType::Thread, 0);
     let (_, stack) = memory();
     thread_configure(t, SPACE, ASPACE, fault, Cap::NONE).expect("configure");
     thread_bind(t, time_on(0)).expect("bind");
-    // SAFETY: `entry` is a function of this program; the stack was just mapped.
     unsafe { thread_start(t, entry as usize, stack + (1 << 16) - 8, arg | t.0 << 32, true) }.expect("start");
     (t, stack)
 }
 
-/// What a spawned thread does when it is finished.
 fn finish(arg: u64) -> ! {
     let _ = thread_suspend(Cap(arg >> 32));
     loop {
@@ -143,7 +123,6 @@ fn t_syscall() -> T {
     if raw_syscall(9999) != 1 {
         return Err("an unknown syscall number did not return BadSyscall");
     }
-    // Often: an interrupt between the call and the look would set them right.
     if !(0..100).all(|_| arch::segments_kept()) {
         return Err("a system call returned to other segments than a program's");
     }
@@ -152,7 +131,6 @@ fn t_syscall() -> T {
     }
     let (t, _) = spawn(set_flag, 77, Cap::NONE);
     wait_for(&SHARED[0], 77)?;
-    // SAFETY: the thread has suspended itself; nothing else uses it.
     unsafe { cap_delete(t) }.map_err(|_| "cannot delete a finished thread")?;
     if thread_resume(t) != Err(Error::BadCap) {
         return Err("a deleted thread capability still works");
@@ -161,7 +139,6 @@ fn t_syscall() -> T {
 }
 
 extern "C" fn do_fault(arg: u64) -> ! {
-    // SAFETY: each arm faults on purpose; that is the test.
     unsafe {
         match arg & 0xFFFF_FFFF {
             1 => core::ptr::write_volatile(0x10 as *mut u8, 1),
@@ -179,14 +156,11 @@ extern "C" fn do_fault(arg: u64) -> ! {
     finish(arg)
 }
 
-/// Run `do_fault(what)` in a thread and return the fault message it causes.
 fn fault_of(what: u64) -> core::result::Result<Message, &'static str> {
     let ep = new(ObjectType::Endpoint, 0);
     let (t, _) = spawn(do_fault, what, ep);
     let m = recv(ep, Wait::Until(CLOCK.now() + 2_000_000_000)).map_err(|_| "no fault message arrived")?;
-    // SAFETY: the faulted thread is stopped and is not used again.
     unsafe { cap_delete(t) }.map_err(|_| "cannot delete a faulted thread")?;
-    // The kernel is still running and still schedules.
     yield_now();
     Ok(m)
 }
@@ -210,9 +184,6 @@ fn t_fault_page() -> T {
 }
 
 fn t_fault_instruction() -> T {
-    // Prime the CPU's fault address register with a known page fault first so
-    // an undefined instruction would expose a stale address if the kernel
-    // forwarded it.
     let _ = fault_of(1)?;
     let m = fault_of(2)?;
     if kind(&m) != Fault::Instruction as u64 {
@@ -246,8 +217,6 @@ fn t_fault_kernel_memory() -> T {
         if kind(&m) != Fault::Page as u64 || m.words[1] < 0xFFFF_8000_0000_0000 {
             return Err("reading kernel memory from user mode was not a page fault");
         }
-        // Bit 0 set would mean "the page is mapped but protected", which
-        // tells user code where kernel memory is; it is, for supervisor pages.
         if SHARED[1].load(SeqCst) != 0 {
             return Err("user code read kernel memory");
         }
@@ -259,10 +228,8 @@ fn t_fault_kernel_memory() -> T {
 #[allow(unconditional_recursion)]
 fn recurse(n: u64) -> u64 {
     let mut pad = [0u8; 512];
-    // SAFETY: plain volatile accesses to a local, to keep the frame.
     unsafe { core::ptr::write_volatile(pad.as_mut_ptr(), n as u8) };
     let below = recurse(n + 1);
-    // SAFETY: as above.
     below + unsafe { core::ptr::read_volatile(pad.as_ptr()) } as u64
 }
 
@@ -275,7 +242,6 @@ fn t_fault_stack() -> T {
     let ep = new(ObjectType::Endpoint, 0);
     let (t, stack) = spawn(overflow, 0, ep);
     let m = recv(ep, Wait::Until(CLOCK.now() + 2_000_000_000)).map_err(|_| "no fault message arrived")?;
-    // SAFETY: the faulted thread is stopped and is not used again.
     unsafe { cap_delete(t) }.map_err(|_| "cannot delete the thread")?;
     let addr = m.words[1] as usize;
     if kind(&m) != Fault::Page as u64 || addr >= stack || addr < stack - 0x1000 {
@@ -288,7 +254,6 @@ static DEMAND_AT: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn touch(arg: u64) -> ! {
     let p = DEMAND_AT.load(SeqCst) as *mut u64;
-    // SAFETY: the page is absent at first; the pager maps it and the access restarts.
     unsafe {
         let old = core::ptr::read_volatile(p);
         core::ptr::write_volatile(p, old + 41);
@@ -297,7 +262,6 @@ extern "C" fn touch(arg: u64) -> ! {
     finish(arg)
 }
 
-/// A userspace pager: resolve a fault by mapping a frame and resuming.
 fn t_fault_resume() -> T {
     let at = region(1 << 12);
     DEMAND_AT.store(at as u64 + 8, SeqCst);
@@ -311,8 +275,6 @@ fn t_fault_resume() -> T {
     map(ASPACE, f, at, RW).map_err(|_| "cannot map the missing page")?;
     reply(MsgInfo::new(0, 1), [FAULT_RESUME, 0, 0, 0]).map_err(|_| "cannot reply to the fault")?;
     wait_for(&SHARED[2], 42)?;
-    // The same again with the mapping carried by the reply. A mapping that
-    // cannot be made leaves the fault unanswered and reports why.
     let at = region(1 << 12);
     DEMAND_AT.store(at as u64 + 16, SeqCst);
     SHARED[2].store(0, SeqCst);
@@ -329,8 +291,6 @@ fn t_fault_resume() -> T {
     wait_for(&SHARED[2], 42)
 }
 
-/// The second page collides after the first would have required a new
-/// table. A later mapping needs all three remaining table pages.
 fn t_map_rollback() -> T {
     let space = new(ObjectType::AddressSpace, 15);
     let existing = new(ObjectType::Frame, 12);
@@ -351,26 +311,20 @@ fn t_w_xor_x() -> T {
         return Err("a writable and executable mapping was accepted");
     }
     map(ASPACE, f, at, RW).map_err(|_| "cannot map")?;
-    // SAFETY: the page was just mapped read-write; RET is a return instruction.
     unsafe { core::ptr::copy_nonoverlapping(arch::RET.as_ptr(), at as *mut u8, arch::RET.len()) };
     arch::sync_code(at, arch::RET.len());
-    // Executing it must fault (not executable) with the instruction-fetch bit.
     let ep = new(ObjectType::Endpoint, 0);
     let t = new(ObjectType::Thread, 0);
     let (_, stack) = memory();
     thread_configure(t, SPACE, ASPACE, ep, Cap::NONE).map_err(|_| "configure")?;
     thread_bind(t, time_on(0)).map_err(|_| "bind")?;
-    // SAFETY: the thread is expected to fault on its first instruction.
     unsafe { thread_start(t, at, stack + 0xFFF8, 0, true) }.map_err(|_| "start")?;
     let m = recv(ep, Wait::Until(CLOCK.now() + 2_000_000_000)).map_err(|_| "executing a data page did not fault")?;
     if kind(&m) != Fault::Page as u64 || m.words[1] != at as u64 || m.words[2] & FAULT_FETCH == 0 {
         return Err("executing a data page was not an instruction-fetch page fault");
     }
-    // Remapped read-execute, the same bytes run; and writing them faults.
-    // SAFETY: nothing else uses the page.
     unsafe { unmap(f) }.map_err(|_| "unmap")?;
     map(ASPACE, f, at, Rights(5)).map_err(|_| "cannot map read-execute")?;
-    // SAFETY: the page holds a `ret` instruction and is executable.
     unsafe { core::mem::transmute::<usize, extern "C" fn()>(at)() };
     DEMAND_AT.store(at as u64, SeqCst);
     let (_t2, _) = spawn(touch, 0, ep);
@@ -412,18 +366,15 @@ fn t_ipc() -> T {
         return Err("a send-only capability could receive");
     }
     call(ep, MsgInfo::new(99, 0), [0; 4]).map_err(|_| "cannot stop the server")?;
-    // The server is gone: a call now waits for ever, so only poll.
     if try_send(ep, MsgInfo(0), [0; 4]) != Err(Error::WouldBlock) {
         return Err("a send with no receiver did not report WouldBlock");
     }
-    // Destroying the endpoint while a caller waits fails the caller with Gone.
     let ep2 = new(ObjectType::Endpoint, 0);
     SHARED[3].store(ep2.0, SeqCst);
     SHARED[0].store(0, SeqCst);
     let _ = spawn(caller_of_doomed, 0, Cap::NONE);
     wait_for(&SHARED[0], 1)?;
     yield_now();
-    // SAFETY: the endpoint is used only by this test.
     unsafe { cap_delete(ep2) }.map_err(|_| "cannot delete the endpoint")?;
     wait_for(&SHARED[0], Error::Gone as u64 + 100)
 }
@@ -469,7 +420,6 @@ fn t_preempt() -> T {
     SHARED[1].store(0, SeqCst);
     let (a, _) = spawn(spin, 0, Cap::NONE);
     let (b, _) = spawn(spin, 1, Cap::NONE);
-    // Neither thread ever yields; only the timer lets this one run again.
     let n = new(ObjectType::Notification, 0);
     let _ = recv(n, Wait::Until(CLOCK.now() + 100_000_000));
     thread_suspend(a).map_err(|_| "suspend")?;
@@ -489,7 +439,7 @@ use arch::hold_in_vector_registers;
 
 extern "C" fn fpu_worker(arg: u64) -> ! {
     let id = arg & 0xFFFF_FFFF;
-    let slice = CLOCK_CELL[0].load(SeqCst) / 500; // 2 ms: several per time slice
+    let slice = CLOCK_CELL[0].load(SeqCst) / 500;
     let mut bad = 0u64;
     for round in 0..60u64 {
         let v = (id + 1) << 32 | round;
@@ -501,14 +451,9 @@ extern "C" fn fpu_worker(arg: u64) -> ! {
     finish(arg)
 }
 
-/// Set by `fpu_secret_holder` when it sees control state that is not its own.
 static CONTROLS_LEAKED: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn fpu_secret_holder(arg: u64) -> ! {
-    // Fill the vector registers with a recognisable value and yield, for ever.
-    // Also record whether, after a yield, its control words or thread
-    // pointer were ever anything but its own (the defaults): another
-    // thread's leaking in.
     loop {
         if arch::yield_holding_secret(0x5EC2_E75E_C2E7_u64 | arg << 48) != arch::CONTROLS_DEFAULT {
             CONTROLS_LEAKED.store(1, SeqCst);
@@ -520,8 +465,6 @@ extern "C" fn fpu_secret_holder(arg: u64) -> ! {
 }
 
 fn t_fpu() -> T {
-    // 1. Preempted threads keep their vector registers: three threads spin
-    // without a system call, so only the timer switches between them.
     SHARED[0].store(0, SeqCst);
     SHARED[1].store(0, SeqCst);
     let _ = spawn(fpu_worker, 0, Cap::NONE);
@@ -545,9 +488,6 @@ fn t_fpu() -> T {
             return Err("SSE or AVX registers changed across a preemption (or the worker did not finish)");
         }
     }
-    // 2. A system call does not keep vector registers, and what comes back
-    // is never another thread's: after yielding to a thread that fills its
-    // registers with a secret, this thread's are clear.
     SHARED[2].store(0, SeqCst);
     let _ = spawn(fpu_secret_holder, 1, Cap::NONE);
     for _ in 0..200 {
@@ -561,9 +501,6 @@ fn t_fpu() -> T {
             return Err("after a system call a thread saw another thread's x87 stack");
         }
     }
-    // 3. Floating-point control words and the thread pointer are each
-    // thread's own across a switch, both ways: this thread gets its own
-    // back, and the thread it yielded to never sees them.
     for _ in 0..20 {
         let (set, got) = arch::fp_control_across_yield();
         if got != set {
@@ -589,7 +526,6 @@ fn t_untyped() -> T {
         retype(pool, ObjectType::Frame, 16, SPACE, s, 1).map_err(|_| "retype from a revoked Untyped failed")?;
         map(ASPACE, Cap(s), at, RW).map_err(|_| "map")?;
         let p = at as *mut u64;
-        // SAFETY: 64 KiB mapped read-write at `at` just above.
         unsafe {
             for i in 0..8192 {
                 if core::ptr::read_volatile(p.add(i)) != 0 {
@@ -602,7 +538,6 @@ fn t_untyped() -> T {
             cap_revoke(pool).map_err(|_| "revoke")?;
         }
     }
-    // Exhaustion is an error for the caller, and nothing else is affected.
     if retype(pool, ObjectType::Frame, 21, SPACE, s, 1) != Err(Error::NoMemory) {
         return Err("an oversized retype did not return NoMemory");
     }
@@ -629,7 +564,6 @@ fn t_caps() -> T {
     if recv(n, Wait::Poll).map(|m| m.badge) != Ok(1) {
         return Err("the badge of a derived capability was not delivered");
     }
-    // SAFETY: only capabilities made by this test derive from `n`.
     unsafe { cap_revoke(n) }.map_err(|_| "revoke")?;
     if signal(Cap(a)) != Err(Error::BadCap) || signal(Cap(b)) != Err(Error::BadCap) {
         return Err("a revoked capability still works");
@@ -638,13 +572,10 @@ fn t_caps() -> T {
     if cap_derive(SPACE, a, Cap(UNTYPED.load(SeqCst)), Rights::ALL, 0) != Err(Error::InUse) {
         return Err("an Untyped was copied");
     }
-    // A narrowed range of interrupt lines reaches only its lines (an
-    // acknowledgement checks the range and changes nothing on an unbound line).
     cap_derive(SPACE, a, Cap(SLOT_IRQS), Rights::ALL, 4 | 5 << 32).map_err(|_| "narrow interrupt lines")?;
     if irq_ack(Cap(a), 5) != Err(Error::BadArg) || irq_ack(Cap(a), 4).is_err() {
         return Err("a narrowed interrupt-line capability did not confine its lines");
     }
-    // A narrowed port range reaches only its ports.
     if arch::HAS_PORTS {
         cap_derive(SPACE, b, PORTS, Rights::ALL, 0x3F8 | 0x400 << 32).map_err(|_| "narrow ports")?;
         if port_in(Cap(b), 0xF4, 1) != Err(Error::BadArg) || port_in(Cap(b), 0x3FD, 1).is_err() {
@@ -656,8 +587,6 @@ fn t_caps() -> T {
 
 static SERVER_BUFFER: AtomicU64 = AtomicU64::new(0);
 
-/// A thread with its own IPC buffer, mapped at the returned address (also
-/// left in `SERVER_BUFFER` for the thread to find).
 fn spawn_with_buffer(entry: extern "C" fn(u64) -> !, arg: u64) -> (Cap, usize) {
     let t = new(ObjectType::Thread, 0);
     let (_, stack) = memory();
@@ -665,7 +594,6 @@ fn spawn_with_buffer(entry: extern "C" fn(u64) -> !, arg: u64) -> (Cap, usize) {
     let at = region(1 << IPC_BUFFER_BITS);
     map(ASPACE, frame, at, RW).expect("map buffer");
     thread_configure(t, SPACE, ASPACE, Cap::NONE, frame).expect("configure");
-    // SAFETY: `entry` is a function of this program; the stack was just mapped.
     SERVER_BUFFER.store(at as u64, SeqCst);
     thread_bind(t, time_on(0)).expect("bind");
     unsafe { thread_start(t, entry as usize, stack + (1 << 16) - 8, arg | t.0 << 32, true) }.expect("start");
@@ -673,22 +601,18 @@ fn spawn_with_buffer(entry: extern "C" fn(u64) -> !, arg: u64) -> (Cap, usize) {
 }
 
 extern "C" fn cap_server(arg: u64) -> ! {
-    // SAFETY: the address of the buffer frame this thread was configured with.
     let buf = unsafe { IpcBuffer::new(SERVER_BUFFER.load(SeqCst) as usize) };
     let ep = Cap(SHARED[3].load(SeqCst));
     let slot_for_gift = SHARED[2].load(SeqCst);
     buf.accept(0, slot_for_gift);
     let Ok(m) = recv(ep, Wait::Forever) else { finish(arg) };
-    // Use what was sent: signal the notification, then say how many arrived.
     let got = m.info.caps() as u64;
     let _ = signal(Cap(slot_for_gift));
     let _ = reply(MsgInfo::new(0, 2), [got, buf.word(5), 0, 0]);
     finish(arg)
 }
 
-/// A capability lent in a message works for the receiver until the sender revokes it.
 fn t_ipc_caps() -> T {
-    // SAFETY: the root thread's buffer, mapped by the kernel.
     let buf = unsafe { IpcBuffer::new(ROOT_BUFFER.load(SeqCst) as usize) };
     let ep = new(ObjectType::Endpoint, 0);
     let n = new(ObjectType::Notification, 0);
@@ -708,12 +632,10 @@ fn t_ipc_caps() -> T {
     if recv(n, Wait::Poll).is_err() {
         return Err("the receiver could not use the capability it was lent");
     }
-    // SAFETY: only the lent capability derives from `n`.
     unsafe { cap_revoke(n) }.map_err(|_| "revoke")?;
     if signal(Cap(gift)) != Err(Error::BadCap) {
         return Err("a lent capability survived the lender's revoke");
     }
-    // Without the GRANT right on the endpoint nothing is passed.
     let plain = slot();
     cap_derive(SPACE, plain, ep, Rights(3), 0).map_err(|_| "derive")?;
     let _ = spawn_with_buffer(cap_server, 0);
@@ -725,7 +647,6 @@ fn t_ipc_caps() -> T {
 extern "C" fn parking_server(arg: u64) -> ! {
     let ep = Cap(SHARED[3].load(SeqCst));
     let (n1, n2) = (Cap(SHARED[1].load(SeqCst)), Cap(SHARED[2].load(SeqCst)));
-    // Take two calls before answering either, then answer the second first.
     let (Ok(a), Ok(b)) = (recv_parking(ep, Wait::Forever, n1), recv_parking(ep, Wait::Forever, n2)) else { finish(arg) };
     let _ = answer(n2, MsgInfo::new(0, 1), [b.words[0] + 1, 0, 0, 0]);
     let _ = answer(n1, MsgInfo::new(0, 1), [a.words[0] + 1, 0, 0, 0]);
@@ -738,7 +659,6 @@ extern "C" fn parked_client(arg: u64) -> ! {
     finish(arg)
 }
 
-/// A server holds two calls at once and answers them out of order.
 fn t_ipc_parked() -> T {
     let ep = new(ObjectType::Endpoint, 0);
     SHARED[3].store(ep.0, SeqCst);
@@ -750,15 +670,12 @@ fn t_ipc_parked() -> T {
     let r = call(ep, MsgInfo::new(0, 1), [700, 0, 0, 0]).map_err(|_| "a parked call failed")?;
     wait_for(&SHARED[0], 501).or_else(|_| wait_for(&SHARED[0], 701))?;
     let other = SHARED[0].load(SeqCst);
-    // Each caller got the answer to its own call.
     match (r.words[0], other) {
         (701, 501) | (501, 701) => Ok(()),
         _ => Err("parked calls were answered with the wrong replies"),
     }
 }
 
-/// A device interrupt reaches userspace: the serial port's "transmitter
-/// empty" interrupt (ISA line 4), delivered as a notification.
 fn t_irq() -> T {
     if !arch::HAS_PORTS {
         return t_irq_mmio();
@@ -774,20 +691,18 @@ fn t_irq() -> T {
     if recv(n, Wait::Until(CLOCK.now() + 20_000_000)) != Err(Error::Timeout) {
         return Err("an interrupt arrived before the device was asked for one");
     }
-    // OUT2 gates the UART's interrupt onto the line; then enable "transmitter empty".
     let mcr = port_in(PORTS, 0x3FC, 1).unwrap_or(0);
     port_out(PORTS, 0x3FC, 1, mcr | 0x08).map_err(|_| "port")?;
     port_out(PORTS, 0x3F9, 1, 0x02).map_err(|_| "port")?;
     let m = recv(n, Wait::Until(CLOCK.now() + 1_000_000_000));
     port_out(PORTS, 0x3F9, 1, 0).map_err(|_| "port")?;
-    let _ = port_in(PORTS, 0x3FA, 1); // reading the cause clears it in the device
+    let _ = port_in(PORTS, 0x3FA, 1);
     match m {
         Ok(m) if m.badge == 0x40 => {}
         Ok(_) => return Err("the interrupt was delivered with the wrong badge"),
         Err(_) => return Err("the serial port's interrupt never arrived as a notification"),
     }
     irq_ack(LINES, 4).map_err(|_| "ack")?;
-    // Unbound, the line is quiet again even if the device asks.
     irq_unbind(LINES, 4).map_err(|_| "unbind")?;
     port_out(PORTS, 0x3F9, 1, 0x02).map_err(|_| "port")?;
     let quiet = recv(n, Wait::Until(CLOCK.now() + 20_000_000)) == Err(Error::Timeout);
@@ -795,14 +710,6 @@ fn t_irq() -> T {
     quiet.then_some(()).ok_or("an unbound interrupt line still signalled")
 }
 
-/// An interrupt line follows the thread that waits on it: bound here on
-/// processor 0, it is moved by the kernel to processor 1 once this thread
-/// waits there, and back when it returns. The first interrupt after a move
-/// arrives where the line was and reaches the waiter through every lock;
-/// the next ones arrive where the waiter is (`inspect_irq`). Before (the
-/// 2026-11-24 audit), the line stayed where it was bound, and every
-/// interrupt of a moved driver took every processor's lock. The serial
-/// port's "transmitter empty" interrupt is the device (as in [`t_irq`]).
 #[cfg(target_arch = "x86_64")]
 fn t_irq_follow() -> T {
     need_cpus(2)?;
@@ -812,10 +719,6 @@ fn t_irq_follow() -> T {
     irq_bind(LINES, LINE, n, 0).map_err(|_| "cannot bind interrupt line 4")?;
     let mcr = port_in(PORTS, 0x3FC, 1).unwrap_or(0);
     port_out(PORTS, 0x3FC, 1, mcr | 0x08).map_err(|_| "port")?;
-    // One interrupt: "transmitter empty" enabled, waited for, disabled and
-    // cleared. The UART asks at once, possibly before this thread waits:
-    // a short wait first makes it the notification's waiter on the
-    // processor it is on, as a driver is by the time its device interrupts.
     let once = || -> T {
         let _ = recv(n, Wait::Until(CLOCK.now() + 1_000_000));
         port_out(PORTS, 0x3F9, 1, 0x02).map_err(|_| "port")?;
@@ -838,7 +741,6 @@ fn t_irq_follow() -> T {
         if info()?.from_afar != 0 {
             return Err("an interrupt for a waiter on its own processor took every lock");
         }
-        // Moved: the line follows after one interrupt from afar.
         on(1)?;
         once()?;
         let i = info()?;
@@ -854,7 +756,6 @@ fn t_irq_follow() -> T {
             println!("irq_follow: on processor 1: {i:?}");
             return Err("interrupts kept arriving away from their waiter after the line followed it");
         }
-        // And back.
         on(0)?;
         once()?;
         once()?;
@@ -868,13 +769,8 @@ fn t_irq_follow() -> T {
     result
 }
 
-/// [`t_irq`] where devices are in memory space: a PL011 UART the firmware
-/// describes (ACPI DSDT, `ARMH0011`) other than the kernel's console (SPCR),
-/// found, mapped and driven from here, its "transmit" interrupt bound to a
-/// notification.
 fn t_irq_mmio() -> T {
     const LINES: Cap = Cap(SLOT_IRQS);
-    // SAFETY: INFO holds the kernel's start-up record.
     let rsdp = unsafe { (*(INFO.load(SeqCst) as *const RootInfo)).rsdp };
     let mut read = |a: u64, b: &mut [u8]| read_phys(a, b);
     let (spcr, _) = acpi::find_table(&mut read, rsdp, b"SPCR").ok_or("the firmware has no SPCR table")?;
@@ -884,8 +780,8 @@ fn t_irq_mmio() -> T {
     }
     let console = u64::from_le_bytes(w);
     let (dsdt, len) = acpi::dsdt(&mut read, rsdp).ok_or("the firmware has no DSDT")?;
-    // SAFETY: only this test uses the buffer, from one thread.
-    let buf = unsafe { &mut *(&raw mut DSDT) };
+    let dsdt_buffer = &raw mut DSDT;
+    let buf = unsafe { &mut *dsdt_buffer };
     let aml = buf.get_mut(..len as usize).ok_or("the DSDT is larger than 128 KiB")?;
     if !read_phys(dsdt, aml) {
         return Err("cannot read the DSDT");
@@ -897,7 +793,6 @@ fn t_irq_mmio() -> T {
     println!("irq: a PL011 at {:#x} (the console is at {console:#x}) on interrupt line {line}", dev.mem.0);
     let uart = phys_window(dev.mem.0).ok_or("the second UART's registers are not in memory handed to the root task")?;
     let reg = |off: u64| (uart + off) as *mut u32;
-    // SAFETY: the UART's registers, mapped as device memory just above.
     let (get, set) = (|off| unsafe { core::ptr::read_volatile(reg(off)) }, |off, v| unsafe { core::ptr::write_volatile(reg(off), v) });
     const DR: u64 = 0x00;
     const LCR_H: u64 = 0x2C;
@@ -908,8 +803,8 @@ fn t_irq_mmio() -> T {
     const TX: u32 = 1 << 5;
     set(IMSC, 0);
     set(ICR, 0x7FF);
-    set(LCR_H, 0x60); // 8 bits, no FIFO: a written byte leaves at once
-    set(CR, 0x101); // enabled, transmitting
+    set(LCR_H, 0x60);
+    set(CR, 0x101);
 
     let n = new(ObjectType::Notification, 0);
     let badged = slot();
@@ -933,7 +828,6 @@ fn t_irq_mmio() -> T {
         return Err("the notification came, but the UART does not say it raised its transmit interrupt");
     }
     irq_ack(LINES, line).map_err(|_| "ack")?;
-    // Unbound, the line is quiet again even if the device asks.
     irq_unbind(LINES, line).map_err(|_| "unbind")?;
     set(IMSC, TX);
     set(DR, b'.' as u32);
@@ -948,8 +842,6 @@ extern "C" fn wait_for_ever(arg: u64) -> ! {
     finish(arg)
 }
 
-/// The owner's view: every capability of a CapSpace and the state of every
-/// thread, read through `Inspect` and printed as a debug console would.
 fn t_inspect() -> T {
     let ep = new(ObjectType::Endpoint, 0);
     SHARED[3].store(ep.0, SeqCst);
@@ -964,7 +856,6 @@ fn t_inspect() -> T {
     if waiter.state != THREAD_RECEIVING || waiter.waits_on != ep_info.object {
         return Err("a thread waiting on an endpoint is not reported as receiving on it");
     }
-    // The same thread seen through the CapSpace that holds it.
     let through = inspect_thread_in(SPACE, t.0).map_err(|_| "cannot inspect a thread through its CapSpace")?;
     if (through.state, through.cpu, through.waits_on) != (waiter.state, waiter.cpu, waiter.waits_on) {
         return Err("a thread seen through its CapSpace differs from the same thread seen directly");
@@ -978,7 +869,6 @@ fn t_inspect() -> T {
     if libsys::raw(Syscall::Inspect, [SPACE.0, t.0, 2, 0, 0, 0]).map(|_| ()) != Err(Error::BadArg) {
         return Err("an unknown inspection was accepted");
     }
-    // Walk the whole CapSpace, as the console's `caps` command would.
     let slots = 4096;
     let (mut caps, mut threads) = (0u64, 0u64);
     let mut by_type = [0u64; 11];
@@ -1005,21 +895,12 @@ fn t_inspect() -> T {
     Ok(())
 }
 
-// ---- more than one processor ---------------------------------------------
-
 static CPUS: AtomicU64 = AtomicU64::new(1);
-/// The boot secret as four words (the start registers), and
-/// `RootInfo::entropy_sources`.
 static ENTROPY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-/// The root task's start-up record, for tests that read the firmware's tables.
 static INFO: AtomicU64 = AtomicU64::new(0);
-/// Where each device or firmware Untyped is mapped (address + 1; 0: not yet).
 static WINDOWS: [AtomicU64; MAX_UNTYPED] = [const { AtomicU64::new(0) }; MAX_UNTYPED];
 
-/// The virtual address of physical address `phys` in device or firmware
-/// memory: the whole Untyped holding it becomes one Frame, mapped once.
 fn phys_window(phys: u64) -> Option<u64> {
-    // SAFETY: INFO holds the kernel's start-up record, read-only for ever.
     let info = unsafe { &*(INFO.load(SeqCst) as *const RootInfo) };
     let i = (0..info.untyped_count as usize).find(|&i| {
         let d = info.untyped[i];
@@ -1039,27 +920,21 @@ fn phys_window(phys: u64) -> Option<u64> {
     Some(at - 1 + (phys - d.base))
 }
 
-/// Read physical memory through [`phys_window`], a byte at a time (it may
-/// be mapped as device memory, where wider accesses must be aligned).
 fn read_phys(at: u64, buf: &mut [u8]) -> bool {
     for (i, b) in buf.iter_mut().enumerate() {
         let Some(v) = phys_window(at + i as u64) else { return false };
-        // SAFETY: phys_window mapped this byte readable.
         *b = unsafe { core::ptr::read_volatile(v as *const u8) };
     }
     true
 }
 
-/// A copy of the DSDT, for [`t_irq`] on machines without I/O ports.
 static mut DSDT: [u8; 1 << 17] = [0; 1 << 17];
 static ROOT_BUFFER: AtomicU64 = AtomicU64::new(0);
 
-/// Like `spawn`, on processor `cpu`.
 fn spawn_on(cpu: usize, entry: extern "C" fn(u64) -> !, arg: u64, fault: Cap) -> (Cap, usize) {
     let t = new(ObjectType::Thread, 0);
     let (_, stack) = memory();
     thread_configure(t, SPACE, ASPACE, fault, Cap::NONE).expect("configure");
-    // SAFETY: `entry` is a function of this program; the stack was just mapped.
     unsafe { thread_start(t, entry as usize, stack + (1 << 16) - 8, arg | t.0 << 32, false) }.expect("start");
     thread_bind(t, time_on(cpu)).expect("time on its processor");
     thread_resume(t).expect("resume");
@@ -1070,13 +945,6 @@ fn need_cpus(n: u64) -> T {
     if CPUS.load(SeqCst) < n { Err("this test needs more processors than the machine has") } else { Ok(()) }
 }
 
-/// Whether a long test is still getting somewhere. A hang is no progress,
-/// on a fast machine or a slow one (emulated aarch64 on a hosted runner is
-/// 3 to 30 times slower than on the reference host, 2026-11-24), so a test
-/// that can count its progress judges that rather than a total time. It
-/// says how far it got every ten seconds: the harness ends a guest that
-/// says nothing for a minute (`tools/qemu.sh --quiet`), which finds a hung
-/// kernel as soon on a slow machine as on a fast one.
 struct Progress {
     what: &'static str,
     last: u64,
@@ -1085,9 +953,7 @@ struct Progress {
 }
 
 impl Progress {
-    /// Longest without progress before the test fails.
     const STALL_NS: u64 = 30_000_000_000;
-    /// How often it says how far it got.
     const SAY_NS: u64 = 10_000_000_000;
 
     fn new(what: &'static str) -> Progress {
@@ -1095,8 +961,6 @@ impl Progress {
         Progress { what, last: 0, changed: now, said: now }
     }
 
-    /// `done` is how far the test has got: an error once it has not moved
-    /// for [`Self::STALL_NS`].
     fn check(&mut self, done: u64) -> T {
         let now = CLOCK.now();
         if done != self.last {
@@ -1132,7 +996,6 @@ extern "C" fn count_for_ever(arg: u64) -> ! {
     }
 }
 
-/// Every processor runs threads, and they run at the same time.
 fn t_smp_run() -> T {
     need_cpus(2)?;
     let n = CPUS.load(SeqCst).min(64) as usize;
@@ -1140,8 +1003,6 @@ fn t_smp_run() -> T {
     for (cpu, t) in threads.iter_mut().enumerate().take(n).skip(1) {
         *t = spawn_on(cpu, count_for_ever, cpu as u64, Cap::NONE).0;
     }
-    // This thread never yields its processor: the others advance only if
-    // their own processors run them.
     let end = CLOCK.now() + 300_000_000;
     while CLOCK.now() < end {
         if (1..n).all(|c| RAN[c].load(SeqCst) > 1000) {
@@ -1149,8 +1010,8 @@ fn t_smp_run() -> T {
         }
         core::hint::spin_loop();
     }
-    for c in 1..n {
-        if RAN[c].load(SeqCst) <= 1000 {
+    for ran in &RAN[1..n] {
+        if ran.load(SeqCst) <= 1000 {
             return Err("a thread placed on another processor did not run while this one was busy");
         }
     }
@@ -1167,7 +1028,6 @@ fn t_smp_run() -> T {
     Ok(())
 }
 
-/// Calls to a server on another processor, then on the same one.
 fn t_smp_ipc() -> T {
     need_cpus(2)?;
     let ep = new(ObjectType::Endpoint, 0);
@@ -1188,8 +1048,6 @@ static VICTIM: AtomicU64 = AtomicU64::new(0);
 extern "C" fn read_for_ever(arg: u64) -> ! {
     let p = VICTIM.load(SeqCst) as *const u64;
     loop {
-        // SAFETY: the page is mapped at first; when it is unmapped under
-        // this thread, the fault is the test.
         let v = unsafe { core::ptr::read_volatile(p) };
         SHARED[0].store(v, SeqCst);
         let _ = arg;
@@ -1198,9 +1056,6 @@ extern "C" fn read_for_ever(arg: u64) -> ! {
 
 extern "C" fn check_tp_across_shootdown(arg: u64) -> ! {
     let want = arg as usize;
-    // SAFETY: `want` is a valid canonical user address (this thread's stack local);
-    // the thread has not switched out yet, so its saved FS_BASE in the kernel frame
-    // is still 0 until the first real switch.
     unsafe { libsys::block::set(want) };
     SHARED[0].store(1, SeqCst);
     while SHARED[1].load(SeqCst) == 0 {
@@ -1219,14 +1074,8 @@ extern "C" fn check_tp_across_shootdown(arg: u64) -> ! {
     }
 }
 
-/// Unmapping a page takes it away from a thread using it on another processor at once,
-/// and a full TLB shootdown (`> 16` pages -> `tlb_reset` + `forget_root`) preserves the
-/// running thread's user-set thread pointer (`FS_BASE` / `TPIDR_EL0`).
 fn t_smp_shootdown() -> T {
     need_cpus(2)?;
-    // Part 1: verify a >16-page unmap (`tlb_reset` + `forget_root`, where the other
-    // processor re-enters `switch_thread` with `from == to`) does not clobber a
-    // thread's live thread pointer (`FS_BASE` on amd64).
     let big = new(ObjectType::Frame, 17);
     let big_at = region(1 << 17);
     map(ASPACE, big, big_at, RW).map_err(|_| "map big")?;
@@ -1238,30 +1087,24 @@ fn t_smp_shootdown() -> T {
     let ep_tp = new(ObjectType::Endpoint, 0);
     let (t_tp, _) = spawn_on(1, check_tp_across_shootdown, want_tp as u64, ep_tp);
     wait_for(&SHARED[0], 1)?;
-    // SAFETY: `big` is mapped solely to trigger a >16-page shootdown on CPU 1.
     unsafe { unmap(big) }.map_err(|_| "unmap big")?;
     let until = CLOCK.now() + 20_000_000;
     while CLOCK.now() < until && SHARED[0].load(SeqCst) == 1 {}
     let state = SHARED[0].load(SeqCst);
     SHARED[1].store(1, SeqCst);
-    // SAFETY: `t_tp` is finished with the test.
     unsafe { cap_delete(t_tp) }.map_err(|_| "delete t_tp")?;
     if state == 2 {
         return Err("full TLB shootdown clobbered thread pointer (FS_BASE)");
     }
 
     let (frame, at) = memory();
-    // SAFETY: just mapped read-write.
     unsafe { core::ptr::write_volatile(at as *mut u64, 0xC0FFEE) };
     VICTIM.store(at as u64, SeqCst);
     SHARED[0].store(0, SeqCst);
     let ep = new(ObjectType::Endpoint, 0);
     let (t, _) = spawn_on(1, read_for_ever, 0, ep);
     wait_for(&SHARED[0], 0xC0FFEE)?;
-    // SAFETY: only the reader thread uses the page, and losing it is the test.
     unsafe { unmap(frame) }.map_err(|_| "unmap")?;
-    // From here on the other processor must not read the page again: the
-    // unmap returned only after it dropped its cached translation.
     SHARED[0].store(1, SeqCst);
     let m =
         recv(ep, Wait::Until(CLOCK.now() + 1_000_000_000)).map_err(|_| "the reader on another processor never faulted after the unmap")?;
@@ -1271,23 +1114,14 @@ fn t_smp_shootdown() -> T {
     if SHARED[0].load(SeqCst) != 1 {
         return Err("another processor read a page after unmap returned");
     }
-    // SAFETY: the faulted reader is stopped and not used again.
     unsafe { cap_delete(t) }.map_err(|_| "delete")?;
     Ok(())
 }
 
 static ROUNDS: AtomicU64 = AtomicU64::new(0);
-/// Round trips done so far by the stress clients, in steps of 1024: the
-/// test's progress (ROUNDS is each client's count, added once it is done).
 static UNDERWAY: AtomicU64 = AtomicU64::new(0);
 static LOST: AtomicU64 = AtomicU64::new(0);
 static RETRIES: AtomicU64 = AtomicU64::new(0);
-/// Whether the clients may stop once they have made their round trips:
-/// not while the revoker still has revokes to make. The test asks for a
-/// number of revokes during the run, and how many fit beside a fixed
-/// number of round trips was up to how the host scheduled the processors
-/// (a busy host starved the revoker's and the test failed with nothing
-/// wrong: `tools/test.sh --full`, twice on 2026-12-04).
 static ENOUGH: AtomicU64 = AtomicU64::new(1);
 
 extern "C" fn stress_client(arg: u64) -> ! {
@@ -1295,7 +1129,6 @@ extern "C" fn stress_client(arg: u64) -> ! {
     let want = arg & 0xFFFF_FFFF;
     let (mut done, mut told) = (0u64, 0u64);
     while done < want || ENOUGH.load(SeqCst) == 0 {
-        // Round trips done, told every 1024 (a retry is not one).
         if done % 1024 == 0 && done > 0 && done != told {
             UNDERWAY.fetch_add(1024, SeqCst);
             told = done;
@@ -1306,8 +1139,6 @@ extern "C" fn stress_client(arg: u64) -> ! {
                 LOST.fetch_add(1, SeqCst);
                 done += 1;
             }
-            // The endpoint capability is being revoked and granted again
-            // under us: the documented errors, then try again.
             Err(Error::BadCap) | Err(Error::Gone) => {
                 RETRIES.fetch_add(1, SeqCst);
                 yield_now()
@@ -1344,10 +1175,6 @@ extern "C" fn stress_server(arg: u64) -> ! {
     }
 }
 
-/// A million round trips between two threads on one processor while other
-/// processors are busy, with nothing lost; then the same while a thread on
-/// a third processor keeps revoking the clients' endpoint capability and
-/// granting it again.
 fn smp_stress(rounds: u64, revoke: bool) -> T {
     need_cpus(4)?;
     let master = new(ObjectType::Endpoint, 0);
@@ -1359,8 +1186,6 @@ fn smp_stress(rounds: u64, revoke: bool) -> T {
     LOST.store(0, SeqCst);
     RETRIES.store(0, SeqCst);
     ENOUGH.store(u64::from(!revoke), SeqCst);
-    // Server and client share processor 1 (the fast, local path); a second
-    // client calls from processor 2 (the cross-processor path).
     let threads = [
         ("server", spawn_on(1, stress_server, master.0, Cap::NONE).0),
         ("client on processor 1", spawn_on(1, stress_client, rounds, Cap::NONE).0),
@@ -1373,7 +1198,6 @@ fn smp_stress(rounds: u64, revoke: bool) -> T {
     while ROUNDS.load(SeqCst) < total {
         if let Err(e) = progress.check(UNDERWAY.load(SeqCst)) {
             println!("smp_stress: {} of {total} round trips, {revokes} revokes, {} retries", ROUNDS.load(SeqCst), RETRIES.load(SeqCst));
-            // Where each thread is: the first question about a stall.
             for (who, t) in threads {
                 match inspect_thread(t) {
                     Ok(i) => println!(
@@ -1386,19 +1210,12 @@ fn smp_stress(rounds: u64, revoke: bool) -> T {
             return Err(e);
         }
         if revoke {
-            // SAFETY: only the stress clients use the lent capability.
             unsafe { cap_delete(Cap(lent)) }.map_err(|_| "revoke")?;
             cap_derive(SPACE, lent, master, Rights::ALL, 0).map_err(|_| "grant again")?;
             revokes += 1;
             if revokes >= 1000 {
                 ENOUGH.store(1, SeqCst);
             }
-            // A revoke fails the calls in flight through the capability
-            // (spec/SPEC.md section 3, IPC). Revoking again before
-            // any call could finish would starve the clients by design, so
-            // the capability stays granted for 20 microseconds: longer than
-            // a cross-processor round trip, short enough that thousands of
-            // calls are cut off mid-flight.
             let until = CLOCK.now() + 20_000;
             while CLOCK.now() < until {
                 core::hint::spin_loop();
@@ -1430,15 +1247,11 @@ fn t_smp_revoke() -> T {
     smp_stress(1_000_000, true)
 }
 
-/// Blocks [`clear_thread`] has had the kernel clear; `u64::MAX`: it failed.
 static CLEARED: AtomicU64 = AtomicU64::new(0);
 
-/// A thread that has a large frame made again and again, and with it the
-/// kernel clear it. `arg`: the frame's slot; its Untyped is in the one before.
 extern "C" fn clear_thread(arg: u64) -> ! {
     let (ut, frame) = (Cap((arg & 0xFFFF_FFFF) - 1), arg & 0xFFFF_FFFF);
     loop {
-        // SAFETY: a frame mapped nowhere, the one thing made from its Untyped.
         if retype(ut, ObjectType::Frame, CLEAR_BITS, SPACE, frame, 1).is_err() || unsafe { cap_revoke(ut) }.is_err() {
             CLEARED.store(u64::MAX, SeqCst);
             finish(arg);
@@ -1449,16 +1262,10 @@ extern "C" fn clear_thread(arg: u64) -> ! {
 
 const CLEAR_BITS: u8 = 25;
 
-/// A processor that clears a large block for a program stops at every
-/// 256 KiB for whoever waits for its lock, and that one must have it then.
-/// The program made its call again and took the lock back first, each time
-/// until the whole block was clear: a call on another processor that takes
-/// every lock waited 50 ms (the parallel compiler run, 2026-12-23).
 fn t_smp_clear() -> T {
     need_cpus(2)?;
     let _ut = new(ObjectType::Untyped, CLEAR_BITS);
     let (cleared, moved) = (slot(), [slot(), slot()]);
-    // (Moving a scheduling context's capability takes every lock.)
     let sc = new(ObjectType::SchedContext, 0);
     cap_derive(SPACE, moved[0], sc, Rights::ALL, 0).map_err(|_| "copy")?;
     CLEARED.store(0, SeqCst);
@@ -1467,10 +1274,8 @@ fn t_smp_clear() -> T {
     let (mut calls, mut late) = (0u64, 0u64);
     let from = CLEARED.load(SeqCst);
     let mut before = from;
-    // Few enough that the time they take is within what the context has in
-    // hand (`GLOBAL_BURST_NS`).
     while calls < 64 && CLEARED.load(SeqCst) != u64::MAX {
-        let (s, d) = (moved[(calls % 2) as usize], moved[(calls % 2 ^ 1) as usize]);
+        let (s, d) = (moved[(calls % 2) as usize], moved[((calls % 2) ^ 1) as usize]);
         cap_move(SPACE, d, Cap(s)).map_err(|_| "move")?;
         calls += 1;
         let now = CLEARED.load(SeqCst);
@@ -1478,7 +1283,6 @@ fn t_smp_clear() -> T {
         before = now;
     }
     let blocks = CLEARED.load(SeqCst);
-    // SAFETY: the test's own thread, which holds nothing.
     let _ = unsafe { cap_delete(t) };
     if blocks == u64::MAX {
         return Err("the clearing thread's calls failed");
@@ -1488,9 +1292,6 @@ fn t_smp_clear() -> T {
         blocks - from,
         1 << (CLEAR_BITS - 20)
     );
-    // A block is 128 stops and a call waits for one of them, or two: few see
-    // the end of a block. How many blocks one of them sees is no measure: a
-    // host that runs something else in this processor's place adds to it.
     if late > 8 { Err("a call waited until a whole block was clear") } else { Ok(()) }
 }
 
@@ -1519,8 +1320,6 @@ extern "C" fn impatient_receiver(arg: u64) -> ! {
 
 extern "C" fn hasty_sender(arg: u64) -> ! {
     let ep = Cap(SHARED[3].load(SeqCst));
-    // The senders pause on one notification they share, so its queue too
-    // holds waiters of several processors, each with a deadline.
     let pause = Cap(arg & 0xFFFF_FFFF);
     for i in 0..100_000u64 {
         if i % 32 == 0 {
@@ -1536,12 +1335,6 @@ extern "C" fn hasty_sender(arg: u64) -> ! {
     finish(arg)
 }
 
-/// Threads on four processors receive on one endpoint, each with a deadline
-/// a few microseconds away, while threads on three processors send to it
-/// without waiting. The queue of receivers is linked through threads of
-/// every processor and belongs to whichever waited last, so each timeout
-/// and each send unlinks a waiter that may be another processor's. Every
-/// message sent is received exactly once and nothing else happens.
 fn t_smp_timeouts() -> T {
     need_cpus(4)?;
     let ep = new(ObjectType::Endpoint, 0);
@@ -1556,7 +1349,6 @@ fn t_smp_timeouts() -> T {
     for cpu in 1..4 {
         let _ = spawn_on(cpu, hasty_sender, pause.0, Cap::NONE);
     }
-    // Progress is anything done: a message sent or received, a timeout.
     let mut progress = Progress::new("smp_timeouts: sends, receives and timeouts");
     let mut wait = |finished: u64| {
         while TIMEOUT_STATS[FINISHED].load(SeqCst) < finished {
@@ -1594,13 +1386,6 @@ impl LazyClock {
     }
 }
 
-// ---- benchmarks -----------------------------------------------------------
-//
-// `bench` on the command line runs these instead of a test and prints
-// `BENCH <metric> <value> <unit>` lines, the same metrics with the same
-// payloads and statistics as the Linux baseline program
-// (os/bench/linux/init.c).
-
 const SAMPLES: usize = 20_000;
 const WARMUP: usize = 2_000;
 static mut SAMPLE: [u64; SAMPLES] = [0; SAMPLES];
@@ -1608,8 +1393,8 @@ static mut SAMPLE: [u64; SAMPLES] = [0; SAMPLES];
 use arch::counter as rdtsc;
 
 fn samples() -> &'static mut [u64; SAMPLES] {
-    // SAFETY: only the benchmark's main thread uses the sample buffer.
-    unsafe { &mut *(&raw mut SAMPLE) }
+    let sample = &raw mut SAMPLE;
+    unsafe { &mut *sample }
 }
 
 fn report(name: &str, n: usize, div: u64) {
@@ -1633,26 +1418,18 @@ unsafe extern "C" {
 }
 
 fn stub(start: *const u8, end: *const u8) -> &'static [u8] {
-    // SAFETY: both symbols are labels around one stub in this program's text.
     unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
 }
 
-/// A thread in its own address space running `code` (position-independent
-/// machine code that needs no stack and no data).
 fn foreign_thread(code: &[u8], arg: u64) -> Cap {
     foreign_thread_on(0, code, arg)
 }
 
-/// The page `foreign_thread_on` writes code through (0: not chosen yet).
 static STAGING: AtomicU64 = AtomicU64::new(0);
 
-/// Like `foreign_thread`, on processor `cpu`.
 fn foreign_thread_on(cpu: usize, code: &[u8], arg: u64) -> Cap {
     let aspace = new(ObjectType::AddressSpace, 16);
     let frame = new(ObjectType::Frame, 12);
-    // One page of this address space is where code is written every time,
-    // so making threads again and again (a benchmark repeated for a
-    // profile) uses no more page tables.
     let at = match STAGING.load(SeqCst) {
         0 => {
             let at = region(1 << 12) as u64;
@@ -1662,7 +1439,6 @@ fn foreign_thread_on(cpu: usize, code: &[u8], arg: u64) -> Cap {
         at => at as usize,
     };
     map(ASPACE, frame, at, RW).expect("map code for writing");
-    // SAFETY: one page mapped read-write at `at`; `code` fits in it.
     unsafe {
         core::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
         arch::sync_code(at, code.len());
@@ -1671,7 +1447,6 @@ fn foreign_thread_on(cpu: usize, code: &[u8], arg: u64) -> Cap {
     map(aspace, frame, 0x10_0000, Rights(5)).expect("map code in the new address space");
     let t = new(ObjectType::Thread, 0);
     thread_configure(t, SPACE, aspace, Cap::NONE, Cap::NONE).expect("configure");
-    // SAFETY: the code was written for exactly this: it runs at any address without a stack.
     unsafe { thread_start(t, 0x10_0000, 0, arg, false) }.expect("start");
     thread_bind(t, time_on(cpu)).expect("time on its processor");
     thread_resume(t).expect("resume");
@@ -1690,8 +1465,6 @@ fn bench_null_syscall() {
     report("null_syscall", SAMPLES, 1);
 }
 
-/// A call and its reply between two address spaces on one processor, four
-/// message words (32 bytes) each way.
 fn bench_ipc() {
     let ep = new(ObjectType::Endpoint, 0);
     let server = foreign_thread(stub(&raw const stub_echo, &raw const stub_echo_end), ep.0);
@@ -1707,17 +1480,10 @@ fn bench_ipc() {
             samples()[i - WARMUP] = t;
         }
     }
-    // SAFETY: the server thread is used by nothing else.
     let _ = unsafe { cap_delete(server) };
     report("ipc_roundtrip", SAMPLES, 1);
 }
 
-/// A hand-off and its answer between two address spaces on one processor,
-/// as a device's driver and its client make them, each in one entry
-/// (SignalRecv): the client signals the driver's notification and waits
-/// on its own for the completion; the driver, in its loop, signals the
-/// client's and receives on its endpoint while listening on its own
-/// notification (`serve_events`). One sample is the round trip.
 fn bench_notify() {
     let (mine, theirs, ep) = (new(ObjectType::Notification, 0), new(ObjectType::Notification, 0), new(ObjectType::Endpoint, 0));
     if [mine.0, theirs.0, ep.0].iter().any(|&s| s >= 1 << 20) {
@@ -1737,16 +1503,15 @@ fn bench_notify() {
             samples()[i - WARMUP] = t;
         }
     }
-    // SAFETY: the other thread, the notifications and the endpoint are used by nothing else.
-    let _ = unsafe { cap_delete(other) };
-    let _ = unsafe { cap_delete(mine) };
-    let _ = unsafe { cap_delete(theirs) };
-    let _ = unsafe { cap_delete(ep) };
+    let _ = unsafe {
+        let _ = cap_delete(other);
+        let _ = cap_delete(mine);
+        let _ = cap_delete(theirs);
+        cap_delete(ep)
+    };
     report("notify_roundtrip", SAMPLES, 1);
 }
 
-/// Two threads in different address spaces yielding to each other, each
-/// with live AVX state: one sample is two switches.
 fn bench_ctx_switch() {
     let other = foreign_thread(stub(&raw const stub_yield, &raw const stub_yield_end), 7);
     for i in 0..SAMPLES + WARMUP {
@@ -1755,7 +1520,6 @@ fn bench_ctx_switch() {
             samples()[i - WARMUP] = t;
         }
     }
-    // SAFETY: the other thread is used by nothing else.
     let _ = unsafe { cap_delete(other) };
     report("ctx_switch", SAMPLES, 2);
 }
@@ -1765,25 +1529,16 @@ const FAULT_PAGES: usize = 2048;
 
 extern "C" fn toucher(arg: u64) -> ! {
     let base = FAULT_BASE.load(SeqCst) as *mut u8;
-    for i in 0..FAULT_PAGES {
+    for (i, sample) in samples()[..FAULT_PAGES].iter_mut().enumerate() {
         let t = rdtsc();
-        // SAFETY: the page is absent; the pager maps it and the write restarts.
         unsafe { core::ptr::write_volatile(base.add(i * 4096), 1) };
-        // SAFETY: the main thread reads the samples only after this thread signals.
-        unsafe { (*(&raw mut SAMPLE))[i] = rdtsc() - t };
+        *sample = rdtsc() - t;
     }
     SHARED[0].store(99, SeqCst);
     finish(arg)
 }
 
-/// First touch of a page, resolved by a pager thread in userspace.
 fn bench_page_fault() {
-    // One set of frames and one range of addresses, made by the first run
-    // and unmapped again at the end of each, so the benchmark can run any
-    // number of times in a boot (bench=fault:<times>) at the same cost each
-    // time: retyped anew per run, the frames' memory stayed with them (a
-    // deleted capability gives no memory back to the Untyped), and the
-    // tenth run of a boot failed for want of it.
     let first = match FAULT_SLOTS.load(SeqCst) {
         0 => {
             let f = NEXT_SLOT.fetch_add(FAULT_PAGES as u64, SeqCst);
@@ -1810,24 +1565,16 @@ fn bench_page_fault() {
     let _ = wait_for(&SHARED[0], 99);
     report("page_fault", FAULT_PAGES, 1);
     for i in 0..FAULT_PAGES as u64 {
-        // SAFETY: the frames were mapped only at the benchmark's range,
-        // which nothing touches any more (the toucher has finished).
         unsafe { unmap(Cap(first + i)) }.expect("unmap a faulted page");
     }
 }
 
-/// The slots `bench_page_fault` makes its frames in (0: not chosen yet).
 static FAULT_SLOTS: AtomicU64 = AtomicU64::new(0);
 
-/// Unmapping a page in an address space another processor is running in:
-/// what the caller waits until that processor has forgotten it. (Few
-/// enough at once that the share of time a context may spend stopping
-/// others, `GLOBAL_BURST_NS`, does not hold them back.)
 fn bench_unmap_shared() {
     const N: usize = 500;
     let (_, quiet) = memory();
     VICTIM.store(quiet as u64, SeqCst);
-    // SAFETY: just mapped read-write.
     unsafe { core::ptr::write_volatile(quiet as *mut u64, 1) };
     SHARED[0].store(0, SeqCst);
     let (reader, _) = spawn_on(1, read_for_ever, 0, Cap::NONE);
@@ -1836,19 +1583,15 @@ fn bench_unmap_shared() {
     for i in 0..N {
         map(ASPACE, frame, at, RW).expect("map");
         let t = rdtsc();
-        // SAFETY: nothing uses the page.
         unsafe { unmap(frame) }.expect("unmap");
         samples()[i] = rdtsc() - t;
     }
-    // SAFETY: the reader is this benchmark's own, and done with.
     unsafe { cap_delete(reader) }.expect("delete the reader");
     report("unmap_shared", N, 1);
 }
 
 fn bench_timer() {
     let n = new(ObjectType::Notification, 0);
-    // As many as every other micro-benchmark takes (spec/SPEC.md section 6.3),
-    // so the 99th percentile rests on a hundred samples, not five.
     let count = 10_000;
     for i in 0..count {
         let at = CLOCK.now() + 1_000_000;
@@ -1861,16 +1604,8 @@ fn bench_timer() {
     println!("BENCH timer_overshoot_p99 {} ns", s[count - count / 100 - 1]);
 }
 
-/// Wake-up latencies of the scheduling benchmark, in 100 ns steps up to
-/// 2 ms (the last bucket holds everything later; the maximum is kept apart).
 static LATENCY: [AtomicU64; 20_001] = [const { AtomicU64::new(0) }; 20_001];
 
-/// Scheduling latency under load (spec/SPEC.md section 6.3): every
-/// processor busy with a thread of its own address space that computes and
-/// never waits, and on processor 0, beside its load, a thread that sleeps
-/// 1 ms at a time for `seconds` seconds, timing how late it runs again.
-/// Both at the same (fair) priority, as the Linux baseline's are. Prints
-/// the 99.9th percentile and the maximum.
 fn bench_sched(seconds: u64) {
     let cpus = CPUS.load(SeqCst).min(64) as usize;
     let mut hogs = [Cap(0); 64];
@@ -1891,7 +1626,6 @@ fn bench_sched(seconds: u64) {
         count += 1;
     }
     for &h in &hogs[..cpus] {
-        // SAFETY: the load threads are used by nothing else.
         let _ = unsafe { cap_delete(h) };
     }
     let mut seen = 0;
@@ -1923,9 +1657,6 @@ extern "C" fn pair_client(arg: u64) -> ! {
     finish(arg)
 }
 
-/// Round trips per second of `pairs` independent client and server pairs,
-/// each server in its own address space. Each pair has a processor to
-/// itself, or with `cross` two: the client on one, the server on the next.
 fn bench_pairs(pairs: usize, cross: bool) -> u64 {
     GO.store(0, SeqCst);
     let mut threads = [Cap::NONE; 16];
@@ -1936,7 +1667,6 @@ fn bench_pairs(pairs: usize, cross: bool) -> u64 {
         threads[2 * p] = foreign_thread_on(server_cpu, stub(&raw const stub_echo, &raw const stub_echo_end), ep.0);
         threads[2 * p + 1] = spawn_on(client_cpu, pair_client, p as u64 | ep.0 << 8, Cap::NONE).0;
     }
-    // Processor 0 hosts a pair too, so this thread sleeps while they run.
     sleep_ms(20);
     let start = CLOCK.now();
     GO.store(1, SeqCst);
@@ -1944,27 +1674,23 @@ fn bench_pairs(pairs: usize, cross: bool) -> u64 {
     GO.store(2, SeqCst);
     let took = CLOCK.now() - start;
     let mut total = 0;
-    for p in 0..pairs {
+    for count in &COUNTS[..pairs] {
         for _ in 0..1000 {
-            if COUNTS[p].load(SeqCst) != 0 {
+            if count.load(SeqCst) != 0 {
                 break;
             }
             sleep_ms(1);
         }
-        total += COUNTS[p].load(SeqCst);
+        total += count.load(SeqCst);
     }
     for t in &threads[..2 * pairs] {
-        // SAFETY: the benchmark's own threads, finished or blocked.
         let _ = unsafe { cap_delete(*t) };
     }
     (total as u128 * 1_000_000_000 / took as u128) as u64
 }
 
-/// The flood's state: 0 paused, 1 running, 2 stopping.
 #[cfg(target_arch = "x86_64")]
 static FLOOD: AtomicU64 = AtomicU64::new(0);
-/// Keep each worker's progress on its own cache line. A worker may
-/// exhaust its global share partway through a group of calls.
 #[cfg(target_arch = "x86_64")]
 #[repr(align(64))]
 struct FloodWorker {
@@ -1973,25 +1699,15 @@ struct FloodWorker {
 }
 #[cfg(target_arch = "x86_64")]
 static FLOODERS: [FloodWorker; 8] = [const { FloodWorker { at: AtomicU64::new(0), completed: AtomicU64::new(0) } }; 8];
-/// The measured pairs: 0 waiting, 1 measuring, 2 stopping.
 #[cfg(target_arch = "x86_64")]
 static LAT_GO: AtomicU64 = AtomicU64::new(0);
-/// Round trips and the slowest one (ns) of each measured pair.
 #[cfg(target_arch = "x86_64")]
 static LAT_COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 #[cfg(target_arch = "x86_64")]
 static LAT_WORST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// Round trips slower than 50 us, each pair.
 #[cfg(target_arch = "x86_64")]
 static LAT_SLOW: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// A thread that does nothing but what takes every processor's lock:
-/// derive a capability, move it and delete it, inspect a slot, map a frame
-/// and unmap it, as fast as it can (of these the move takes every lock
-/// still, the others only what they touch). `arg`: its index, and from bit
-/// 8 the first of three slots of its own (a free one to derive into, its
-/// frame, and one to move to), the endpoint to derive from in the slot
-/// before them.
 #[cfg(target_arch = "x86_64")]
 extern "C" fn flood_thread(arg: u64) -> ! {
     let (i, base) = ((arg & 0xFF) as usize, (arg >> 8) & 0xFF_FFFF);
@@ -2018,16 +1734,13 @@ extern "C" fn flood_thread(arg: u64) -> ! {
         }
         record(cap_derive(SPACE, dst, src, Rights::WRITE, 0).is_ok());
         record(cap_move(SPACE, moved, Cap(dst)).is_ok());
-        // SAFETY: a copy this thread just made, used by nothing.
         record(unsafe { cap_delete(Cap(moved)) }.is_ok());
         record(matches!(inspect_slot(SPACE, src.0), Ok(Some(_))));
         record(map(ASPACE, frame, at, RW).is_ok());
-        // SAFETY: this thread's own frame, which nothing reads.
         record(unsafe { unmap(frame) }.is_ok());
     }
 }
 
-/// A client that times each round trip.
 #[cfg(target_arch = "x86_64")]
 extern "C" fn lat_client(arg: u64) -> ! {
     let (pair, ep) = ((arg & 0xFF) as usize, Cap((arg >> 8) & 0xFF_FFFF));
@@ -2049,14 +1762,10 @@ extern "C" fn lat_client(arg: u64) -> ! {
     }
     LAT_WORST[pair].store(worst, SeqCst);
     LAT_SLOW[pair].store(slow, SeqCst);
-    // Publish the count last. The observer may delete this thread as
-    // soon as it sees the completion.
     LAT_COUNT[pair].store(n, SeqCst);
     finish(arg)
 }
 
-/// What a pair did in the time it was measured: round trips and the
-/// nanoseconds they took, the slowest one, and how many took over 50 us.
 #[cfg(target_arch = "x86_64")]
 #[derive(Default)]
 struct Timed {
@@ -2073,8 +1782,6 @@ impl Timed {
     }
 }
 
-/// Measure a pair with its client on `client` and its server on `server`
-/// for `ms`, into `sum`.
 #[cfg(target_arch = "x86_64")]
 fn timed_pair(client: usize, server: usize, ms: u64, sum: &mut Timed) -> T {
     LAT_GO.store(0, SeqCst);
@@ -2095,7 +1802,6 @@ fn timed_pair(client: usize, server: usize, ms: u64, sum: &mut Timed) -> T {
         sleep_ms(1);
     }
     for t in [s, c] {
-        // SAFETY: the test's own threads, finished or blocked.
         let _ = unsafe { cap_delete(t) };
     }
     let n = LAT_COUNT[0].load(SeqCst);
@@ -2109,22 +1815,12 @@ fn timed_pair(client: usize, server: usize, ms: u64, sum: &mut Timed) -> T {
     Ok(())
 }
 
-/// A hostile program on processors of its own floods the kernel with what
-/// takes every processor's lock (capability derive and delete, inspect,
-/// map and unmap): how much slower are a pair's round trips on other
-/// processors, and how much later the slowest? (The 2026-11-24 audit:
-/// "capability operations, Unmap, Inspect and IrqAck take every processor's
-/// lock".) On two processors the pair shares processor 0 and the flood has
-/// processor 1; on eight the pair spans processors 1 and 2 and the flood
-/// has the other five. Judges a time: quiet, and in six turns of each kind,
-/// so that a host whose speed changes meanwhile changes both.
 #[cfg(target_arch = "x86_64")]
 fn t_smp_global_flood() -> T {
     need_cpus(2)?;
     let cpus = CPUS.load(SeqCst) as usize;
     let (client, server, flooders): (usize, usize, &[usize]) = if cpus >= 8 { (1, 2, &[3, 4, 5, 6, 7]) } else { (0, 0, &[1]) };
     FLOOD.store(0, SeqCst);
-    // The flooders share what a first sleep makes.
     sleep_ms(1);
     let mut threads = [Cap::NONE; 8];
     for (i, &cpu) in flooders.iter().enumerate() {
@@ -2155,7 +1851,6 @@ fn t_smp_global_flood() -> T {
     let counts = &counts[..flooders.len()];
     sleep_ms(20);
     for t in &threads[..flooders.len()] {
-        // SAFETY: the test's own threads, finished or blocked.
         let _ = unsafe { cap_delete(*t) };
     }
     done?;
@@ -2179,19 +1874,12 @@ fn t_smp_global_flood() -> T {
     if active != flooders.len() {
         return Err("a flooding thread made no operation");
     }
-    // Each processor may hold every lock a tenth of the machine's time
-    // divided among the processors, after a burst of 5 ms (`GLOBAL_SHARE`),
-    // which is spent in the 20 ms before each turn is measured: of these
-    // 300 ms five flooders get at most 19 ms, one 15 ms.
-    // Before that bound the pair kept 27% (eight processors) and 37% (two).
     if rate1 * 100 < rate0 * 70 {
         return Err("a program flooding the kernel with what takes every lock took more than 30% of other processors' round trips");
     }
     Ok(())
 }
 
-/// Never substitute the same-processor test for a cross-processor run
-/// when a secondary fails to start.
 #[cfg(target_arch = "x86_64")]
 fn t_smp_global_flood8() -> T {
     need_cpus(8)?;
@@ -2221,14 +1909,11 @@ fn bench() -> ! {
             println!("BENCH ipc_cross_scaling {}.{:02} x", four / one, four * 100 / one % 100);
         }
     }
-    // Two minutes a boot: five boots make the ten minutes the gate asks for.
     bench_sched(120);
     println!("BENCH DONE");
     exit(true)
 }
 
-/// The console and power capabilities: a line through the console, and
-/// every way of misusing either is refused with the documented error.
 fn t_console() -> T {
     console_write(Cap(SLOT_CONSOLE), b"console: a line written through the console capability\r\n")
         .map_err(|_| "a console write failed")?;
@@ -2254,13 +1939,10 @@ fn t_console() -> T {
     Ok(())
 }
 
-/// Spinner state for `t_sched`: 0 wait, 1 count, 2 stop and report.
 static SPIN: AtomicU64 = AtomicU64::new(0);
 static SPUN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-/// How late `sched_sleeper`'s 1 ms sleeps woke, at most, in nanoseconds (+1 when done).
 static WORST_WAKE: AtomicU64 = AtomicU64::new(0);
 
-/// Count as fast as possible until told to stop: CPU time, measured.
 extern "C" fn sched_spinner(arg: u64) -> ! {
     let i = (arg & 7) as usize;
     while SPIN.load(SeqCst) == 0 {
@@ -2269,7 +1951,7 @@ extern "C" fn sched_spinner(arg: u64) -> ! {
     let mut n = 0u64;
     while SPIN.load(SeqCst) == 1 {
         n += 1;
-        if n % 4096 == 0 {
+        if n.is_multiple_of(4096) {
             SPUN[i].store(n, SeqCst);
         }
     }
@@ -2277,10 +1959,6 @@ extern "C" fn sched_spinner(arg: u64) -> ! {
     finish(arg)
 }
 
-/// Sleep 1 ms at a time, 200 times, and record the latest wake. The first
-/// ten are not counted: a thread started beside the busy ones is their
-/// equal until it has slept, and may wait one turn; what is measured is a
-/// thread that mostly sleeps.
 extern "C" fn sched_sleeper(arg: u64) -> ! {
     let n = new(ObjectType::Notification, 0);
     let mut worst = 0;
@@ -2295,8 +1973,6 @@ extern "C" fn sched_sleeper(arg: u64) -> ! {
     finish(arg)
 }
 
-/// Run `spinners` (index, scheduling context or Cap::NONE: the tests' own on that processor) on processor
-/// `cpu` for `ms` and return what each counted.
 fn spin_on(cpu: usize, spinners: &[(usize, Cap)], ms: u64) -> core::result::Result<[u64; 8], &'static str> {
     SPIN.store(0, SeqCst);
     let mut threads = [Cap::NONE; 8];
@@ -2315,24 +1991,15 @@ fn spin_on(cpu: usize, spinners: &[(usize, Cap)], ms: u64) -> core::result::Resu
     let mut out = [0u64; 8];
     for &(i, _) in spinners {
         out[i] = SPUN[i].load(SeqCst);
-        // SAFETY: the test's own thread, stopped or about to be.
         let _ = unsafe { cap_delete(threads[i]) };
     }
     Ok(out)
 }
 
-/// The scheduler on real time: weights, a deadline reservation, wake-up
-/// latency beside busy threads, admission control.
 fn t_sched() -> T {
-    // A processor of its own where there is one; on one processor the
-    // main thread sleeps while the others run.
     let cpus = CPUS.load(SeqCst) as usize;
     let cpu = cpus - 1;
-    // 1. Contexts of weights 1024 and 3072 share the processor about 1:3.
     let (light, heavy) = (new(ObjectType::SchedContext, 0), new(ObjectType::SchedContext, 0));
-    // Memory alone is no time: a context is a share or a reservation of a
-    // processor only by a capability to that processor's time, and a
-    // thread cannot be bound to one that is neither.
     if sched_fair(heavy, 3072, cpu, Cap::NONE) != Err(Error::NoRights)
         || sched_fair(heavy, 1, cpu, Cap::NONE) != Err(Error::NoRights)
         || sched_deadline(heavy, 1_000_000, 10_000_000, cpu, Cap::NONE) != Err(Error::NoRights)
@@ -2340,7 +2007,6 @@ fn t_sched() -> T {
         return Err("a scheduling context was given a processor's time without a capability to it");
     }
     let unbound = new(ObjectType::Thread, 0);
-    // SAFETY: the thread is never started: it has no time to run on.
     let started = unsafe { thread_start(unbound, 0x10_0000, 0, 0, true) };
     if started != Err(Error::NoTime) || thread_bind(unbound, heavy) != Err(Error::NoTime) || thread_resume(unbound) != Err(Error::NoTime) {
         return Err("a thread bound to no scheduling context, or to one nobody gave time, was let run");
@@ -2353,7 +2019,6 @@ fn t_sched() -> T {
     if !(2.5..=3.5).contains(&ratio) {
         return Err("weights 1024 and 3072 did not share the processor about 1:3");
     }
-    // 2. A 2 ms in 10 ms reservation beside three fair spinners gets a fifth.
     let dl = new(ObjectType::SchedContext, 0);
     sched_deadline(dl, 2_000_000, 10_000_000, cpu, TIME).map_err(|_| "cannot reserve 20% of a processor")?;
     let c = spin_on(cpu, &[(0, Cap::NONE), (1, Cap::NONE), (2, Cap::NONE), (3, dl)], 400)?;
@@ -2366,12 +2031,10 @@ fn t_sched() -> T {
     if inspect_sched(dl).map(|i| i.consumed).unwrap_or(0) < 60_000_000 {
         return Err("the reservation's context was not charged for the time its thread ran");
     }
-    // 3. More than 90% of a processor is not promised.
     let more = new(ObjectType::SchedContext, 0);
     if sched_deadline(more, 8_000_000, 10_000_000, cpu, TIME) != Err(Error::Overload) {
         return Err("a reservation that would take the processor past 90% was accepted");
     }
-    // SAFETY: nothing is bound to them any more.
     unsafe {
         let _ = cap_delete(dl);
         let _ = cap_delete(heavy);
@@ -2379,9 +2042,7 @@ fn t_sched() -> T {
         let _ = cap_delete(unbound);
     }
     sched_deadline(more, 8_000_000, 10_000_000, cpu, TIME).map_err(|_| "a reservation's share was not given back when it was destroyed")?;
-    // SAFETY: nothing is bound to it.
     let _ = unsafe { cap_delete(more) };
-    // 4. A thread waking from 1 ms sleeps beside two spinners runs promptly.
     WORST_WAKE.store(0, SeqCst);
     SPIN.store(0, SeqCst);
     let (sleeper, _) = spawn_on(cpu, sched_sleeper, 7, Cap::NONE);
@@ -2392,7 +2053,6 @@ fn t_sched() -> T {
         }
         sleep_ms(5);
     }
-    // SAFETY: the sleeper is finished.
     let _ = unsafe { cap_delete(sleeper) };
     c?;
     let worst = WORST_WAKE.load(SeqCst);
@@ -2406,9 +2066,6 @@ fn t_sched() -> T {
     Ok(())
 }
 
-/// The secret the root task starts with: from at least one source the
-/// loader trusts (the emulated machines have both the firmware's and the
-/// processor's), and not a constant.
 fn t_entropy() -> T {
     let w: [u64; 4] = core::array::from_fn(|i| ENTROPY[i].load(SeqCst));
     let sources = ENTROPY[4].load(SeqCst);
@@ -2423,10 +2080,6 @@ fn t_entropy() -> T {
     if w.iter().all(|&x| x == w[0]) {
         return Err("the root task's secret is a repeated word");
     }
-    // The record is lent on to whoever manages the devices: no word of the
-    // secret may be in it.
-    // SAFETY: INFO is the kernel's read-only record, a whole page mapped
-    // for the root task's life.
     let page = unsafe { core::slice::from_raw_parts(INFO.load(SeqCst) as *const u64, 512) };
     if page.iter().any(|x| w.contains(x)) {
         return Err("the start-up record, which is lent on, holds the boot secret");
@@ -2434,11 +2087,6 @@ fn t_entropy() -> T {
     Ok(())
 }
 
-/// A machine check consumed by a program is its fault, not the machine's:
-/// a thread spins on processor 1, the harness injects an uncorrected but
-/// recoverable machine check there once this says it is ready (`qemu.sh
-/// --on`, QEMU's `mce`), and the thread is stopped (it has no fault
-/// endpoint), while the machine, this thread included, goes on.
 #[cfg(target_arch = "x86_64")]
 fn t_machine_check() -> T {
     let t = foreign_thread_on(1, stub(&raw const stub_spin, &raw const stub_spin_end), 0);
@@ -2451,33 +2099,22 @@ fn t_machine_check() -> T {
         }
         sleep_ms(10);
     }
-    // SAFETY: the thread is stopped and used by nothing else.
     let _ = unsafe { cap_delete(t) };
     Ok(())
 }
 
-/// An NMI from the platform (QEMU's `nmi`, to every processor, sent by the
-/// harness once this says it is ready) is said and survived, wherever it
-/// lands: in user mode, the kernel or the idle wait.
 #[cfg(target_arch = "x86_64")]
 fn t_nmi() -> T {
     let t = foreign_thread_on(1, stub(&raw const stub_spin, &raw const stub_spin_end), 0);
     println!("NMI READY");
-    // Calls and sleeps across the NMIs' arrival, on both processors.
     for _ in 0..200 {
         sleep_ms(5);
         let _ = inspect_thread(t).map_err(|_| "the spinning thread is gone")?;
     }
-    // SAFETY: as above.
     let _ = unsafe { cap_delete(t) };
     Ok(())
 }
 
-/// An address space isolated against speculation (`ASPACE_ISOLATED`): a
-/// thread in one shares this processor with the root task's sleeps, so the
-/// kernel switches into and out of it again and again (the predictor
-/// barrier, the return-stack fill and the control bits, on the hardware
-/// this runs on); it runs, and so does everything else.
 fn t_isolated() -> T {
     let s = slot();
     retype_isolated_space(Cap(UNTYPED.load(SeqCst)), 16, SPACE, s).map_err(|_| "cannot make an isolated address space")?;
@@ -2485,7 +2122,6 @@ fn t_isolated() -> T {
     let at = region(1 << 12);
     let code = stub(&raw const stub_spin, &raw const stub_spin_end);
     map(ASPACE, frame, at, RW).map_err(|_| "map")?;
-    // SAFETY: one page mapped read-write at `at`; the code fits in it.
     unsafe {
         core::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
         arch::sync_code(at, code.len());
@@ -2495,7 +2131,6 @@ fn t_isolated() -> T {
     let t = new(ObjectType::Thread, 0);
     thread_configure(t, SPACE, Cap(s), Cap::NONE, Cap::NONE).map_err(|_| "configure")?;
     thread_bind(t, time_on(0)).map_err(|_| "bind")?;
-    // SAFETY: the code runs at any address without a stack.
     unsafe { thread_start(t, 0x10_0000, 0, 0, true) }.map_err(|_| "start")?;
     for _ in 0..100 {
         sleep_ms(2);
@@ -2503,14 +2138,14 @@ fn t_isolated() -> T {
     if inspect_thread(t).map(|i| i.state) != Ok(THREAD_RUNNABLE) {
         return Err("the thread in the isolated address space stopped");
     }
-    // SAFETY: used by nothing else.
     unsafe {
         let _ = cap_delete(t);
         let _ = cap_delete(Cap(s));
     }
     Ok(())
 }
-const TESTS: &[(&str, fn() -> T)] = &[
+type Test = (&'static str, fn() -> T);
+const TESTS: &[Test] = &[
     ("entropy", t_entropy),
     ("sched", t_sched),
     ("console", t_console),
@@ -2547,15 +2182,12 @@ const TESTS: &[(&str, fn() -> T)] = &[
     ("smp_revoke", t_smp_revoke),
     ("smp_clear", t_smp_clear),
     ("smp_timeouts", t_smp_timeouts),
-    // A time judged under emulation is the emulator's: amd64 runs on KVM.
     #[cfg(target_arch = "x86_64")]
     ("smp_global_flood", t_smp_global_flood),
     #[cfg(target_arch = "x86_64")]
     ("smp_global_flood8", t_smp_global_flood8),
 ];
 
-/// Program entry, called by libsys's `_start`.
-// SAFETY: the one definition of the symbol `_start` calls.
 #[unsafe(no_mangle)]
 extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3: u64) -> ! {
     if info.magic != ROOT_MAGIC {
@@ -2566,7 +2198,6 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     }
     NEXT_SLOT.store(info.first_free_slot, SeqCst);
     CPUS.store(info.cpus, SeqCst);
-    // The boot secret: in the start registers, nowhere else (`root::secret`).
     for (i, w) in [s0, s1, s2, s3].into_iter().enumerate() {
         ENTROPY[i].store(w, SeqCst);
     }
@@ -2586,8 +2217,6 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         println!("BENCH MARK userspace");
         bench()
     }
-    // "bench=<name>[:<times>]": that one benchmark alone, once or <times>
-    // times over, for a profile of its path (tools/profile.sh).
     if let Some(arg) = words().find_map(|w| w.strip_prefix(b"bench=")) {
         let (name, times) = match arg.iter().position(|&b| b == b':') {
             Some(i) => (&arg[..i], core::str::from_utf8(&arg[i + 1..]).ok().and_then(|n| n.parse().ok()).unwrap_or(0)),

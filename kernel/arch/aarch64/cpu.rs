@@ -1,13 +1,3 @@
-//! Per-processor state, exception entry and exit, and the vector registers.
-//!
-//! Each processor's `PerCpu` is at TPIDR_EL1. An exception from EL0 saves
-//! the thread's registers into its frame (the `regs` of its Thread object,
-//! pointed to by `PerCpu::regs`) on that processor's kernel stack and calls
-//! into Rust, which lets the scheduler pick the thread and leaves through
-//! `restore_user`: that loads its frame and returns with ERET. Frame layout
-//! (index * 8): x0..x30 at 0..30, SP_EL0 31, ELR 32, SPSR 33, TPIDR_EL0 34,
-//! 35 not 0 when the thread entered by SVC, 36 FPCR (low half) and FPSR.
-
 use core::arch::global_asm;
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
@@ -22,41 +12,24 @@ pub const REG_TLS: usize = 34;
 pub const REG_BY_SVC: usize = 35;
 pub const REG_FPCTL: usize = 36;
 
-/// One processor's data. The first fields are read by the entry code at
-/// fixed offsets.
 #[repr(C)]
 pub struct PerCpu {
-    /// 0: the frame of the thread this processor runs.
     pub regs: Cell<u64>,
-    /// 8: the top of this processor's kernel stack.
     pub kstack_top: AtomicU64,
-    /// 16: this processor's index.
     pub index: usize,
-    /// This processor's MPIDR affinity.
     pub mpidr: AtomicU64,
     pub mode: Presence,
     pub online: AtomicBool,
-    /// When the timer is set to fire, in counter ticks (u64::MAX: never).
     pub deadline: Cell<u64>,
-    /// ASID allocation on this processor: the current generation, and the
-    /// next identifier to hand out in it (see `Arm::ttbr0_for`).
     pub asid_gen: Cell<u64>,
     pub asid_next: Cell<u64>,
-    /// How long this processor watches for work before it halts.
     pub watch: kernel_core::sched::Watch,
-    /// Raw AArch64 ISA ID registers read on this processor during `install`:
-    /// `[ID_AA64ISAR0_EL1, ID_AA64ISAR1_EL1, ID_AA64PFR0_EL1, ID_AA64PFR1_EL1]`.
     pub id_regs: [AtomicU64; 4],
-    /// Lazy FPU/NEON state on this CPU: true while `CPACR_EL1.FPEN == 0b11`
-    /// (current thread has touched FP/SIMD since its last switch-in).
     pub fpu_active: Cell<bool>,
-    /// True when the next EL0 FP/SIMD trap must clear `q0..q31` (thread resumed
-    /// from an SVC syscall); false when it must load `area(cur)`.
     pub fpu_need_clear: Cell<bool>,
 }
 
 impl PerCpu {
-    /// Processor `index`'s data, before it starts.
     pub const fn new(index: usize, kstack_top: u64, mpidr: u64) -> PerCpu {
         PerCpu {
             regs: Cell::new(0),
@@ -76,44 +49,26 @@ impl PerCpu {
     }
 }
 
-// SAFETY: a processor's `Cell`s are used only by that processor, or by
-// another holding its lock (kernel-core's protocol); the rest is atomic or
-// written once before the processor starts.
 unsafe impl Sync for PerCpu {}
 
 static CPUS: [AtomicPtr<PerCpu>; MAX_CPUS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS];
 
-/// This processor's data.
 pub fn percpu() -> &'static PerCpu {
     let p: u64;
-    // SAFETY: TPIDR_EL1 holds this processor's PerCpu from `install` on;
-    // nothing runs on a processor before that.
     unsafe {
         core::arch::asm!("mrs {}, tpidr_el1", out(reg) p, options(nomem, nostack, preserves_flags, pure));
         &*(p as *const PerCpu)
     }
 }
 
-/// Processor `i`'s data, once it has registered.
 pub fn percpu_of(i: usize) -> Option<&'static PerCpu> {
     let p = CPUS.get(i)?.load(Ordering::Acquire);
-    // SAFETY: registered PerCpu values live for ever.
     (!p.is_null()).then(|| unsafe { &*p })
 }
 
-/// Make `p` this processor's data and point VBAR_EL1 at the vectors.
-///
-/// # Safety
-/// Once per processor, early, with interrupts masked; `p` lives for ever.
 pub unsafe fn install(p: &'static PerCpu) {
     CPUS[p.index].store(core::ptr::from_ref(p).cast_mut(), Ordering::Release);
     let (isar0, isar1, pfr0, pfr1): (u64, u64, u64, u64);
-    // SAFETY: guaranteed by the caller. CNTKCTL_EL1.EL0VCTEN lets user code
-    // read the virtual counter (the monotonic clock without a system call);
-    // SCTLR_EL1.SPAN = 0 sets PSTATE.PAN on every exception, so the kernel
-    // cannot touch user memory even by accident; FP/SIMD starts trapped for EL0
-    // (`CPACR_EL1.FPEN = 0b01`) for lazy context switching; user code may
-    // maintain the caches for code it writes.
     unsafe {
         core::arch::asm!(
             "msr tpidr_el1, {p}",
@@ -125,8 +80,6 @@ pub unsafe fn install(p: &'static PerCpu) {
             "mov {t}, #(1 << 20)",
             "msr cpacr_el1, {t}",
             "mrs {t}, sctlr_el1",
-            // UCI and UCT: user code may clean and invalidate cache lines by
-            // address and read the cache type (to run code it wrote).
             "orr {t}, {t}, #(1 << 26)",
             "orr {t}, {t}, #(1 << 15)",
             "msr sctlr_el1, {t}",
@@ -148,10 +101,7 @@ pub unsafe fn install(p: &'static PerCpu) {
     p.id_regs[1].store(isar1, Ordering::Release);
     p.id_regs[2].store(pfr0, Ordering::Release);
     p.id_regs[3].store(pfr1, Ordering::Release);
-    // Enable EL0 Pointer Authentication (`EnIA | EnIB | EnDA | EnDB`) when
-    // this core implements `FEAT_PAuth` (`ID_AA64ISAR1_EL1` APA/API != 0).
     if (isar1 & 0xFF0) != 0 {
-        // SAFETY: `FEAT_PAuth` is present on this core; SCTLR_EL1 bits 31,30,27,13 enable user PAC keys.
         unsafe {
             let mut sctlr: u64;
             core::arch::asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack));
@@ -159,13 +109,7 @@ pub unsafe fn install(p: &'static PerCpu) {
             core::arch::asm!("msr sctlr_el1, {}", "isb", in(reg) sctlr, options(nomem, nostack));
         }
     }
-    // PAN where the processor has it (Armv8.1 on). On an Armv8.0 core
-    // (Cortex-A53, A57, A72), which the user programs are built for, the
-    // instruction that sets it is undefined and SCTLR_EL1 bit 23 is RES1:
-    // neither is touched there, and the kernel runs without that guard, as
-    // on amd64 without SMAP (the boot says so).
     if has_pan() {
-        // SAFETY: boot-time setup of this processor, PAN implemented.
         unsafe {
             core::arch::asm!(
                 "mrs {t}, sctlr_el1",
@@ -182,19 +126,10 @@ pub unsafe fn install(p: &'static PerCpu) {
 }
 
 unsafe extern "C" {
-    /// Leave the kernel for the thread the scheduler picks. The caller has
-    /// entered the kernel (`Kernel::enter`).
     pub fn exit_to_user() -> !;
-    /// Return to user mode as the thread the scheduler picked: the frame at
-    /// `PerCpu::regs`. The kernel is already left (`Kernel::leave`).
     pub fn restore_user() -> !;
 }
 
-// The vector table. Entries from EL0 (AArch64) save the thread's frame and
-// call `user_trap` with the kind; the kernel's own synchronous exceptions
-// are faults; the only interrupts taken in the kernel are in the idle wait.
-// AArch32 entries, and SErrors taken in the kernel, are fatal; an SError from
-// EL0 is judged by `user_trap` (kind 2).
 global_asm!(
     r#"
 .section .text.fast, "ax"
@@ -396,8 +331,6 @@ kernel_irq:
     irq_idle = sym super::irq_idle,
 );
 
-// The vector registers. The kernel never uses them (it is built without
-// FP and SIMD), so they hold the running thread's values until a switch.
 global_asm!(
     r#"
 .section .text, "ax"
@@ -474,36 +407,24 @@ unsafe extern "C" {
     pub fn silica_fp_set_control(v: u64);
 }
 
-/// Whether this processor implements PAN (Privileged Access Never):
-/// ID_AA64MMFR1_EL1 bits 23..20 not 0.
 pub fn has_pan() -> bool {
     let v: u64;
-    // SAFETY: reading an identification register has no effect.
     unsafe { core::arch::asm!("mrs {}, id_aa64mmfr1_el1", out(reg) v, options(nomem, nostack, preserves_flags)) }
     v >> 20 & 0xF != 0
 }
 
-/// Trap EL0 FP/SIMD accesses (`CPACR_EL1.FPEN = 0b01`, EL1 remains enabled).
 #[inline(always)]
 pub fn fpu_trap_el0() {
-    // SAFETY: toggling CPACR_EL1.FPEN only affects EL0 FP/SIMD trapping.
     unsafe { core::arch::asm!("mov {t}, #(1 << 20)", "msr cpacr_el1, {t}", "isb", t = out(reg) _, options(nomem, nostack)) }
 }
 
-/// Enable EL0 FP/SIMD accesses (`CPACR_EL1.FPEN = 0b11`).
 #[inline(always)]
 pub fn fpu_enable_el0() {
-    // SAFETY: enabling EL0 FP/SIMD after loading/clearing this thread's registers.
     unsafe { core::arch::asm!("mov {t}, #(3 << 20)", "msr cpacr_el1, {t}", "isb", t = out(reg) _, options(nomem, nostack)) }
 }
 
-/// Load a thread's 4×128-bit `FEAT_PAuth` keys (`APIA`, `APIB`, `APDA`, `APDB`).
-///
-/// # Safety
-/// Must only be called when `FEAT_PAuth` is present on this processor.
 #[inline(always)]
 pub unsafe fn load_pauth_keys(keys: &[u64; 8]) {
-    // SAFETY: caller guarantees `FEAT_PAuth` is implemented on this CPU.
     unsafe {
         core::arch::asm!(
             "msr S3_0_C2_C1_0, {k0}",

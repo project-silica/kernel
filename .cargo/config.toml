@@ -1,4 +1,3 @@
-# External crates come only from vendor/ (cargo vendor), never the network.
 [source.crates-io]
 replace-with = "vendored-sources"
 
@@ -8,9 +7,6 @@ directory = "vendor"
 [net]
 offline = true
 
-# The kernel is built for Rust's own bare-metal targets. A panic's backtrace
-# follows the frame pointers. The Arm64 target would link at a fixed address,
-# and describe every function to an unwinder there is none of.
 [target.x86_64-unknown-none]
 rustflags = ["-Cforce-frame-pointers=yes"]
 

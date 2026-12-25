@@ -1,13 +1,5 @@
-//! BLAKE2s-256 (RFC 7693): the hash the loader conditions boot entropy
-//! with. Every source is fed in whole and the 32-byte digest is the seed, so
-//! the result is unpredictable as long as any one source is, and a source
-//! that lies (all zeros, a fixed pattern, a value chosen to cancel another)
-//! cannot make it weaker than the others.
-
-/// The initial value.
 pub const IV: [u32; 8] = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19];
 
-/// Which message words each round mixes in, in order.
 pub const SIGMA: [[u8; 16]; 10] = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
@@ -21,24 +13,15 @@ pub const SIGMA: [[u8; 16]; 10] = [
     [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
 ];
 
-/// The compression function (RFC 7693 section 3.2): take `block` into the
-/// state `h`, leaving no copy of it behind; `t` bytes with this one, which is
-/// the `last` or is not. It is all that may differ between two hashes: the
-/// state, the padding and the key are [`Hasher`]'s.
 pub trait Compress: Clone {
     fn compress(h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool);
 }
 
-/// The compression function in safe code that asks nothing of the processor.
 #[derive(Clone)]
 pub struct Portable;
 
-/// BLAKE2s-256 as the loader and the readers of signed images use it. (A
-/// program may name another [`Compress`], `silica_accel::blake2s`; nothing in
-/// this repository may: `check-deps.sh`.)
 pub type Blake2s = Hasher<Portable>;
 
-/// An incremental BLAKE2s-256 hash, optionally keyed.
 #[derive(Clone)]
 pub struct Hasher<C: Compress> {
     h: [u32; 8],
@@ -49,13 +32,10 @@ pub struct Hasher<C: Compress> {
 }
 
 impl<C: Compress> Hasher<C> {
-    /// An unkeyed hash.
     pub fn new() -> Self {
         Self::keyed(&[])
     }
 
-    /// A hash keyed with up to 32 bytes of `key` (the rest is ignored): a
-    /// MAC, or a way to derive independent values from one secret.
     pub fn keyed(key: &[u8]) -> Self {
         let key = &key[..key.len().min(32)];
         let mut h = IV;
@@ -68,17 +48,13 @@ impl<C: Compress> Hasher<C> {
         s
     }
 
-    /// Feed `data` in.
     pub fn update(&mut self, mut data: &[u8]) -> &mut Self {
         while !data.is_empty() {
-            // The last block is compressed only at the end (it carries the
-            // final flag), so a full buffer waits for more input.
             if self.len == 64 {
                 self.t += 64;
                 C::compress(&mut self.h, &self.buf, self.t, false);
                 self.len = 0;
             }
-            // Whole blocks with more after them are read where they are.
             while self.len == 0
                 && let Some((block, rest)) = data.split_first_chunk::<64>()
                 && !rest.is_empty()
@@ -95,7 +71,6 @@ impl<C: Compress> Hasher<C> {
         self
     }
 
-    /// The 32-byte digest.
     pub fn finish(&self) -> [u8; 32] {
         let mut h = self.h;
         let mut buf = self.buf;
@@ -110,9 +85,6 @@ impl<C: Compress> Hasher<C> {
         out
     }
 
-    /// Zero the state: what it holds of what was hashed (its last block,
-    /// which for a keyed hash or an HMAC is the key or the padded key) and
-    /// the chained value, as dropping it does.
     fn forget(&mut self) {
         zero_words(&mut self.h);
         zero(&mut self.buf);
@@ -122,21 +94,16 @@ impl<C: Compress> Hasher<C> {
 }
 
 impl<C: Compress> Drop for Hasher<C> {
-    /// A hash of a secret (a key, a MAC, the boot's entropy) leaves nothing
-    /// of it behind.
     fn drop(&mut self) {
         self.forget();
     }
 }
 
-/// Overwrite `b` with zeros in a way the optimizer keeps: a secret's copy
-/// wiped (the loader's of the machine's secret too).
 pub fn zero(b: &mut [u8]) {
     b.fill(0);
     core::hint::black_box(b);
 }
 
-/// [`zero`], for words.
 fn zero_words(w: &mut [u32]) {
     w.fill(0);
     core::hint::black_box(w);
@@ -149,7 +116,6 @@ impl<C: Compress> Default for Hasher<C> {
 }
 
 impl Compress for Portable {
-    // (Built where it is used, as fast or as small as that crate asks.)
     #[inline]
     fn compress(h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool) {
         let mut m = [0u32; 16];
@@ -187,8 +153,6 @@ impl Compress for Portable {
         for i in 0..8 {
             h[i] ^= v[i] ^ v[i + 8];
         }
-        // The message words and the working state are the block's, which may
-        // be a key.
         zero_words(&mut m);
         zero_words(&mut v);
     }
@@ -198,10 +162,6 @@ impl Compress for Portable {
 mod tests {
     use super::Blake2s;
 
-    /// A keyed hash (as HMAC and the boot secret's derivations use it)
-    /// holds its key in its last block until more comes, and the chained
-    /// value after: both are zero once it is done with (`forget`, which
-    /// its drop runs), and the digest is the same as before.
     #[test]
     fn its_key_and_state_are_zeroed_when_done_with() {
         let mut s = Blake2s::keyed(&[0x5a; 32]);
@@ -222,15 +182,12 @@ mod tests {
 
     #[test]
     fn known_answers() {
-        // RFC 7693 appendix B.
         assert_eq!(hex(&Blake2s::new().update(b"abc").finish()), "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982");
         assert_eq!(hex(&Blake2s::new().finish()), "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9");
     }
 
     #[test]
     fn keyed_known_answers() {
-        // The reference implementation's keyed vectors (blake2s-kat.txt):
-        // key 00..1f, input 00..len-1.
         let key: Vec<u8> = (0..32).collect();
         let input: Vec<u8> = (0..=255).collect();
         assert_eq!(hex(&Blake2s::keyed(&key).finish()), "48a8997da407876b3d79c0d92325ad3b89cbb754d86ab71aee047ad345fd2c49");

@@ -1,4 +1,3 @@
-//! Silica kernel: the architecture layer around `kernel-core`.
 #![no_std]
 #![no_main]
 

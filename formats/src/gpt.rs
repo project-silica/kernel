@@ -1,25 +1,9 @@
-//! The GUID Partition Table (UEFI 2.10, section 5.3): read as the loader
-//! and the partitions service read it, written as the installer and the
-//! image builder write it. Nothing here does I/O or allocates.
-//!
-//! A disk's table is untrusted input. A header is taken only with its
-//! checksum right and its sizes those a table can have; an entry's blocks
-//! only inside the header's usable blocks and the disk.
-
-/// The most entries a table is read with.
 pub const MAX_ENTRIES: usize = 1024;
-/// The entries of a table this writes, and the bytes of each.
 pub const ENTRIES: usize = 128;
 pub const ENTRY: usize = 128;
-/// The bytes of a written table's entries.
 pub const TABLE: usize = ENTRIES * ENTRY;
-/// The type of the firmware's partition (the EFI system partition), as it
-/// lies in an entry.
 pub const ESP: [u8; 16] = [0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B];
 
-/// Continue a CRC-32 (IEEE, reflected) from `state` over `bytes` (start
-/// with `!0`, finish with `!`). A bit at a time and no table: programs have
-/// one that uses the processor's instructions (`silica_accel::crc32`).
 #[inline]
 pub fn crc32_update(mut state: u32, bytes: &[u8]) -> u32 {
     for &b in bytes {
@@ -31,7 +15,6 @@ pub fn crc32_update(mut state: u32, bytes: &[u8]) -> u32 {
     state
 }
 
-/// CRC-32 (IEEE, reflected) of `bytes`.
 pub fn crc32(bytes: &[u8]) -> u32 {
     !crc32_update(!0, bytes)
 }
@@ -44,34 +27,23 @@ fn le64(b: &[u8], at: usize) -> u64 {
     le32(b, at) as u64 | (le32(b, at + 4) as u64) << 32
 }
 
-/// A GPT header, checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
-    /// The block the entries start at.
     pub entries_at: u64,
-    /// How many entries, and the bytes of each (128 to 1024, a power of two).
     pub count: usize,
     pub entry_bytes: usize,
-    /// The CRC-32 of the entries.
     pub entries_crc: u32,
-    /// The blocks partitions may use, first and last.
     pub first_usable: u64,
     pub last_usable: u64,
-    /// The disk's GUID, as it lies in the header.
     pub disk: [u8; 16],
 }
 
 impl Header {
-    /// Bytes the entries take.
     pub fn entries_len(&self) -> usize {
         self.count * self.entry_bytes
     }
 }
 
-/// The header in `block` (block 1 of a disk of `disk_blocks` blocks, as
-/// many bytes as a block has, at least 512): `Ok(None)` when the disk has
-/// no GPT, `Err` when what it has is not one. `crc` continues a CRC-32:
-/// [`crc32_update`], or a hardware one.
 pub fn header(block: &[u8], disk_blocks: u64, crc: impl Fn(u32, &[u8]) -> u32) -> Result<Option<Header>, &'static str> {
     if block.len() < 512 || &block[..8] != b"EFI PART" {
         return Ok(None);
@@ -80,7 +52,6 @@ pub fn header(block: &[u8], disk_blocks: u64, crc: impl Fn(u32, &[u8]) -> u32) -
     if !(92..=block.len()).contains(&size) {
         return Err("its GPT header's size is not one a header has");
     }
-    // The checksum is of the header with zeros where the checksum lies.
     let sum = !crc(crc(crc(!0, &block[..16]), &[0; 4]), &block[20..size]);
     if sum != le32(block, 16) {
         return Err("its GPT header's checksum is wrong");
@@ -104,10 +75,6 @@ pub fn header(block: &[u8], disk_blocks: u64, crc: impl Fn(u32, &[u8]) -> u32) -
     }))
 }
 
-/// [`header`] for the copy read from block `at`: the primary (block 1) or
-/// the backup (the disk's last block), which says where it is itself (UEFI
-/// 2.10 5.3.2: a header found at one place that names another is not this
-/// one).
 pub fn header_at(block: &[u8], disk_blocks: u64, at: u64, crc: impl Fn(u32, &[u8]) -> u32) -> Result<Option<Header>, &'static str> {
     let h = header(block, disk_blocks, crc)?;
     if h.is_some() && le64(block, 24) != at {
@@ -116,33 +83,22 @@ pub fn header_at(block: &[u8], disk_blocks: u64, at: u64, crc: impl Fn(u32, &[u8
     Ok(h)
 }
 
-/// An entry that is in use, as the table has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry<'a> {
-    /// Its index in the table.
     pub index: usize,
-    /// Its type and its own GUID, as they lie in the entry.
     pub kind: &'a [u8; 16],
     pub id: &'a [u8; 16],
-    /// Its first and last block, as the entry says: [`Entry::blocks`]
-    /// checks them.
     pub first: u64,
     pub last: u64,
-    /// Its name: 36 UTF-16 units, little-endian, ended by a zero unit.
     pub name: &'a [u8; 72],
 }
 
 impl Entry<'_> {
-    /// How many blocks it has, when they lie inside the table's usable
-    /// blocks.
     pub fn blocks(&self, h: &Header) -> Option<u64> {
         (self.first <= self.last && self.first >= h.first_usable && self.last <= h.last_usable).then(|| self.last - self.first + 1)
     }
 }
 
-/// The entries in use in `bytes` (at least [`Header::entries_len`] of
-/// them, as read from [`Header::entries_at`]), in table order; `Err` when
-/// they were not all read or their checksum is wrong.
 pub fn entries<'a, C: Fn(u32, &[u8]) -> u32>(
     h: &Header,
     bytes: &'a [u8],
@@ -168,33 +124,25 @@ pub fn entries<'a, C: Fn(u32, &[u8]) -> u32>(
     }))
 }
 
-/// A partition to write.
 #[derive(Clone, Copy, Debug)]
 pub struct Part<'a> {
     pub kind: [u8; 16],
     pub id: [u8; 16],
     pub first: u64,
     pub last: u64,
-    /// At most 35 characters of the basic plane.
     pub name: &'a str,
 }
 
-/// The first block a partition may use on a disk of blocks of
-/// `block_bytes` (512 or 4096) with a table as this writes it, and how
-/// many blocks the table's entries take.
 pub fn table_blocks(block_bytes: usize) -> u64 {
     TABLE.div_ceil(block_bytes) as u64
 }
 
-/// The first and the last block partitions may use on a disk of
-/// `disk_blocks` blocks; none when the disk is too small for a table.
 pub fn usable(block_bytes: usize, disk_blocks: u64) -> Option<(u64, u64)> {
     let t = table_blocks(block_bytes);
     let last = disk_blocks.checked_sub(2 + t)?;
     (2 + t <= last).then_some((2 + t, last))
 }
 
-/// The entries of a table of `parts`, into `out` ([`TABLE`] bytes).
 pub fn write_entries(parts: &[Part<'_>], out: &mut [u8; TABLE]) {
     out.fill(0);
     for (p, e) in parts.iter().zip(out.as_chunks_mut::<ENTRY>().0) {
@@ -208,10 +156,6 @@ pub fn write_entries(parts: &[Part<'_>], out: &mut [u8; TABLE]) {
     }
 }
 
-/// A header into `out` (one block, zeroed first) for a disk of
-/// `disk_blocks` blocks: the primary (`backup` false: block 1, its
-/// entries from block 2) or the backup (the last block, its entries just
-/// before it).
 pub fn write_header(out: &mut [u8], disk_blocks: u64, disk: &[u8; 16], entries: &[u8; TABLE], backup: bool) {
     let block_bytes = out.len();
     out.fill(0);
@@ -234,8 +178,6 @@ pub fn write_header(out: &mut [u8], disk_blocks: u64, disk: &[u8; 16], entries: 
     out[16..20].copy_from_slice(&sum.to_le_bytes());
 }
 
-/// The protective MBR (block 0) of a disk of `disk_blocks` blocks, into
-/// the first 512 bytes of `out` (zeroed first).
 pub fn write_protective_mbr(out: &mut [u8], disk_blocks: u64) {
     out.fill(0);
     out[446 + 1..446 + 4].copy_from_slice(&[0, 2, 0]);

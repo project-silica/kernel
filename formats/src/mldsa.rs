@@ -1,36 +1,17 @@
-//! ML-DSA-87 signature verification (FIPS 204, the pure variant with a
-//! context string): the post-quantum half of the boot signature.
-//!
-//! Verification only, over public data: nothing here is secret, so
-//! nothing here is constant-time, and clarity is preferred to speed (one
-//! verification per boot). No allocation; about 12 KiB of stack.
-//!
-//! Every length is fixed by the type of the key and the signature. A
-//! signature that is not exactly the encoding FIPS 204 defines is refused:
-//! the hint's indices strictly increasing and zero-padded, `z` within its
-//! bound.
 use crate::shake::Shake;
 
-/// A public key: `rho` (32 bytes), then `t1` (8 polynomials, 10 bits a
-/// coefficient).
 pub const PUBLIC_KEY: usize = 32 + K * 320;
-/// A signature: the challenge's seed (64 bytes), `z` (7 polynomials, 20
-/// bits a coefficient), the hint (75 indices and 8 counts).
 pub const SIGNATURE: usize = 64 + L * 640 + OMEGA + K;
 
 const Q: u32 = 8_380_417;
 const N: usize = 256;
 const K: usize = 8;
 const L: usize = 7;
-/// Dropped bits of `t`.
 const D: u32 = 13;
-/// Nonzero coefficients of the challenge.
 const TAU: usize = 60;
 const GAMMA1: u32 = 1 << 19;
 const GAMMA2: u32 = (Q - 1) / 32;
-/// `TAU` times eta (2).
 const BETA: u32 = 120;
-/// The most hints a signature carries.
 const OMEGA: usize = 75;
 
 type Poly = [u32; N];
@@ -48,8 +29,6 @@ const fn sub(a: u32, b: u32) -> u32 {
     if a >= b { a - b } else { a + Q - b }
 }
 
-/// `zeta^brv(k)` for k in 0..256, zeta = 1753 (a 512th root of unity
-/// modulo q), computed here rather than copied.
 const ZETAS: [u32; N] = {
     let mut powers = [1u32; N];
     let mut i = 1;
@@ -66,7 +45,6 @@ const ZETAS: [u32; N] = {
     z
 };
 
-/// 256^-1 modulo q.
 const INV_N: u32 = 8_347_681;
 const _: () = assert!(mul(INV_N, 256) == 1 && ZETAS[1] == 4_808_194);
 
@@ -109,8 +87,6 @@ fn inverse_ntt(w: &mut Poly) {
     }
 }
 
-/// One polynomial of the matrix, already in the NTT's domain (RejNTTPoly):
-/// uniform below q from SHAKE128 of `rho`, the column and the row.
 fn matrix_entry(rho: &[u8], row: usize, column: usize) -> Poly {
     let mut x = Shake::shake128();
     x.absorb(rho).absorb(&[column as u8, row as u8]);
@@ -128,7 +104,6 @@ fn matrix_entry(rho: &[u8], row: usize, column: usize) -> Poly {
     a
 }
 
-/// The challenge (SampleInBall): `TAU` coefficients of 1 or -1, the rest 0.
 fn challenge(seed: &[u8; 64]) -> Poly {
     let mut x = Shake::shake256();
     x.absorb(seed);
@@ -150,7 +125,6 @@ fn challenge(seed: &[u8; 64]) -> Poly {
     c
 }
 
-/// Coefficient `i` of a polynomial packed `bits` to a coefficient.
 fn unpack(bytes: &[u8], i: usize, bits: usize) -> u32 {
     let at = i * bits;
     let mut v = 0u64;
@@ -160,7 +134,6 @@ fn unpack(bytes: &[u8], i: usize, bits: usize) -> u32 {
     (v >> (at % 8)) as u32 & ((1 << bits) - 1)
 }
 
-/// The high bits of `r` (Decompose), corrected by one hint bit (UseHint).
 fn use_hint(hint: bool, r: u32) -> u32 {
     let mut r0 = (r % (2 * GAMMA2)) as i32;
     if r0 > GAMMA2 as i32 {
@@ -179,8 +152,6 @@ fn use_hint(hint: bool, r: u32) -> u32 {
     }
 }
 
-/// The hint of a signature, as one bit per coefficient of each of the
-/// `K` polynomials; `None` when it is not the one encoding of a hint.
 fn hints(y: &[u8]) -> Option<[[u8; N / 8]; K]> {
     let mut h = [[0u8; N / 8]; K];
     let mut index = 0usize;
@@ -201,9 +172,6 @@ fn hints(y: &[u8]) -> Option<[[u8; N / 8]; K]> {
     y[index..OMEGA].iter().all(|b| *b == 0).then_some(h)
 }
 
-/// Whether `signature` is `key`'s over the message whose parts are
-/// `message`, in order, signed with the context string `context` (at most
-/// 255 bytes; longer is no signature).
 pub fn verify(key: &[u8; PUBLIC_KEY], context: &[u8], message: &[&[u8]], signature: &[u8; SIGNATURE]) -> bool {
     if context.len() > 255 {
         return false;
@@ -214,12 +182,10 @@ pub fn verify(key: &[u8; PUBLIC_KEY], context: &[u8], message: &[&[u8]], signatu
     let Some(hint) = hints(hint) else { return false };
     let seed: &[u8; 64] = seed.try_into().expect("64 bytes were split off");
 
-    // z, checked against its bound, then in the NTT's domain.
     let mut z = [[0u32; N]; L];
     for (j, zj) in z.iter_mut().enumerate() {
         let bytes = &z_bytes[j * 640..(j + 1) * 640];
         for (i, c) in zj.iter_mut().enumerate() {
-            // GAMMA1 - raw, as a residue; its size is its distance from 0.
             let raw = unpack(bytes, i, 20);
             let (v, size) = if raw <= GAMMA1 { (GAMMA1 - raw, GAMMA1 - raw) } else { (Q - (raw - GAMMA1), raw - GAMMA1) };
             if size >= GAMMA1 - BETA {
@@ -230,7 +196,6 @@ pub fn verify(key: &[u8; PUBLIC_KEY], context: &[u8], message: &[&[u8]], signatu
         ntt(zj);
     }
 
-    // mu: the key's hash, then the message as it was signed.
     let mut tr = [0u8; 64];
     let mut x = Shake::shake256();
     x.absorb(key);
@@ -246,7 +211,6 @@ pub fn verify(key: &[u8; PUBLIC_KEY], context: &[u8], message: &[&[u8]], signatu
     let mut c = challenge(seed);
     ntt(&mut c);
 
-    // w1 of each row, packed (4 bits a coefficient) into the hash at once.
     let mut again = Shake::shake256();
     again.absorb(&mu);
     for i in 0..K {
@@ -278,15 +242,10 @@ pub fn verify(key: &[u8; PUBLIC_KEY], context: &[u8], message: &[&[u8]], signatu
     seed_again == *seed
 }
 
-/// Making keys and signatures: for the tool that signs an image on the
-/// machine that builds it, never for the loader. Deterministic (the
-/// variant of FIPS 204 with no fresh randomness), and not constant-time:
-/// it is for a machine whose timing no attacker measures.
 #[cfg(any(test, feature = "sign"))]
 pub mod sign {
     use super::*;
 
-    /// What a key is made from: 32 secret bytes (FIPS 204's seed).
     pub const SEED: usize = 32;
     const ETA: u32 = 2;
 
@@ -299,7 +258,6 @@ pub mod sign {
         t0: [Poly; K],
     }
 
-    /// A polynomial with coefficients in -2..=2 (RejBoundedPoly).
     fn small(seed: &[u8; 64], index: u16) -> Poly {
         let mut x = Shake::shake256();
         x.absorb(seed).absorb(&index.to_le_bytes());
@@ -318,7 +276,6 @@ pub mod sign {
         a
     }
 
-    /// `A * v` for `v` in the NTT's domain, out of it.
     fn times_matrix(rho: &[u8; 32], v: &[Poly; L]) -> [Poly; K] {
         let mut out = [[0u32; N]; K];
         for (i, w) in out.iter_mut().enumerate() {
@@ -350,7 +307,6 @@ pub mod sign {
         for i in 0..K {
             for n in 0..N {
                 t[i][n] = add(t[i][n], s2[i][n]);
-                // Power2Round: the low D bits, centred.
                 let r = t[i][n];
                 let mut r0 = (r & ((1 << D) - 1)) as i32;
                 if r0 > 1 << (D - 1) {
@@ -382,25 +338,19 @@ pub mod sign {
         pk
     }
 
-    /// The public key of the key made from `seed`.
     pub fn public_key(seed: &[u8; SEED]) -> [u8; PUBLIC_KEY] {
         encode_key(&secret(seed))
     }
 
-    /// The distance of a residue from 0.
     fn size(a: u32) -> u32 {
         a.min(Q - a)
     }
 
-    /// (high bits, low bits as a residue) of `r` (Decompose).
     fn decompose(r: u32) -> (u32, u32) {
         let high = use_hint(false, r);
         (high, sub(r, mul(high, 2 * GAMMA2)))
     }
 
-    /// The signature of the key made from `seed` over the message whose
-    /// parts are `message`, with the context string `context` (at most 255
-    /// bytes, or `None`).
     pub fn sign(seed: &[u8; SEED], context: &[u8], message: &[&[u8]]) -> Option<[u8; SIGNATURE]> {
         if context.len() > 255 {
             return None;

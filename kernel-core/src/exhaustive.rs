@@ -1,27 +1,3 @@
-//! Revoke completeness, by exhaustion (`spec/SPEC.md` sections 6.2
-//! and 7, M2).
-//!
-//! The kernel's own `revoke` runs on lists of up to [`SLOTS`] slots. The
-//! first depth ranges from zero to two and each subsequent slot is at most
-//! one deeper than the previous one. Each slot can name an unmapped frame
-//! or either of two empty endpoints. For those shapes and objects the test
-//! covers both full rights with no badges and a fixed assignment of mixed
-//! rights and badges, every slot to revoke, and every pattern of
-//! interrupts arriving at the points where revoke looks for them, each
-//! interrupted revoke restarted as the system call is. After every call:
-//!
-//! - when it reports done, nothing derived from the revoked capability is
-//!   left (the slot after it is the end of the list or no deeper);
-//! - only its descendants are gone, a prefix of them when interrupted, and
-//!   every other capability is unchanged, its own included;
-//! - the list is well formed: every link has its reverse, it ends.
-//!
-//! Exhaustion over these bounds is the proof a model checker would give
-//! over the same bounds; Kani did not finish one harness for three slots in
-//! 30 minutes (every slot address read back from memory is symbolic), while
-//! this covers five slots in seconds. The list's slots are linked in address
-//! order: revoke compares addresses only with 0 and follows links, so the
-//! order stands for every placement.
 #![allow(unsafe_code)]
 
 extern crate std;
@@ -35,18 +11,13 @@ use silica_abi::{ObjectType, Rights, SLOT_BITS};
 use std::vec::Vec;
 use std::{assert, assert_eq, vec};
 
-/// The longest derivation list.
 const SLOTS: usize = 5;
-/// Physical memory: address 0 unused, slots from 64, two endpoint queues after them.
 #[repr(C, align(4096))]
 struct Mem([u8; 64 * (SLOTS + 3)]);
 const QUEUE: [Paddr; 2] = [(64 * (SLOTS + 1)) as Paddr, (64 * (SLOTS + 2)) as Paddr];
-/// A frame's object address (never dereferenced: the frames are not mapped).
 const FRAME: Paddr = 0x10_0000;
 
 std::thread_local! {
-    /// Which of revoke's interrupt polls see an interrupt: bit `i` for the
-    /// `i`-th poll since the schedule was set.
     static SCHEDULE: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
 }
 
@@ -91,7 +62,6 @@ impl Hal for Hal0 {
     }
     fn kick(&self, _: usize, _: bool) {}
     fn wait_left(&self, _: usize, request: &crate::lock::Leave) {
-        // Processors here take turns: the asked one answers as it would.
         request.answer();
     }
     fn tlb_reset(&self) {}
@@ -129,10 +99,6 @@ fn slot_addr(i: usize) -> Paddr {
     (i as u64) << SLOT_BITS
 }
 
-/// What slot `i` of a list holds: 0 a frame, 1 an endpoint to the first
-/// queue, 2 an endpoint to the second; with rights and (an endpoint) a
-/// badge that differ from slot to slot, so that every capability left
-/// unchanged is seen to keep its own.
 fn cap_of(kind: u32, i: usize, mixed: bool) -> Cap {
     let (ty, obj) = match kind {
         0 => (ObjectType::Frame, FRAME),
@@ -143,7 +109,6 @@ fn cap_of(kind: u32, i: usize, mixed: bool) -> Cap {
     Cap { ty, rights, bits: if ty == ObjectType::Frame { 12 } else { 6 }, flags: 0, obj, badge }
 }
 
-/// Every depth sequence of length `n`: the first at most 2, each next at most one deeper.
 fn depth_sequences(n: usize) -> Vec<Vec<u16>> {
     let mut out = Vec::new();
     let mut d = vec![0u16; n];
@@ -162,7 +127,6 @@ fn depth_sequences(n: usize) -> Vec<Vec<u16>> {
     out
 }
 
-/// Check the list after one call of revoke on slot `s`; returns whether it is done.
 fn check(k: &Kernel<Hal0>, n: usize, caps: &[Option<Cap>], depth: &[u16], s: usize, end: usize, done: bool) {
     let mut gone_seen_present = false;
     for (i, &want) in caps.iter().enumerate().take(n + 1).skip(1) {
@@ -172,7 +136,6 @@ fn check(k: &Kernel<Hal0>, n: usize, caps: &[Option<Cap>], depth: &[u16], s: usi
         } else if done {
             assert!(now.is_none(), "after a revoke of slot {s} that is done, slot {i} derived from it remains (depths {depth:?})");
         } else {
-            // Interrupted: what is gone is a prefix of the descendants.
             if now.is_some() {
                 gone_seen_present = true;
             } else {
@@ -194,8 +157,6 @@ fn check(k: &Kernel<Hal0>, n: usize, caps: &[Option<Cap>], depth: &[u16], s: usi
     }
 }
 
-/// The cases are split in [`PARTS`] tests, each taking every `PARTS`th case
-/// by number, so they run at once (Miri runs one test at a time per process).
 const PARTS: u64 = 4;
 
 #[test]
@@ -227,14 +188,8 @@ fn revoke_is_complete(part: u64) {
 
 fn check_revoke_lists(part: u64, mixed: bool) {
     let mut mem = Mem([0; 64 * (SLOTS + 3)]);
-    // SAFETY: every address the kernel is given here is inside `mem` (the
-    // slots and the two queues) or is a frame address that is only compared;
-    // `mem` outlives the kernel.
     let k = Kernel::new(Hal0, unsafe { Phys::new(mem.0.as_mut_ptr()) });
     let (mut cases, mut number) = (0u64, 0u64);
-    // Under Miri (which checks this test's use of memory, not the kernel's
-    // logic, and runs it a thousand times slower) lists of up to three rooted
-    // at depth 0 (non-zero starting depths exercise the exact same pointers).
     let longest = if cfg!(miri) { 3 } else { SLOTS };
     for n in 1..=longest {
         for depth in depth_sequences(n) {
@@ -244,16 +199,11 @@ fn check_revoke_lists(part: u64, mixed: bool) {
             for kinds in 0..3u32.pow(n as u32) {
                 for s in 1..=n {
                     let end = (s + 1..=n).find(|&j| depth[j - 1] <= depth[s - 1]).unwrap_or(n + 1);
-                    // Each poll can see an interrupt or not; revoke polls once
-                    // per descendant removed, so `end - s - 1` bits cover them all.
                     for schedule in 0..1u32 << (end - s - 1) {
                         number += 1;
                         if number % PARTS != part {
                             continue;
                         }
-                        // A fresh list in memory: the slots and the queues
-                        // (through the kernel's own view of it, the only one
-                        // in use while it lives).
                         k.phys.zero(0, (64 * (SLOTS + 3)) as u64);
                         let mut caps = [None; SLOTS + 1];
                         let mut kk = kinds;
@@ -285,7 +235,6 @@ fn check_revoke_lists(part: u64, mixed: bool) {
             }
         }
     }
-    // Every case above ran; the count is here so a change to the bounds is seen.
     std::println!("{cases} cases");
     assert!(cases > if cfg!(miri) { 100 / PARTS } else { 100_000 / PARTS }, "only {cases} cases");
 }

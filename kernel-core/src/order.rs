@@ -1,41 +1,12 @@
-//! An intrusive balanced tree of threads in order of a key: a processor's
-//! fair run queue (by virtual runtime) and its timers (by deadline).
-//!
-//! Both were lists kept in order, so making a thread runnable, or blocking
-//! one with a deadline, walked over the threads already there with
-//! interrupts off; any program can create threads from its own memory, so
-//! any program could make that walk as long as it liked on the processor
-//! every service shares (the 2026-11-24 audit). An AVL tree bounds it to
-//! the logarithm of the number of threads, and keeps the operations the
-//! scheduler does on every switch at about the cost the list had: the
-//! first and last threads are kept, not searched for; a thread that goes
-//! last (a yield, a preempted thread) or first, and taking the first, are
-//! attached and detached where they are without a walk from the top; and
-//! rebalancing stops at the first subtree whose height did not change,
-//! which for those is almost always the first.
-//!
-//! The tree is threaded through two links each thread already has for the
-//! queue concerned (its left and right child), a parent link, and a word
-//! holding the node's height. Equal keys keep the order they were inserted
-//! in, or a thread inserted `first` goes before every equal one already
-//! there: an insertion goes right of an equal key, or left with `first`,
-//! and rotations keep the order of the nodes, so no sequence number is
-//! kept or compared.
-//!
-//! Everything here runs under the lock of the processor whose tree it is.
-
 use crate::mem::Paddr;
 use core::cell::Cell;
 
-/// One tree's state on a processor.
 pub struct Root {
-    /// The root node (0: empty).
     pub(crate) top: Cell<Paddr>,
 }
 
 impl Root {
     ctor! {
-        /// An empty tree.
         pub fn new() -> Root {
             Root { top: Cell::new(0) }
         }
@@ -48,23 +19,18 @@ impl Default for Root {
     }
 }
 
-/// Embedded intrusive AVL links shared by `Share` and `Thread` so mixed trees
-/// (`Shares`) compute one base pointer instead of four separate field offsets.
 #[repr(C)]
 pub(crate) struct Links {
     pub left: Cell<Paddr>,
     pub right: Cell<Paddr>,
     pub up: Cell<Paddr>,
-    /// The height of the subtree under the node (a leaf's is 1).
     pub meta: Cell<u64>,
 }
 
-/// A node's links, as the tree's user finds them in a thread.
 pub(crate) struct Node<'a> {
     pub left: &'a Cell<Paddr>,
     pub right: &'a Cell<Paddr>,
     pub up: &'a Cell<Paddr>,
-    /// The height of the subtree under the node (a leaf's is 1).
     pub meta: &'a Cell<u64>,
 }
 
@@ -75,8 +41,6 @@ impl Links {
     }
 }
 
-/// Where a tree's nodes and keys are, and where it keeps its first and
-/// last nodes (which the scheduler reads directly).
 pub(crate) trait Tree {
     fn node(&self, t: Paddr) -> Node<'_>;
     fn key(&self, t: Paddr) -> u64;
@@ -90,14 +54,12 @@ fn height<T: Tree>(tr: &T, t: Paddr) -> u64 {
     if t == 0 { 0 } else { tr.node(t).meta.get() }
 }
 
-/// Whether `t`, being inserted (`first`: before equals), goes before `at`.
 #[inline(always)]
 fn goes_before<T: Tree>(tr: &T, t: Paddr, at: Paddr, first: bool) -> bool {
     let (k, ka) = (tr.key(t), tr.key(at));
     if first { k <= ka } else { k < ka }
 }
 
-/// Put `new` where `old` hangs from `parent` (0: the root).
 #[inline(always)]
 fn replace_child<T: Tree>(tr: &T, parent: Paddr, old: Paddr, new: Paddr) {
     if parent == 0 {
@@ -118,8 +80,6 @@ fn set_height<T: Tree>(tr: &T, t: Paddr) -> u64 {
     h
 }
 
-/// Rotate `x` down to the left (its right child takes its place); returns
-/// the node now in its place.
 fn rotate_left<T: Tree>(tr: &T, x: Paddr) -> Paddr {
     let nx = tr.node(x);
     let y = nx.right.get();
@@ -137,7 +97,6 @@ fn rotate_left<T: Tree>(tr: &T, x: Paddr) -> Paddr {
     y
 }
 
-/// The mirror of [`rotate_left`].
 fn rotate_right<T: Tree>(tr: &T, x: Paddr) -> Paddr {
     let nx = tr.node(x);
     let y = nx.left.get();
@@ -155,8 +114,6 @@ fn rotate_right<T: Tree>(tr: &T, x: Paddr) -> Paddr {
     y
 }
 
-/// Bring the subtree at `t` back into balance if a side is two taller;
-/// returns the node now in its place, its height set.
 fn balance<T: Tree>(tr: &T, t: Paddr) -> Paddr {
     let n = tr.node(t);
     let (l, r) = (n.left.get(), n.right.get());
@@ -179,9 +136,6 @@ fn balance<T: Tree>(tr: &T, t: Paddr) -> Paddr {
     }
 }
 
-/// Restore heights and balance from `t` up, after a change below it, as
-/// far as a subtree's height changed: above the first one whose height is
-/// what it was, nothing did.
 fn rebalance<T: Tree>(tr: &T, mut t: Paddr) {
     while t != 0 {
         let before = tr.node(t).meta.get();
@@ -193,7 +147,6 @@ fn rebalance<T: Tree>(tr: &T, mut t: Paddr) {
     }
 }
 
-/// The node after `t` in order (0: none).
 pub(crate) fn next<T: Tree>(tr: &T, t: Paddr) -> Paddr {
     let mut r = tr.node(t).right.get();
     if r != 0 {
@@ -211,7 +164,6 @@ pub(crate) fn next<T: Tree>(tr: &T, t: Paddr) -> Paddr {
     p
 }
 
-/// The node before `t` in order (0: none).
 fn prev<T: Tree>(tr: &T, t: Paddr) -> Paddr {
     let mut l = tr.node(t).left.get();
     if l != 0 {
@@ -229,8 +181,6 @@ fn prev<T: Tree>(tr: &T, t: Paddr) -> Paddr {
     p
 }
 
-/// Insert `t` (in no tree), after every node of an equal key or, with
-/// `first`, before them.
 #[inline]
 pub(crate) fn insert<T: Tree>(tr: &T, t: Paddr, first: bool) {
     let n = tr.node(t);
@@ -245,8 +195,6 @@ pub(crate) fn insert<T: Tree>(tr: &T, t: Paddr, first: bool) {
         tr.last().set(t);
         return;
     }
-    // The usual cases, a new last or a new first: the last node has no
-    // right child and the first no left one, so it hangs there.
     let parent = if !goes_before(tr, t, last, first) {
         tr.node(last).right.set(t);
         tr.last().set(t);
@@ -263,8 +211,6 @@ pub(crate) fn insert<T: Tree>(tr: &T, t: Paddr, first: bool) {
     grown_under(tr, parent);
 }
 
-/// Insert `t` (in no tree), whose key is no less than every key in the
-/// tree, last: what a yield does, without comparing.
 #[inline(always)]
 pub(crate) fn push_last<T: Tree>(tr: &T, t: Paddr) {
     let n = tr.node(t);
@@ -284,9 +230,6 @@ pub(crate) fn push_last<T: Tree>(tr: &T, t: Paddr) {
     grown_under(tr, last);
 }
 
-/// A leaf was just hung under `parent`. A parent that had a child already
-/// is no taller now. A leaf is now two tall and still balanced (one child,
-/// a leaf): what is above it may have grown.
 #[inline(always)]
 fn grown_under<T: Tree>(tr: &T, parent: Paddr) {
     let p = tr.node(parent);
@@ -299,8 +242,6 @@ fn grown_under<T: Tree>(tr: &T, parent: Paddr) {
     }
 }
 
-/// Hang `t` where it goes among the nodes, neither first nor last; returns
-/// its parent.
 #[inline(never)]
 fn insert_inside<T: Tree>(tr: &T, t: Paddr, first: bool) -> Paddr {
     let mut at = tr.root().top.get();
@@ -315,7 +256,6 @@ fn insert_inside<T: Tree>(tr: &T, t: Paddr, first: bool) -> Paddr {
     }
 }
 
-/// Take `t` (in the tree) out of it.
 pub(crate) fn remove<T: Tree>(tr: &T, t: Paddr) {
     if tr.first().get() == t {
         pop(tr);
@@ -328,12 +268,9 @@ pub(crate) fn remove<T: Tree>(tr: &T, t: Paddr) {
     let (l, r, up) = (n.left.get(), n.right.get(), n.up.get());
     let from;
     if l == 0 || r == 0 {
-        // At most one child: it takes `t`'s place.
         replace_child(tr, up, t, if l != 0 { l } else { r });
         from = up;
     } else {
-        // Two: the next node in order (the leftmost of the right subtree,
-        // which has no left child) takes `t`'s place.
         let mut s = r;
         while tr.node(s).left.get() != 0 {
             s = tr.node(s).left.get();
@@ -358,15 +295,12 @@ pub(crate) fn remove<T: Tree>(tr: &T, t: Paddr) {
     rebalance(tr, from);
 }
 
-/// Take the first node out and return it (0: the tree is empty).
 #[inline(always)]
 pub(crate) fn pop<T: Tree>(tr: &T) -> Paddr {
     let t = tr.first().get();
     if t == 0 {
         return 0;
     }
-    // The first node has no left child: its right subtree, if any, takes
-    // its place, and the next is the leftmost there, or its parent.
     let n = tr.node(t);
     let (r, up) = (n.right.get(), n.up.get());
     replace_child(tr, up, t, r);
@@ -388,8 +322,6 @@ pub(crate) fn pop<T: Tree>(tr: &T) -> Paddr {
     t
 }
 
-/// Whether the tree is well formed: parent links, heights, balance, order,
-/// first and last, at most `most` nodes. For tests and fuzzing.
 pub(crate) fn check<T: Tree>(tr: &T, most: usize) -> Result<usize, &'static str> {
     fn walk<T: Tree>(tr: &T, t: Paddr, up: Paddr, n: &mut usize, most: usize) -> Result<u64, &'static str> {
         if t == 0 {
@@ -430,8 +362,6 @@ pub(crate) fn check<T: Tree>(tr: &T, most: usize) -> Result<usize, &'static str>
     if tr.first().get() != f || tr.last().get() != l {
         return Err("an ordered tree's first or last node is wrong");
     }
-    // The in-order walk is in order: a child's key against its parent's
-    // does not say it for nodes further apart.
     let (mut t, mut last) = (f, 0);
     while t != 0 {
         if tr.key(t) < last {
@@ -497,9 +427,6 @@ mod tests {
         v
     }
 
-    /// Random insertions (after or before equals) and removals against a
-    /// list kept in order the way the scheduler's list was: same order,
-    /// and the tree well formed after every step.
     #[test]
     fn matches_an_ordered_list() {
         let (n, ops) = if cfg!(miri) { (24, 60) } else { (300, 20_000) };
@@ -540,8 +467,6 @@ mod tests {
         assert_eq!(pop(&a), 0);
     }
 
-    /// Ten thousand nodes in rising order stay a tree of height at most
-    /// 1.44 log2(n): no insertion walks far.
     #[test]
     fn stays_shallow() {
         let n = if cfg!(miri) { 64 } else { 10_000 };

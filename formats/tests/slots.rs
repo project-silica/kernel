@@ -56,7 +56,6 @@ mod tests {
             assert!(w[0].0 + w[0].1 <= w[1].0 && w[1].0 % ALIGN == 0);
         }
         assert!(l.cmdline.0 + l.cmdline.1 <= l.total);
-        // An archive and a command line may be empty; a kernel may not.
         assert!(Layout::new(sig, 1, 0, 0).is_some());
         assert_eq!(Layout::new(sig, 0, 0, 0), None);
         assert_eq!(Layout::new(sig - 1, 1, 0, 0), None);
@@ -80,7 +79,6 @@ mod tests {
                 assert_eq!(State::decode(&d), None, "bit {bit}");
             }
         }
-        // A trial of the active slot is no state, whoever summed it.
         let mut c = State { generation: 1, active: 1, trial: None, tries: 0 }.encode();
         c[25] = 1;
         let sum = Blake2s::new().update(&c[..32]).finish();
@@ -98,8 +96,6 @@ mod tests {
         assert_eq!(State::pick([None, None]), (None, 0));
     }
 
-    /// Boot after boot of a trial that never says it is healthy: it gets
-    /// its boots, then the active slot boots for good.
     #[test]
     fn a_trial_that_never_comes_up_is_given_up() {
         let mut s = State::FIRST.try_other();
@@ -130,12 +126,10 @@ mod tests {
 
     #[test]
     fn a_refused_slot_leaves_the_other_and_two_refused_leave_none() {
-        // The trial does not verify: the active slot boots, the trial is over.
         let s = State::FIRST.try_other().boot().write.unwrap();
         let (after, slot) = s.refused(1, None).unwrap();
         assert_eq!((slot, after.active, after.trial), (0, 0, None));
         assert_eq!(after.refused(0, Some(1)), None);
-        // The active slot does not verify: the other one is what there is.
         let (after, slot) = State::FIRST.refused(0, None).unwrap();
         assert_eq!((slot, after.active, after.trial), (1, 1, None));
         assert_eq!(after.refused(1, Some(0)), None);

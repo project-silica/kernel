@@ -1,16 +1,3 @@
-//! Address spaces: four-level page tables whose table pages come from the
-//! AddressSpace object itself, and the list of frames mapped into each.
-//!
-//! An AddressSpace object of `2^bits` bytes is a header page, the root
-//! table, and `2^(bits-12) - 2` pages that become page tables on demand.
-//! When they run out, `Map` fails with `NoMemory`.
-//!
-//! An address space made for devices (`ASPACE_IO`) is the same object with
-//! tables in the IOMMU's format: the frames mapped in it are what the
-//! devices attached to it reach by DMA, at the addresses they are mapped
-//! at. Its first table page is put under the root's entry 0 when it is
-//! made, so an IOMMU that walks one level less can be pointed at it.
-
 use crate::cap::{FLAG_CACHED, FLAG_DEVICE, FLAG_KEPT, GROW_ASPACE, GROW_CSPACE, MAPPED, META_NOTICE, META_WATCHED, REAP_STEP};
 use crate::hal::{Cache, Hal};
 use crate::kernel::{Exit, Kernel};
@@ -19,17 +6,10 @@ use core::cell::Cell;
 use core::sync::atomic::{Ordering, fence};
 use silica_abi::{Error, GIGA_BITS, LARGE_BITS, ObjectType, PAGE_BITS, Rights};
 
-/// Temporary claim bit in a Frame slot's `badge` while `Map` holds a
-/// per-`AddressSpace` lock so two CPUs cannot map the same Frame slot into
-/// two different address spaces concurrently.
 pub(crate) const MAPPING_BUSY: u64 = 1 << 3;
 
-/// Number of VA-hashed 4 KiB mapping buckets in [`AsHeader::maps`].
 pub(crate) const MAP_BUCKETS: usize = 64;
 
-/// Header page of a Frame donated to expand an `AddressSpace` page-table pool
-/// (`Syscall::Grow`). Page 0 holds this header; pages `1..=pages` become page
-/// tables on demand.
 #[repr(C, align(64))]
 pub(crate) struct GrowAsChunk {
     pub(crate) slot: crate::cap::Slot,
@@ -39,80 +19,36 @@ pub(crate) struct GrowAsChunk {
 }
 impl KObj for GrowAsChunk {}
 
-/// Header page of an AddressSpace object.
-/// Hot fields (`bits`, `used`, `io`, `free`, `nfree`, `dead`, `only_cpu`)
-/// stay in the first cache line for `Map`/`Unmap` fast paths.
 #[repr(C, align(64))]
 pub struct AsHeader {
-    /// Size of the whole object in bits.
     pub(crate) bits: Cell<u64>,
-    /// Table pages handed out so far from the built-in pool.
     pub(crate) used: Cell<u64>,
-    /// Not 0: an address space for devices.
     pub(crate) io: Cell<u64>,
-    /// Devices attached to it (a device address space).
     pub(crate) attached: Cell<u64>,
-    /// Table pages given back (their mappings all gone), linked through
-    /// their first word, and how many: taken before new ones.
     pub(crate) free: Cell<Paddr>,
     pub(crate) nfree: Cell<u64>,
-    /// Not 0: its last capability is gone, and its frames' slots are let
-    /// go of a part at a time from the reap list (`drain_reap`), linked
-    /// through `reap_next`, while nothing can reuse its memory
-    /// ([`Kernel::reap_pending`]). A frame mapped in it is free to map
-    /// again meanwhile (`map_locked` lets go of it there).
     pub(crate) dead: Cell<u64>,
-    /// Processor affinity of threads ever configured/bound to this space:
-    /// `0` = none yet, `cpu + 1` = only `cpu`, `u64::MAX` = more than one CPU.
-    /// Updated only under `go_global()`, so `Unmap` and `Protect`, holding
-    /// their processor's lock, can prove no other CPU caches or runs in
-    /// this space. (`cpus` in one word, for the common case.)
     pub(crate) only_cpu: Cell<u64>,
-    /// Held to change the space's mappings: `Map`, `Unmap` and `Protect`,
-    /// until every processor has forgotten what they removed.
     pub(crate) lock: crate::lock::Lock,
-    /// The processors its threads may have run on, a bit each: those asked
-    /// to forget its mappings (`Kernel::shoot_down`). Updated as `only_cpu`.
     pub(crate) cpus: [Cell<u64>; crate::smp::MAX_CPUS.div_ceil(64)],
-    /// List of mapped frames larger than 4 KiB (`bits > PAGE_BITS`).
     pub(crate) large_maps: Cell<Paddr>,
-    /// Linked list of [`GrowAsChunk`] frames donated via `Syscall::Grow`,
-    /// and total unused table pages available across those chunks.
     pub(crate) grow_head: Cell<Paddr>,
     pub(crate) grow_pages: Cell<u64>,
-    /// Mapped 4 KiB frame capabilities hashed by page address.
     pub(crate) maps: [Cell<Paddr>; MAP_BUCKETS],
-    /// A device address space: accesses its devices were refused (by the
-    /// IOMMU), and a capability to the notification told of each, given
-    /// by whoever attached a device (`DeviceAttach`).
     pub(crate) faults: Cell<u64>,
     pub(crate) fault_note: crate::cap::Slot,
     pub(crate) reap_next: Cell<Paddr>,
-    /// The unmaps of a range that stopped part way (`unmap_range`), one a
-    /// thread, and how many are in use.
     pub(crate) sweeps: [Sweep; SWEEPS],
     pub(crate) nsweeps: Cell<u64>,
 }
 impl KObj for AsHeader {}
 
-/// Unmaps of a range stopped part way kept at once in one address space:
-/// a seventeenth, made beside sixteen others stopped in the same space,
-/// takes the oldest one's place (that call starts over), so only so many
-/// holders of the space's write right at once can hold one another back.
 pub(crate) const SWEEPS: usize = 16;
 
-/// Mappings a range's unmap removes before it tells the other processors.
 const UNMAP_BATCH: usize = 64;
 
-/// The most bytes a processor asked to forget mappings drops page by page:
-/// of more it drops all of the root.
 const FORGET_MOST: u64 = 16 * PAGE;
 
-/// An unmap of a range that stopped part way (`unmap_range`): the ticket
-/// of the thread making it (`Thread::sweep_ticket`; 0: unused), its range,
-/// the virtual address cursor it goes on from, and how many it unmapped.
-/// Because the cursor is a virtual address rather than a slot pointer,
-/// concurrent unmaps or `CapMove`s never invalidate a paused sweep.
 #[repr(C)]
 pub(crate) struct Sweep {
     pub(crate) ticket: Cell<u64>,
@@ -121,12 +57,9 @@ pub(crate) struct Sweep {
     pub(crate) at: Cell<u64>,
     pub(crate) n: Cell<u64>,
 }
-// The page's upper half is the architecture's (processors' identifiers, the
-// IOMMU's domain).
 const _: () = assert!(core::mem::size_of::<AsHeader>() <= 2048);
 
 impl AsHeader {
-    /// Where its fault notification's slot is, in the object at `a`.
     pub(crate) fn fault_note_slot(a: Paddr) -> Paddr {
         a + core::mem::offset_of!(AsHeader, fault_note) as u64
     }
@@ -144,7 +77,6 @@ fn map_head(h: &AsHeader, vaddr: u64, bits: u8) -> &Cell<Paddr> {
     if bits == PAGE_BITS { &h.maps[va_bucket(vaddr)] } else { &h.large_maps }
 }
 
-/// A set of processors.
 #[derive(Clone, Copy)]
 struct Cpus([u64; crate::smp::MAX_CPUS.div_ceil(64)]);
 
@@ -234,7 +166,6 @@ impl<H: Hal> Kernel<H> {
         built_in - h.used.get() + h.nfree.get() + h.grow_pages.get()
     }
 
-    /// Make the new AddressSpace object at `a` one for devices.
     pub(crate) fn init_io_space(&self, a: Paddr) {
         let h = self.aspace(a);
         h.io.set(1);
@@ -243,10 +174,6 @@ impl<H: Hal> Kernel<H> {
         self.hal.io_clean(&self.phys, a + PAGE, (2 * PAGE) as usize);
     }
 
-    /// The level frames of `2^bits` bytes are mapped at in an address
-    /// space (`io`: one for devices), and the bytes one entry there maps (a
-    /// power of two). Inlined: out of line, the page fault paid for a
-    /// division by the step its caller could no longer see.
     #[inline(always)]
     fn leaf(&self, bits: u8, io: bool) -> (u8, u64) {
         if bits < LARGE_BITS {
@@ -260,8 +187,6 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// The device with identity `id` reaches memory through the device
-    /// address space `a` from now on (0: reaches nothing).
     pub(crate) fn attach(&self, id: u64, a: Paddr) -> Result<(), Error> {
         let old = self.hal.io_attach(&self.phys, id, if a == 0 { 0 } else { a + PAGE })?;
         if old != 0 {
@@ -275,13 +200,11 @@ impl<H: Hal> Kernel<H> {
         Ok(())
     }
 
-    /// Walk to the requested level, stopping at a missing entry or a leaf.
     fn walk(&self, a: Paddr, va: u64, level: u8) -> (&Cell<u64>, u8) {
         let (p, at) = self.walk_to(a, va, level);
         (self.phys.word(p), at)
     }
 
-    /// [`Kernel::walk`], giving where the entry is.
     #[inline(always)]
     fn walk_to(&self, a: Paddr, va: u64, level: u8) -> (Paddr, u8) {
         let mut table = a + PAGE;
@@ -297,14 +220,6 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// Check both overlap and table capacity without changing the address
-    /// space. Each missing subtree is counted once, even for a frame that
-    /// crosses several table boundaries. Inlined into `map`, its one
-    /// caller: the call measured 23 instructions on the page fault's path.
-    /// Returns the walk to `va` (where its entry is, and at what level the
-    /// walk stopped), which nothing changes before `map` uses it: `map`
-    /// does not walk to its first address twice. `va < end` (a frame is
-    /// never empty).
     #[inline(always)]
     fn check_map(&self, a: Paddr, mut va: u64, end: u64, level: u8) -> Result<(Paddr, u8), Error> {
         let h = self.aspace(a);
@@ -330,9 +245,6 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// Map the frame in slot `fs` at `vaddr` in address space `a`.
-    /// Holds only `AsHeader::lock` unless the caller already holds every lock
-    /// or there is one processor (no global `Kernel::structure` bottleneck).
     pub(crate) fn map(&self, a: Paddr, fs: Paddr, vaddr: u64, rights: Rights) -> Result<(), Error> {
         if self.aspace(a).io.get() != 0 {
             return self.map_slow(a, fs, vaddr, rights, true, false, 0, false);
@@ -340,7 +252,6 @@ impl<H: Hal> Kernel<H> {
         self.map_fast(a, fs, vaddr, rights)
     }
 
-    /// Map a user frame with extended flags (`MAP_WRITE_COMBINE`, `MAP_PKEY_*`, `MAP_GUARDED`).
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -374,11 +285,6 @@ impl<H: Hal> Kernel<H> {
         self.map_slow(a, fs, vaddr, rights, false, wc, pkey, guarded)
     }
 
-    /// Record that a thread uses address space `a`: on its processor `cpu`,
-    /// or on any its scheduling context `sc` (0: none yet) lets an idle one
-    /// take it to (`try_steal`, which records nothing). Called wherever a
-    /// thread gets a space, a processor or a context (under `go_global()`
-    /// or boot).
     pub(crate) fn aspace_used_on(&self, a: Paddr, cpu: usize, sc: Paddr) {
         let h = self.aspace(a);
         let mask = if sc != 0 { self.sched(sc).cpu_mask.get() } else { 0 };
@@ -426,8 +332,6 @@ impl<H: Hal> Kernel<H> {
         r
     }
 
-    /// Cold error/dead-detach handling for a Frame slot that already has a
-    /// status bit set in `badge`.
     #[cold]
     #[inline(never)]
     fn map_check_busy_or_dead(&self, fs: Paddr, raw_badge: u64, shared: bool) -> Result<(), Error> {
@@ -444,10 +348,6 @@ impl<H: Hal> Kernel<H> {
         Ok(())
     }
 
-    /// Make frame slot `fs`, still listed in a destroyed address space,
-    /// unmapped. Several processors may do so at once for frames of one
-    /// space (`shared`: this one does not hold every lock), mapping them
-    /// anew or unmapping them, so its list is changed under one lock.
     #[cold]
     #[inline(never)]
     fn forget_dead(&self, fs: Paddr, shared: bool) {
@@ -466,8 +366,6 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// Fast path for normal 4 KiB user RAM mappings (`!IO && !WC`), keeping the
-    /// page fault path tight with zero multi-page / `IO` / `WC` register pressure.
     #[inline(always)]
     fn map_locked_ram<const SHARED: bool>(&self, a: Paddr, fs: Paddr, vaddr: u64, rights: Rights) -> Result<(), Error> {
         let slot = self.slot(fs);
@@ -698,16 +596,12 @@ impl<H: Hal> Kernel<H> {
             false
         };
         let tables = if still_used { 0 } else { self.prune(a, vaddr, vaddr + size, level, true) };
-        // Nothing is cached of an address space no device uses.
         if h.attached.get() != 0 {
             self.hal.io_flush_range(&self.phys, a + PAGE, vaddr, bits, tables);
         }
         self.unlink_mapping(h, fs, vaddr, bits);
     }
 
-    /// Return a split large-leaf subtree below `table` (at `level`, `0` or `1`)
-    /// to `h.free` after clearing its entries. Only called when `Protect`
-    /// previously split a 2 MiB or 1 GiB leaf into child page tables.
     #[cold]
     #[inline(never)]
     fn free_subtree(&self, h: &AsHeader, table: Paddr, level: u8) {
@@ -737,8 +631,6 @@ impl<H: Hal> Kernel<H> {
         self.phys.word(p).set(0);
     }
 
-    /// `Unmap` of the frame in slot `fs`, for thread `t`: holding the lock
-    /// of the address space it is mapped in.
     pub(crate) fn unmap_frame(&self, t: Paddr, fs: Paddr) -> Exit {
         if self.ncpu() == 1 {
             self.unmap_slot(fs);
@@ -764,8 +656,6 @@ impl<H: Hal> Kernel<H> {
     fn unmap_frame_locked(&self, t: Paddr, fs: Paddr, a: Paddr, h: &AsHeader) -> Exit {
         let slot = self.slot(fs);
         let badge = slot.badge.load_acquire();
-        // Another processor may have unmapped it since, and mapped it
-        // somewhere else: then the call is made again.
         if badge & MAPPED == 0 || slot.frame_aspace() != a {
             return Exit::Preempted;
         }
@@ -784,25 +674,16 @@ impl<H: Hal> Kernel<H> {
         Exit::Done
     }
 
-    /// Whether thread `t`, about to remove or tighten mappings of an address
-    /// space used on other processors, must wait for its context's share of
-    /// the time spent stopping them ([`Kernel::throttled`]).
     fn must_wait_to_ask(&self, t: Paddr) -> bool {
         !H::BROADCAST_TLB && self.throttled(self.me(), t)
     }
 
-    /// Whether a processor other than this one may have used address space
-    /// `h` (none has one for devices).
     #[inline(always)]
     fn used_elsewhere(&self, h: &AsHeader) -> bool {
         let only = h.only_cpu.get();
         only != 0 && only != self.hal.cpu() as u64 + 1
     }
 
-    /// Remove the mappings of `frames`, slots mapped in address space `a`,
-    /// whose lock is held: the entries first, then every processor forgets
-    /// them, and only then is a frame let go of (another processor may map
-    /// it elsewhere from that moment).
     fn unmap_batch(&self, a: Paddr, h: &AsHeader, frames: &[Paddr]) {
         let of = |fs: Paddr| {
             let slot = self.slot(fs);
@@ -830,9 +711,6 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// Mappings of address space `a` in `[lo, hi)` were removed or tightened
-    /// holding its lock: no processor uses them after this, nor one of the
-    /// others that may have used it (`elsewhere`, [`Kernel::used_elsewhere`]).
     #[inline(always)]
     fn forget_everywhere(&self, a: Paddr, lo: u64, hi: u64, elsewhere: bool) {
         if elsewhere {
@@ -842,8 +720,6 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// Clear the entries that map a frame of `2^bits` bytes at `vaddr` of
-    /// address space `a`, giving back the tables that empties.
     #[inline(always)]
     fn clear_frame(&self, a: Paddr, h: &AsHeader, vaddr: u64, bits: u8) {
         let (level, step) = self.leaf(bits, false);
@@ -870,9 +746,6 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// Remove the mapping made through the frame capability in slot `fs`,
-    /// holding every lock: the other processors are told once, before this
-    /// entry lets go of them ([`Kernel::shoot_later`]).
     pub(crate) fn unmap_slot(&self, fs: Paddr) {
         let slot = self.slot(fs);
         let Some(cap) = slot.cap() else { return };
@@ -892,11 +765,6 @@ impl<H: Hal> Kernel<H> {
         self.unlink_mapping(h, fs, vaddr, cap.bits);
     }
 
-    /// Atomically update PTE permissions for `[vaddr, vaddr + len)` in user
-    /// address space `a` without unmapping (`Syscall::Protect`).
-    ///
-    /// Made by thread `t`, holding the space's lock. When it returns `Done`
-    /// no processor uses a right this took away.
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -910,7 +778,6 @@ impl<H: Hal> Kernel<H> {
         pkey: u8,
         guarded: bool,
     ) -> Result<Exit, Error> {
-        // No access, or to read, and then to write or to execute, but not both.
         const NONE: u8 = Rights::NONE.0;
         const READ: u8 = Rights::READ.0;
         const WRITE: u8 = READ | Rights::WRITE.0;
@@ -961,8 +828,6 @@ impl<H: Hal> Kernel<H> {
     #[allow(clippy::too_many_arguments)]
     fn protect_locked(&self, t: Paddr, a: Paddr, start: u64, end: u64, new_rights: Rights, pkey: u8, guarded: bool) -> Result<Exit, Error> {
         let h = self.aspace(a);
-        // Pass 1: validate every page is mapped, frame capability rights subsume
-        // `new_rights`, and enough table pages exist for any partial large-leaf splits.
         let mut needed_tables = 0u64;
         let mut changes = false;
         let mut va = start;
@@ -983,8 +848,6 @@ impl<H: Hal> Kernel<H> {
             let leaf_start = va & !(span - 1);
             let leaf_end = leaf_start + span;
             if at > 0 && (va > leaf_start || end < leaf_end) {
-                // Splitting this large leaf: need 1 table for 2 MiB; for 1 GiB
-                // need 1 L1 table plus 1 L0 table per partially covered 2 MiB slice.
                 needed_tables += 1;
                 if at > 1 {
                     let sub_start = va.max(leaf_start);
@@ -1005,15 +868,11 @@ impl<H: Hal> Kernel<H> {
         if needed_tables > Self::available_tables(h) {
             return Err(Error::NoMemory);
         }
-        // Every change is for every processor to hear of: one that kept a
-        // right taken away would let a thread use the page, and one without
-        // a right given would have it fault there.
         let tell = changes || needed_tables > 0;
         let elsewhere = self.used_elsewhere(h);
         if tell && elsewhere && self.must_wait_to_ask(t) {
             return Ok(Exit::Blocked);
         }
-        // Pass 2: atomically update PTEs (splitting partial large leaves first).
         va = start;
         while va < end {
             let (p, at) = self.walk_to(a, va, 0);
@@ -1026,7 +885,6 @@ impl<H: Hal> Kernel<H> {
             let leaf_end = leaf_start + span;
             if at > 0 && (va > leaf_start || end < leaf_end) {
                 self.split_leaf(a, h, p, at, pa, cur_rights, max_rights, cache, cur_pkey, cur_guarded);
-                // Re-walk the newly split level on the next iteration.
                 continue;
             }
             if cur_rights != new_rights || cur_pkey != pkey || cur_guarded != guarded {
@@ -1044,8 +902,6 @@ impl<H: Hal> Kernel<H> {
         Ok(Exit::Done)
     }
 
-    /// Split a level-`at` (`1`: 2 MiB, `2`: 1 GiB) leaf PTE at `p` into 512
-    /// level-`at - 1` leaves preserving its existing rights, max_rights, cache, pkey, and BTI guard.
     #[allow(clippy::too_many_arguments)]
     fn split_leaf(
         &self,
@@ -1071,8 +927,6 @@ impl<H: Hal> Kernel<H> {
         self.phys.word(p).set(H::pte_table(table));
     }
 
-    /// Donate an unmapped normal RAM Frame (`bits >= 13`, sole cap, `READ|WRITE`)
-    /// to expand `AddressSpace` `a`'s page-table pool (`Syscall::Grow`).
     #[cold]
     #[inline(never)]
     pub(crate) fn grow_aspace(&self, a: Paddr, fs: Paddr) -> Result<(), Error> {
@@ -1100,7 +954,6 @@ impl<H: Hal> Kernel<H> {
         }
         let chunk_pa = fcap.obj;
         self.phys.zero(chunk_pa, PAGE);
-        // Move the Frame capability into the chunk's embedded slot 0.
         self.move_slot(fs, chunk_pa);
         let chunk = self.phys.obj::<GrowAsChunk>(chunk_pa);
         chunk.slot.badge.set(GROW_ASPACE);
@@ -1114,10 +967,6 @@ impl<H: Hal> Kernel<H> {
         Ok(())
     }
 
-    /// Called from `clear_slot` when a `GROW_ASPACE` chunk's ancestor Untyped
-    /// is revoked while its `AddressSpace` is still alive: safely tears down
-    /// `a`'s user mappings and evicts `a` before releasing the chunk's memory
-    /// so no dangling page-table pointers can ever survive.
     #[cold]
     #[inline(never)]
     pub(crate) fn detach_grow_aspace_chunk(&self, a: Paddr, chunk_pa: Paddr) {
@@ -1128,7 +977,6 @@ impl<H: Hal> Kernel<H> {
         if h.dead.get() != 0 {
             return;
         }
-        // Unlink `chunk_pa` from `h.grow_head`.
         let mut prev = 0u64;
         let mut cur = h.grow_head.get();
         while cur != 0 {
@@ -1144,8 +992,6 @@ impl<H: Hal> Kernel<H> {
             prev = cur;
             cur = nxt;
         }
-        // Evict `a` from all CPUs / IOMMU, forget all mappings, and reset root
-        // page tables so no PTE references any table page from `chunk_pa`.
         if h.io.get() != 0 {
             if h.attached.get() != 0 {
                 self.hal.io_flush(&self.phys, a + PAGE);
@@ -1162,13 +1008,11 @@ impl<H: Hal> Kernel<H> {
                 me.dirty.set(true);
             }
             self.evict(a + PAGE);
-            // Clear user half of root table (entries 0..256); kernel half stays.
             self.phys.zero(a + PAGE, 256 * 8);
             h.used.set(0);
         }
         h.free.set(0);
         h.nfree.set(0);
-        // Forget all mapped Frame slots cleanly.
         let mut dummy = 0u64;
         for b in &h.maps {
             while b.get() != 0 {
@@ -1181,7 +1025,6 @@ impl<H: Hal> Kernel<H> {
             dummy += 1;
         }
         let _ = dummy;
-        // Reset remaining grow chunks' usage counters and recompute `grow_pages`.
         let mut total = 0u64;
         let mut c = h.grow_head.get();
         while c != 0 {
@@ -1193,13 +1036,6 @@ impl<H: Hal> Kernel<H> {
         h.grow_pages.set(total);
     }
 
-    /// The IOMMU refused accesses of the devices named by `sids` (source
-    /// identifiers): each one's device address space counts it (`Inspect`)
-    /// and its fault notification, if its attacher gave one, is signalled.
-    /// Called by the architecture's fault interrupt holding this
-    /// processor's lock; `space_of` finds a device's space as
-    /// [`Hal::io_attach`] named it, looked up again holding every lock (it
-    /// may have been destroyed since the fault was recorded).
     pub fn device_faults(&self, sids: &[u32], space_of: impl Fn(u32) -> Paddr) {
         if sids.is_empty() {
             return;
@@ -1225,9 +1061,6 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// `Unmap` of a range for thread `t`: remove every mapping of address
-    /// space `a` that overlaps `start` to `end`, each whole, whoever holds
-    /// its frame, and give the caller how many. Holds the space's lock.
     #[cold]
     #[inline(never)]
     pub(crate) fn unmap_range(&self, t: Paddr, a: Paddr, start: u64, end: u64) -> Exit {
@@ -1244,7 +1077,6 @@ impl<H: Hal> Kernel<H> {
                     self.thread(t).regs[H::ARG[0]].set(n);
                     Exit::Done
                 }
-                // Made again where it stopped.
                 None => Exit::Preempted,
             }
         };
@@ -1254,19 +1086,6 @@ impl<H: Hal> Kernel<H> {
         exit
     }
 
-    /// The work of [`Kernel::unmap_range`]: how many mappings went, or
-    /// `None` when it stopped part way.
-    ///
-    /// Page-table-directed (`SPEC.md` §5.1): walks the 4-level page table
-    /// across `[start, end)`, skipping unmapped subtrees in O(1) at the
-    /// highest empty level and looking up each present leaf's frame slot in
-    /// its 2 MiB VA bucket (`AsHeader::maps`) or `large_maps` without ever
-    /// scanning unrelated mappings. The other processors are told of a batch
-    /// of mappings at a time. It stops, saving its VA cursor in [`Sweep`],
-    /// when that used up its context's share of such time, and every
-    /// [`REAP_STEP`] steps if an interrupt is pending or a processor waited
-    /// for a lock since it last looked (this space's lock, or this
-    /// processor's).
     fn unmap_overlaps(&self, t: Paddr, a: Paddr, start: u64, end: u64) -> Option<u64> {
         let h = self.aspace(a);
         let th = self.thread(t);
@@ -1291,8 +1110,6 @@ impl<H: Hal> Kernel<H> {
             return Some(from.map_or(0, |(_, n)| n));
         }
         if start == end {
-            // Match the half-open overlap predicate `fva < end && fend > start`
-            // for a zero-length point strictly inside an existing mapping.
             let (p, _) = self.walk_to(a, first_va, 0);
             if H::pte_present(self.phys.word(p).get())
                 && let Some((fs, fend)) = self.find_mapped_slot(h, first_va)
@@ -1349,11 +1166,7 @@ impl<H: Hal> Kernel<H> {
         Some(n)
     }
 
-    /// Keep where thread `th`'s unmap of `start` to `end` stopped: at virtual
-    /// address `at`, `n` unmapped so far. In a free place of the space's,
-    /// else the oldest one's (that call starts over).
     fn keep_sweep(&self, h: &AsHeader, th: &crate::thread::Thread, start: u64, end: u64, at: u64, n: u64) {
-        // (Calls in different spaces run at once.)
         let ticket = self.sweep_tickets.fetch_add(1, Ordering::Relaxed) + 1;
         let w = match h.sweeps.iter().find(|w| w.ticket.get() == 0) {
             Some(w) => {
@@ -1370,8 +1183,6 @@ impl<H: Hal> Kernel<H> {
         th.sweep_ticket.set(ticket);
     }
 
-    /// A table page for address space `a`: one given back, else a new one
-    /// from its pool (the caller has checked there is one, `check_map`).
     #[inline(always)]
     fn take_table(&self, a: Paddr, h: &AsHeader) -> Paddr {
         let f = h.free.get();
@@ -1412,27 +1223,15 @@ impl<H: Hal> Kernel<H> {
         unreachable!("check_map/protect verified available_tables before take_table")
     }
 
-    /// Entries of `level` in `[start, end)` of address space `a` were just
-    /// cleared: each table on their walks below the root that holds nothing
-    /// any more is unlinked from its parent and given back, lowest first so
-    /// that its parent may be empty in turn. A device space's first table,
-    /// under the root's entry 0 from its making, stays (`init_io_space`).
-    /// Returns what the highest table given back translated, as a power of
-    /// two of bytes; 0 when none was.
     #[cold]
     #[inline(never)]
     fn prune(&self, a: Paddr, start: u64, end: u64, level: u8, io: bool) -> u8 {
         let mut freed = 0;
         let h = self.aspace(a);
-        // One table of leaves at a time: the walk to it gives every table
-        // above it, and the first that still holds something ends the look
-        // upward (nothing above a live table is empty).
         let span = 1u64 << (PAGE_BITS as u32 + 9 * (level as u32 + 1));
         let mut v = start;
         while v < end {
             let chunk_end = end.min((v & !(span - 1)).saturating_add(span));
-            // The entries naming each table on the walk, root down: at
-            // levels 3, 2 and 1 (only those above the leaves are used).
             let mut parents = [None; 4];
             let mut table = a + PAGE;
             for at in (level + 1..=3).rev() {
@@ -1448,8 +1247,6 @@ impl<H: Hal> Kernel<H> {
                 let Some(parent_pa) = parents[l as usize + 1] else { break };
                 let parent = self.phys.word(parent_pa);
                 let table = H::pte_addr(parent.get());
-                // The entries of this table in the range: cleared at the
-                // leaves' level, maybe not above it.
                 let shift = PAGE_BITS as u32 + 9 * l as u32;
                 let (lo, hi) = ((v >> shift) & 511, ((chunk_end - 1) >> shift) & 511);
                 if (io && table == a + 2 * PAGE) || !self.table_empty(table, lo, hi, l == level) {
@@ -1459,12 +1256,6 @@ impl<H: Hal> Kernel<H> {
                 if io {
                     self.hal.io_clean(&self.phys, parent_pa, 8);
                 }
-                // The link is written into the freed table, which a
-                // processor of this space running in user mode may still
-                // walk until the flush that follows (a device until its
-                // invalidation): it reads as an entry that is not there in
-                // every format (a page's address: bit 0, present or valid,
-                // clear), so it can only fault, as the empty entry would.
                 let link = h.free.get();
                 debug_assert!(!H::pte_present(link) && link & (PAGE - 1) == 0);
                 self.phys.word(table).set(link);
@@ -1477,20 +1268,12 @@ impl<H: Hal> Kernel<H> {
         freed
     }
 
-    /// Whether the page at `p` is all zero: eight words at a time, so a
-    /// table that empties costs a pass of plain loads, once per table.
     #[cold]
     #[inline(never)]
     fn page_zero(&self, p: Paddr) -> bool {
         (0..PAGE / 64).all(|c| (0..8).fold(0, |acc, i| acc | self.phys.word(p + c * 64 + i * 8).get()) == 0)
     }
 
-    /// Whether the table at `table` holds no entry, its entries `lo..=hi`
-    /// being the ones just looked at (`cleared`: known to be 0). Looked at
-    /// outward from those, alternately above and below: a table being
-    /// unmapped in order, either way, has a live entry beside the cleared
-    /// ones until it is empty, so this costs a read or two per unmapping
-    /// and a whole table only when it really is empty.
     fn table_empty(&self, table: Paddr, lo: u64, hi: u64, cleared: bool) -> bool {
         let live = |i: u64| self.phys.word(table + i * 8).get() != 0;
         if !cleared && (lo..=hi).any(live) {
@@ -1513,11 +1296,6 @@ impl<H: Hal> Kernel<H> {
         true
     }
 
-    /// Let go of the frames still mapped in the destroyed address space `a`
-    /// (`dead`), counting each in `steps`: every [`REAP_STEP`] of them it
-    /// asks whether to stop ([`Kernel::must_pause`]) and returns `false`,
-    /// the rest still listed in the space. Its tables are not touched: no
-    /// processor runs on them any more (`finalise_aspace`).
     pub(crate) fn forget_maps(&self, a: Paddr, steps: &mut u64) -> bool {
         let h = self.aspace(a);
         for b in &h.maps {
@@ -1544,8 +1322,6 @@ impl<H: Hal> Kernel<H> {
         true
     }
 
-    /// Take frame slot `s` off the list of address space `h` (destroyed) and
-    /// make it unmapped.
     fn forget_mapping(&self, h: &AsHeader, s: Paddr) {
         let slot = self.slot(s);
         let vaddr = slot.frame_vaddr();
@@ -1553,7 +1329,6 @@ impl<H: Hal> Kernel<H> {
         self.unlink_mapping(h, s, vaddr, bits);
     }
 
-    /// The last capability to address space `a` is gone: its frames become unmapped.
     pub(crate) fn finalise_aspace(&self, a: Paddr) {
         let h = self.aspace(a);
         h.dead.set(1);
@@ -1575,8 +1350,6 @@ impl<H: Hal> Kernel<H> {
             }
             self.evict(a + PAGE);
         }
-        // Release all page-table frames donated via `Syscall::Grow` now that
-        // no CPU or IOMMU can walk these tables.
         let mut c = h.grow_head.replace(0);
         h.grow_pages.set(0);
         while c != 0 {
@@ -1588,17 +1361,7 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// Address space `root` is destroyed and its memory may be reused as
-    /// soon as this returns: no other processor may still run on it. Where a
-    /// root maps the kernel too ([`Hal::KERNEL_IN_ROOT`]), one that has it
-    /// loaded runs the kernel through it out of user mode as well (idle, or
-    /// waiting for its lock, which this entry holds), so each such processor
-    /// is asked to leave it, kicked (out of user mode, out of a halt, out of
-    /// its watch: into waiting for its lock), and answers there; this waits
-    /// for every answer. Elsewhere it is enough that it is out of user mode:
-    /// it drops the root when it has its lock (`Cpu::flush`).
     fn evict(&self, root: Paddr) {
-        // This covers anything left to tell of that root (`shoot_later`).
         if self.me().shoot.get() == root {
             self.me().shoot.set(0);
             self.me().shoot_lo.set(0);
@@ -1619,7 +1382,6 @@ impl<H: Hal> Kernel<H> {
                 self.hal.tlb_forget(root, i);
             }
         }
-        // All asked before any is waited for: they leave at once.
         for (i, cpu) in self.others() {
             if cpu.runs_on(root) {
                 if H::KERNEL_IN_ROOT {
@@ -1660,8 +1422,6 @@ impl<H: Hal> Kernel<H> {
         me.shoot_hi.set(if size <= FORGET_MOST { end } else { u64::MAX });
     }
 
-    /// Tell the other processors of what this global entry unmapped
-    /// ([`Kernel::shoot_later`]). Called holding every lock.
     #[inline(always)]
     pub(crate) fn shoot_pending(&self) {
         let me = self.me();
@@ -1675,8 +1435,6 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// Capabilities to address spaces went (`clear_slot`): each other
-    /// processor looks again at what it should have loaded.
     #[cold]
     #[inline(never)]
     fn reload_others(&self) {
@@ -1688,16 +1446,6 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// Mappings `[lo, hi)` (`hi` `u64::MAX`: any) of address space `root`
-    /// were removed or tightened: when this returns, no other processor uses
-    /// a translation it cached of them. Holding the space's lock or every
-    /// lock, but none that the others need to answer. One that has the root
-    /// loaded is asked ([`Shoot`]), interrupted and waited for, unless it
-    /// idles; for one that has not, its next load of the root starts with
-    /// nothing cached. This one drops its own meanwhile, unless it has
-    /// (`here`: a call that holds only the space's lock, and pays for the
-    /// time it interrupts others here, however often it does; one holding
-    /// every lock pays for all of it, [`Kernel::spent_global`]).
     #[cold]
     #[inline(never)]
     fn shoot_down(&self, root: Paddr, lo: u64, hi: u64, here: bool) {
@@ -1711,26 +1459,18 @@ impl<H: Hal> Kernel<H> {
         let me = self.hal.cpu();
         let mut on = Cpus::of(&self.aspace(root - PAGE).cpus);
         on.remove(me);
-        // The entries are cleared before anyone is looked at: one that
-        // loads the root after its look loads it without them.
         fence(Ordering::SeqCst);
         let mut off = on;
         off.retain(|i| !self.cpus.get(i).runs_on(root));
         if !off.is_empty() {
             off.each(|i| self.hal.tlb_forget(root, i));
-            // One that was just loading the root either finds it forgotten,
-            // and loads it afresh (`Hal::switch_thread`), or is seen here.
             fence(Ordering::SeqCst);
             on.retain(|i| !off.has(i) || self.cpus.get(i).runs_on(root));
         }
         let mut first = on;
         first.retain(|i| self.cpus.get(i).asked.ask(root, lo, hi, FORGET_MOST));
-        // An idle one looks at what it was asked before it runs a program
-        // (`Kernel::idle_over`).
         on.retain(|i| !self.cpus.get(i).idle.load(Ordering::Acquire));
         if here {
-            // Until now this has held nobody up: what it is charged for
-            // begins here.
             self.me().global_from.set(self.hal.now());
         }
         let mut asked = false;
@@ -1749,8 +1489,6 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// Wait until processor `i` has forgotten what it was asked to, or
-    /// idles. It may be waiting for this one's answer, so that is given.
     fn await_answer(&self, i: usize) {
         let (me, cpu) = (self.me(), self.cpus.get(i));
         let ticket = cpu.asked.last();
@@ -1762,12 +1500,10 @@ impl<H: Hal> Kernel<H> {
         }
     }
 
-    /// How many devices are attached to the device address space `a`, for tests.
     pub fn attached_to(&self, a: Paddr) -> u64 {
         self.aspace(a).attached.get()
     }
 
-    /// The physical address `vaddr` maps to in `a`, for tests and the loader of the root task.
     pub fn translate(&self, a: Paddr, vaddr: u64) -> Option<Paddr> {
         let (entry, level) = self.walk(a, vaddr, 0);
         let value = entry.get();

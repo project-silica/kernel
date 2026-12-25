@@ -1,23 +1,9 @@
-//! Ed25519 signatures (RFC 8032): the classical half of the boot
-//! signature. Verification is strict: a signature whose `S` is not below
-//! the group's order, or a key or `R` that is not the one encoding of a
-//! point, is refused, so each signature has one form.
-//!
-//! No allocation. Verification works on public data. Signing (feature
-//! `sign`, for the tool that signs an image where it is built) walks the
-//! scalar with a selection that does not branch on its bits.
 #![allow(clippy::needless_range_loop)]
 
 use crate::sha512::Sha512;
 
-/// A public key.
 pub const PUBLIC_KEY: usize = 32;
-/// A signature: `R`, then `S`.
 pub const SIGNATURE: usize = 64;
-
-// ---------------------------------------------------------------------------
-// Field arithmetic mod p = 2^255 - 19 (5 x 51-bit limbs)
-// ---------------------------------------------------------------------------
 
 const MASK51: u64 = (1 << 51) - 1;
 
@@ -26,11 +12,8 @@ struct Fe([u64; 5]);
 
 const FE_ZERO: Fe = Fe([0, 0, 0, 0, 0]);
 const FE_ONE: Fe = Fe([1, 0, 0, 0, 0]);
-/// d = -121665 / 121666 mod p.
 const FE_D: Fe = Fe([929955233495203, 466365720129213, 1662059464998953, 2033849074728123, 1442794654840575]);
-/// 2 * d mod p.
 const FE_2D: Fe = Fe([1859910466990425, 932731440258426, 1072319116312658, 1815898335770999, 633789495995903]);
-/// sqrt(-1) = 2^((p-1)/4) mod p.
 const FE_SQRT_M1: Fe = Fe([1718705420411056, 234908883556509, 2233514472574048, 2117202627021982, 765476049583133]);
 
 impl Fe {
@@ -61,7 +44,6 @@ impl Fe {
     }
 
     fn sub(self, o: Self) -> Self {
-        // Add 2*p so every limb subtraction stays non-negative (inputs < 2^52).
         Self::reduce([
             self.0[0] + 0xFFFFFFFFFFFDA - o.0[0],
             self.0[1] + 0xFFFFFFFFFFFFE - o.0[1],
@@ -125,7 +107,6 @@ impl Fe {
         self
     }
 
-    /// Compute `self^((p-5)/8)` = `self^(2^252 - 3)`.
     fn pow22523(self) -> Self {
         let t0 = self.sq();
         let t1 = t0.pow_sq(2);
@@ -143,7 +124,6 @@ impl Fe {
         t12.pow_sq(2).mul(self)
     }
 
-    /// Multiplicative inverse `self^(p-2) mod p`.
     fn inv(self) -> Self {
         let t0 = self.sq();
         let t1 = t0.pow_sq(2);
@@ -163,7 +143,6 @@ impl Fe {
 
     fn to_bytes(self) -> [u8; 32] {
         let mut l = Self::reduce(self.0).0;
-        // Conditionally subtract p = [2^51 - 19, 2^51 - 1, ..., 2^51 - 1].
         let mut q = (l[0] + 19) >> 51;
         q = (l[1] + q) >> 51;
         q = (l[2] + q) >> 51;
@@ -196,7 +175,6 @@ impl Fe {
         out
     }
 
-    /// Decode a 255-bit little-endian field element, rejecting values >= p.
     fn from_bytes_strict(b: &[u8; 32]) -> Option<Self> {
         let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
         let w1 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
@@ -209,7 +187,6 @@ impl Fe {
             ((w2 >> 25) | (w3 << 39)) & MASK51,
             (w3 >> 12) & MASK51,
         ];
-        // Reject non-canonical y >= 2^255 - 19.
         if l[1] == MASK51 && l[2] == MASK51 && l[3] == MASK51 && l[4] == MASK51 && l[0] >= MASK51 - 18 {
             return None;
         }
@@ -221,10 +198,6 @@ impl Fe {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Extended twisted Edwards curve points (a = -1)
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy)]
 struct Point {
     x: Fe,
@@ -235,14 +208,12 @@ struct Point {
 
 const IDENTITY: Point = Point { x: FE_ZERO, y: FE_ONE, z: FE_ONE, t: FE_ZERO };
 
-/// RFC 8032 §5.1 encoded basepoint B (y = 4/5 mod p, x positive/even).
 const BASE_BYTES: [u8; 32] = [
     0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
     0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
 ];
 
 impl Point {
-    /// Complete unified addition (works for doubling and identity too).
     fn add(self, o: Self) -> Self {
         let a = self.y.sub(self.x).mul(o.y.sub(o.x));
         let b = self.y.add(self.x).mul(o.y.add(o.x));
@@ -323,11 +294,6 @@ impl Point {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Scalar arithmetic mod L = 2^252 + 27742317777372353535851937790883648493
-// ---------------------------------------------------------------------------
-
-/// L in 4 little-endian 64-bit limbs.
 const L: [u64; 4] = [0x5812_631a_5cf5_d3ed, 0x14de_f9de_a2f7_9cd6, 0x0000_0000_0000_0000, 0x1000_0000_0000_0000];
 
 fn is_canonical_scalar(s: &[u8; 32]) -> bool {
@@ -348,7 +314,6 @@ fn is_canonical_scalar(s: &[u8; 32]) -> bool {
     false
 }
 
-/// Reduce a little-endian byte slice (up to 64 bytes) modulo L.
 fn reduce_mod_l(bytes: &[u8]) -> [u8; 32] {
     let mut r = [0u64; 5];
     for &byte in bytes.iter().rev() {
@@ -359,7 +324,6 @@ fn reduce_mod_l(bytes: &[u8]) -> [u8; 32] {
                 *limb = (*limb << 1) | carry;
                 carry = next;
             }
-            // Branchless conditional subtract L if r >= L.
             let mut diff = [0u64; 5];
             let mut borrow = 0u128;
             for i in 0..4 {
@@ -383,7 +347,6 @@ fn reduce_mod_l(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Compute `(a * b + c) mod L` where `a`, `b`, `c` are 32-byte little-endian scalars.
 #[cfg(any(test, feature = "sign"))]
 fn mul_add_mod_l(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
     let to_limbs = |x: &[u8; 32]| -> [u64; 4] {
@@ -425,8 +388,6 @@ fn mul_add_mod_l(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
     reduce_mod_l(&bytes)
 }
 
-/// Whether `signature` is `key`'s over the message whose parts are
-/// `message`, in order.
 pub fn verify(key: &[u8; PUBLIC_KEY], message: &[&[u8]], signature: &[u8; SIGNATURE]) -> bool {
     let (r_bytes, s_bytes) = signature.split_at(32);
     let r_bytes: &[u8; 32] = r_bytes.try_into().expect("32 bytes were split off");
@@ -441,17 +402,13 @@ pub fn verify(key: &[u8; PUBLIC_KEY], message: &[&[u8]], signature: &[u8; SIGNAT
         h.update(part);
     }
     let k = reduce_mod_l(&h.finish());
-    // S*B = R + k*A, compared as encodings.
     Point::basepoint().scalar_mul(s_bytes).to_bytes() == r.add(a.scalar_mul(&k)).to_bytes()
 }
 
-/// Making keys and signatures: for the tool that signs an image on the
-/// machine that builds it, never for the loader.
 #[cfg(any(test, feature = "sign"))]
 pub mod sign {
     use super::*;
 
-    /// What a key is made from: 32 secret bytes.
     pub const SEED: usize = 32;
 
     fn clamp(h: &[u8]) -> [u8; 32] {
@@ -462,13 +419,10 @@ pub mod sign {
         a
     }
 
-    /// The public key of the key made from `seed`.
     pub fn public_key(seed: &[u8; SEED]) -> [u8; PUBLIC_KEY] {
         Point::basepoint().scalar_mul(&clamp(&crate::sha512::hash(&[seed]))).to_bytes()
     }
 
-    /// The signature of the key made from `seed` over the message whose
-    /// parts are `message`, in order.
     pub fn sign(seed: &[u8; SEED], message: &[&[u8]]) -> [u8; SIGNATURE] {
         let digest = crate::sha512::hash(&[seed]);
         let a = clamp(&digest);

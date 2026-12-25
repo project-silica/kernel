@@ -1,14 +1,8 @@
-//! The processor features Silica requires (`kernel_core::amd64::check`),
-//! decided from CPUID tables of processors it must refuse and accept.
-
 mod support;
 
 use kernel_core::amd64::{Leaf, check};
 use std::collections::HashMap;
 
-/// A processor as CPUID describes it: the AMD64 v3 baseline with NX, an
-/// invariant TSC, x2APIC and XSAVE (a Haswell, say), less what `off` names
-/// as (leaf, register, bit), plus what `on` adds.
 fn cpu(off: &[(u32, usize, u32)], on: &[(u32, usize, u32)]) -> impl Fn(u32, u32) -> Leaf {
     let mut t: HashMap<u32, Leaf> = HashMap::new();
     t.insert(0, [0xD, 0, 0, 0]);
@@ -54,20 +48,11 @@ fn comparing_counters_requires_a_fresh_sample_and_a_bounded_interval() {
     assert!(!check(0, u64::MAX), "a stopped publisher cannot hold boot forever");
 }
 
-/// A processor the hypervisor does not run beside the boot processor (a
-/// host with more virtual processors runnable than real ones) gets no
-/// window short enough to judge: that is no evidence its counter
-/// disagrees. Before, a second of such windows refused it, and a guest on
-/// a loaded host came up without it (a hosted runner, 2026-12-05: "could
-/// not verify timestamp synchronization on 1 processor(s)").
 #[test]
 fn windows_too_long_to_judge_do_not_refuse_a_processor() {
     use core::cell::Cell;
     use kernel_core::amd64::counters_agree;
     let hz = 100_000u64;
-    // In step with the boot processor throughout; for its first `crowded`
-    // ticks each read of its counter comes 10 ticks after the last (it is
-    // descheduled between any two), past the 5-tick window.
     let check = |crowded: u64, offset: i64| {
         let ticks = Cell::new(0u64);
         counters_agree(
@@ -91,7 +76,6 @@ fn a_processor_without_avx_avx2_or_nx_is_refused_by_name() {
     assert_eq!(check(cpu(&[(0x8000_0001, 3, 20)], &[])).missing, Some("NX (no-execute pages)"));
     assert_eq!(check(cpu(&[(1, 2, 21)], &[])).missing, Some("x2APIC"));
     assert_eq!(check(cpu(&[(0x8000_0001, 2, 5)], &[])).missing, Some("LZCNT (AMD64 v3)"));
-    // A processor whose CPUID stops before leaf 7 has no AVX2.
     let old = cpu(&[], &[]);
     let short = move |l: u32, s: u32| if l == 0 { [1, 0, 0, 0] } else { old(l, s) };
     assert_eq!(check(short).missing, Some("AVX2 (AMD64 v3)"));
@@ -119,12 +103,6 @@ fn an_iommu_unit_that_cannot_be_driven_confines_nothing() {
     assert_eq!(unit_use(0xFED9_0800, 1, limit, 0, 32), U::Unreachable);
 }
 
-/// A device of segment 0 is translated only where a driven unit covers it:
-/// a unit that covers every device no other names (INCLUDE_PCI_ALL), or a
-/// device scope naming it, or naming the bridge it is below. QEMU's units
-/// name every device on bus 0 and each root port as a sub-hierarchy; a
-/// device none of them reaches is translated by no unit (the review of
-/// 2026-11-27: every device of segment 0 was taken to be translated).
 #[test]
 fn only_a_device_a_driven_unit_covers_is_confined() {
     use kernel_core::amd64::{MAX_PATH, Scope, covered};
@@ -134,8 +112,6 @@ fn only_a_device_a_driven_unit_covers_is_confined() {
         s
     };
     let id = |bus: u32, dev: u32, func: u32| bus << 8 | dev << 3 | func;
-    // Bus 0: an endpoint at 00:01.0, a root port at 00:02.0 with buses 1 to
-    // 3 below it, and on bus 1 a switch's port 01:00.0 leading to bus 2.
     let bridge = |bus: u8, devfn: u8| match (bus, devfn) {
         (0, 0x10) => Some((1, 3)),
         (1, 0x00) => Some((2, 2)),
@@ -150,7 +126,6 @@ fn only_a_device_a_driven_unit_covers_is_confined() {
     assert!(covered(id(1, 0, 0), false, &scopes, bridge) && covered(id(3, 31, 7), false, &scopes, bridge), "the buses below it");
     assert!(!covered(id(4, 0, 0), false, &scopes, bridge), "a bus past the bridge's subordinate");
     assert!(!covered(id(1, 0, 0), false, &[scope(false, 0, &[(2, 0)])], bridge), "below a bridge named only as an endpoint");
-    // A path that crosses a bridge: 00:02.0, then 01:00.0, then 02:05.0.
     let deep = [scope(false, 0, &[(2, 0), (0, 0), (5, 0)])];
     assert!(covered(id(2, 5, 0), false, &deep, bridge));
     assert!(!covered(id(1, 5, 0), false, &deep, bridge), "the last element is on the bridge's secondary bus, not the first's");
@@ -161,13 +136,6 @@ fn only_a_device_a_driven_unit_covers_is_confined() {
     assert!(!covered(id(0, 1, 0), false, &[], bridge), "no scope and no unit covering the rest: nothing");
 }
 
-/// A bridge whose buses are not numbered (secondary 0, as an empty root
-/// port's may be) leads nowhere: a path crossing it names nothing, and a
-/// sub-hierarchy below it holds no bus. Crossing one fell back to bus 0,
-/// so a scope through an unnumbered 00:02.0 to (5, 0) covered 00:05.0
-/// (the review of 2026-11-27). Each crossing needs the bridge's buses
-/// below its own (`at < secondary <= subordinate`), as the device
-/// manager's scan requires.
 #[test]
 fn a_path_through_an_unnumbered_bridge_reaches_nothing() {
     use kernel_core::amd64::{Scope, covered};
@@ -180,25 +148,17 @@ fn a_path_through_an_unnumbered_bridge_reaches_nothing() {
     let unnumbered = |bus: u8, devfn: u8| ((bus, devfn) == (0, 0x10)).then_some((0, 0));
     assert!(!covered(id(0, 5, 0), false, &[scope(false, &[(2, 0), (5, 0)])], unnumbered), "a path through an unnumbered bridge");
     assert!(!covered(id(0, 1, 0), false, &[scope(true, &[(2, 0)])], unnumbered), "below an unnumbered bridge");
-    // Buses that go backwards or upside down are no more numbered.
     let backwards = |bus: u8, devfn: u8| ((bus, devfn) == (3, 0x10)).then_some((2, 5));
     let mut s = scope(false, &[(2, 0), (5, 0)]);
     s.start_bus = 3;
     assert!(!covered(id(2, 5, 0), false, &[s], backwards), "a secondary bus at or before the bridge's own");
     let inverted = |bus: u8, devfn: u8| ((bus, devfn) == (0, 0x10)).then_some((4, 2));
     assert!(!covered(id(3, 0, 0), false, &[scope(true, &[(2, 0)])], inverted), "a subordinate bus before the secondary");
-    // Numbered, the same scopes reach what is below.
     let numbered = |bus: u8, devfn: u8| ((bus, devfn) == (0, 0x10)).then_some((1, 1));
     assert!(covered(id(1, 5, 0), false, &[scope(false, &[(2, 0), (5, 0)])], numbered));
     assert!(covered(id(1, 0, 0), false, &[scope(true, &[(2, 0)])], numbered));
 }
 
-/// Configuration space is at the MCFG window's base plus the bus's own
-/// offset: the base is bus 0's address even when the window starts at a
-/// later bus (PCI Firmware Specification 3.2, table 4-3). Counting from the
-/// window's first bus read another bus's devices (the review of
-/// 2026-11-27). A bus outside every window has none; a window is used only
-/// where its buses lie inside the kernel's physical map.
 #[test]
 fn configuration_space_is_found_from_bus_zero_s_address() {
     use kernel_core::amd64::{ecam_address, ecam_window_fits};
@@ -230,27 +190,20 @@ fn fault_msi_uses_extended_dest_id_with_eime() {
     assert_eq!(fault_msi(u32::MAX, true, 0xF1), None);
 }
 
-/// Tiger Lake-LP (Intel NUC11PAQ) exposes two segment-0 DRHDs: DRHD0 scoped
-/// explicitly to Iris Xe iGPU `00:02.0` and DRHD1 with `INCLUDE_PCI_ALL`
-/// covering xHCI (`00:14.0`), HDA (`00:1f.3`), NVMe, and I225-V behind root
-/// ports. Every segment-0 endpoint is covered while segment 1 remains excluded.
 #[test]
 fn tiger_lake_dual_drhd_covers_igpu_and_pch_devices() {
     use kernel_core::amd64::{MAX_PATH, Scope, covered};
     let mut path = [(0u8, 0u8); MAX_PATH];
-    path[0] = (2, 0); // 00:02.0 iGPU
+    path[0] = (2, 0);
     let igpu = Scope { sub: false, start_bus: 0, path, len: 1 };
     let no_bridges = |_, _| None;
     let id = |seg: u32, bus: u32, dev: u32, func: u32| seg << 16 | bus << 8 | dev << 3 | func;
-    // DRHD0 alone covers only iGPU 00:02.0.
     assert!(covered(id(0, 0, 2, 0), false, &[igpu], no_bridges));
     assert!(!covered(id(0, 0, 0x14, 0), false, &[igpu], no_bridges));
-    // With DRHD1 INCLUDE_PCI_ALL, iGPU + xHCI + HDA + bridged I225-V/NVMe are covered.
     assert!(covered(id(0, 0, 2, 0), true, &[igpu], no_bridges));
     assert!(covered(id(0, 0, 0x14, 0), true, &[igpu], no_bridges));
     assert!(covered(id(0, 0, 0x1f, 3), true, &[igpu], no_bridges));
     assert!(covered(id(0, 2, 0, 0), true, &[igpu], no_bridges));
-    // Segment 1 stays excluded until multi-segment VT-d lands.
     assert!(!covered(id(1, 0, 0, 0), true, &[igpu], no_bridges));
 }
 
@@ -258,18 +211,14 @@ fn tiger_lake_dual_drhd_covers_igpu_and_pch_devices() {
 fn resolve_scope_sid_walks_single_and_multi_hop_bridges() {
     use kernel_core::amd64::resolve_scope_sid;
     let bridge = |bus: u8, devfn: u8| match (bus, devfn) {
-        (0, 0xE0) => Some((1, 4)), // 00:1c.0 -> secondary bus 1, sub 4
-        (1, 0x00) => Some((2, 3)), // 01:00.0 -> secondary bus 2, sub 3
-        (0, 0xF0) => Some((0, 0)), // unnumbered bridge
+        (0, 0xE0) => Some((1, 4)),
+        (1, 0x00) => Some((2, 3)),
+        (0, 0xF0) => Some((0, 0)),
         _ => None,
     };
-    // Single-hop I/O APIC or endpoint directly on bus 0 (00:1f.0).
     assert_eq!(resolve_scope_sid(0, &[(0x1f, 0)], bridge), Some(0x00F8));
-    // Two-hop through root port 00:1c.0 -> 01:00.1.
     assert_eq!(resolve_scope_sid(0, &[(0x1c, 0), (0, 1)], bridge), Some(0x0101));
-    // Three-hop through root port 00:1c.0 -> switch 01:00.0 -> I/O APIC 02:05.2.
     assert_eq!(resolve_scope_sid(0, &[(0x1c, 0), (0, 0), (5, 2)], bridge), Some(0x022A));
-    // Unnumbered bridge or empty path returns None.
     assert_eq!(resolve_scope_sid(0, &[(0x1e, 0), (0, 0)], bridge), None);
     assert_eq!(resolve_scope_sid(0, &[], bridge), None);
     assert_eq!(resolve_scope_sid(0, &[(32, 0)], bridge), None);
@@ -278,7 +227,6 @@ fn resolve_scope_sid_walks_single_and_multi_hop_bridges() {
 #[test]
 fn llc_shift_reads_amd_topoext_and_intel_leaf_4() {
     use kernel_core::amd64::llc_shift;
-    // Intel: leaf 4 reports L1 (sharing 2), L2 (sharing 2), L3 (sharing 16 -> shift 4).
     let intel = |leaf: u32, sub: u32| match (leaf, sub) {
         (0, 0) => [0x16, 0, 0, 0],
         (0x8000_0000, 0) => [0x8000_0008, 0, 0, 0],
@@ -289,8 +237,6 @@ fn llc_shift_reads_amd_topoext_and_intel_leaf_4() {
     };
     assert_eq!(llc_shift(intel), 4);
 
-    // AMD Zen: leaf 4 is empty, TOPOEXT (0x8000_0001:ECX[22]) + 0x8000_001D
-    // reports L3 shared by 8 threads -> shift 3.
     let amd = |leaf: u32, sub: u32| match (leaf, sub) {
         (0, 0) => [0xD, 0, 0, 0],
         (0x8000_0000, 0) => [0x8000_001E, 0, 0, 0],
@@ -306,33 +252,21 @@ fn llc_shift_reads_amd_topoext_and_intel_leaf_4() {
 #[test]
 fn tiger_lake_multi_unit_dmar_keeps_interrupt_remapping_when_igpu_lacks_ir() {
     use kernel_core::amd64::ir_policy_enabled;
-    // Tiger Lake: DRHD #0 (iGPU, !include_all, !ioapic, IR=false) +
-    // DRHD #1 (PCIe + I/O APIC, include_all=true, ioapic=true, IR=true).
     assert!(ir_policy_enabled(&[(false, false, false), (true, true, true)]));
-    // If the INCLUDE_PCI_ALL unit lacks IR, machine-wide IR stays off.
     assert!(!ir_policy_enabled(&[(false, false, true), (true, false, false)]));
-    // If an I/O APIC unit lacks IR, machine-wide IR stays off.
     assert!(!ir_policy_enabled(&[(false, true, false), (true, false, true)]));
-    // No unit with IR -> off.
     assert!(!ir_policy_enabled(&[(true, true, false)]));
 }
 
 #[test]
 fn rmrr_slpt_pages_bounds_table_allocation() {
     use kernel_core::amd64::rmrr_slpt_pages;
-    // 64 MiB 2 MiB-aligned range with 4-level + 2 MiB superpages: 1 PML4 + 1 PDPT + 1 PD = 3 pages.
     assert_eq!(rmrr_slpt_pages(&[(0x7A00_0000, 0x7E00_0000)], true, true), 3);
-    // Same range with 3-level + 2 MiB superpages: 1 PDPT + 1 PD = 2 pages.
     assert_eq!(rmrr_slpt_pages(&[(0x7A00_0000, 0x7E00_0000)], false, true), 2);
-    // Unaligned 128 KiB USB RMRR: 1 PML4 + 1 PDPT + 1 PD + 1 PT = 4 pages.
     assert_eq!(rmrr_slpt_pages(&[(0x7A00_1000, 0x7A02_1000)], true, true), 4);
-    // Without 2 MiB superpages, 4 MiB needs 1 PML4 + 1 PDPT + 1 PD + 2 PTs = 5 pages.
     assert_eq!(rmrr_slpt_pages(&[(0x7A00_0000, 0x7A40_0000)], true, false), 5);
 }
 
-/// Ranges mapped to themselves, in both vendors' formats, walked back: every
-/// page of them translates to itself, no page beside them translates, and the
-/// tables taken are never more than were planned.
 #[test]
 fn an_identity_map_holds_the_ranges_and_nothing_else() {
     use kernel_core::amd_vi;
@@ -343,7 +277,6 @@ fn an_identity_map_holds_the_ranges_and_nothing_else() {
     let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
     let ranges = [(0x7A00_1000, 0x7A02_1000), (0x7A20_0000, 0x7A60_3000), (0x7A3F_F000, 0x7A41_0000), (0xFF_FFFF_F000, 0x100_0000_1000)];
     for (amd, top) in [(false, 3u8), (true, 3), (false, 2)] {
-        // Three levels reach 512 GiB.
         let ranges = if top == 3 { &ranges[..] } else { &ranges[..3] };
         for large in [false, true] {
             let planned = rmrr_slpt_pages(ranges, top == 3, large);
@@ -366,7 +299,6 @@ fn an_identity_map_holds_the_ranges_and_nothing_else() {
                             return None;
                         }
                         if amd {
-                            // What the unit itself reads of the entry.
                             let next = if level == 0 || e & 1 << 7 != 0 { 0 } else { level as u64 };
                             assert_eq!(e >> 9 & 7, next);
                         }
@@ -393,7 +325,6 @@ fn an_identity_map_holds_the_ranges_and_nothing_else() {
 #[test]
 fn bounded_fault_drain_stops_storming_device() {
     use kernel_core::amd64::{MAX_FAULT_PASSES, drain_faults_bounded};
-    // Normal single fault: cleared on pass 0, pass 1 sees none -> returns true.
     let mut pending = 1u32;
     let mut visits = 0usize;
     let drained = drain_faults_bounded(4, |i| {
@@ -408,7 +339,6 @@ fn bounded_fault_drain_stops_storming_device() {
     assert!(drained);
     assert_eq!(visits, 8);
 
-    // Perpetual storm: capped strictly at MAX_FAULT_PASSES * fault_count visits, returns false.
     let mut storm_visits = 0usize;
     let drained = drain_faults_bounded(4, |_| {
         storm_visits += 1;
@@ -422,12 +352,10 @@ fn bounded_fault_drain_stops_storming_device() {
 fn tiger_lake_dual_drhd_unit_remaps_distinguishes_igpu_from_pcie() {
     use kernel_core::amd64::{MAX_PATH, Scope, UnitIr, ir_policy_enabled, unit_remaps};
     let mut path = [(0u8, 0u8); MAX_PATH];
-    path[0] = (2, 0); // 00:02.0 iGPU
+    path[0] = (2, 0);
     let scopes = [Scope { sub: false, start_bus: 0, path, len: 1 }];
     let units = [
-        // DRHD #0: graphics-only, ECAP.IR == 0.
         UnitIr { segment: 0, include_all: false, remap: false, scope_start: 0, scope_end: 1 },
-        // DRHD #1: INCLUDE_PCI_ALL + I/O APIC, ECAP.IR == 1 && ECAP.EIM == 1.
         UnitIr { segment: 0, include_all: true, remap: true, scope_start: 1, scope_end: 1 },
     ];
     let global_ir = ir_policy_enabled(&[(false, false, false), (true, true, true)]);
@@ -436,25 +364,19 @@ fn tiger_lake_dual_drhd_unit_remaps_distinguishes_igpu_from_pcie() {
     let bdf = |seg: u64, bus: u64, dev: u64, func: u64| seg << 16 | bus << 8 | dev << 3 | func;
     let no_bridges = |_, _| None;
 
-    // iGPU 00:02.0 is behind non-IR DRHD #0 -> MUST NOT get remappable MSI.
     assert!(!unit_remaps(bdf(0, 0, 2, 0), global_ir, &units, &scopes, no_bridges));
-    // PCIe / PCH devices fall through to DRHD #1 (INCLUDE_PCI_ALL, IR=true).
-    assert!(unit_remaps(bdf(0, 0, 0x14, 0), global_ir, &units, &scopes, no_bridges)); // xHCI
-    assert!(unit_remaps(bdf(0, 0, 0x1f, 3), global_ir, &units, &scopes, no_bridges)); // HDA
-    assert!(unit_remaps(bdf(0, 1, 0, 0), global_ir, &units, &scopes, no_bridges)); // NVMe
-    assert!(unit_remaps(bdf(0, 0, 2, 1), global_ir, &units, &scopes, no_bridges)); // other function
-    // Non-segment-0 devices are never remapped.
+    assert!(unit_remaps(bdf(0, 0, 0x14, 0), global_ir, &units, &scopes, no_bridges));
+    assert!(unit_remaps(bdf(0, 0, 0x1f, 3), global_ir, &units, &scopes, no_bridges));
+    assert!(unit_remaps(bdf(0, 1, 0, 0), global_ir, &units, &scopes, no_bridges));
+    assert!(unit_remaps(bdf(0, 0, 2, 1), global_ir, &units, &scopes, no_bridges));
     assert!(!unit_remaps(bdf(1, 0, 0x14, 0), global_ir, &units, &scopes, no_bridges));
-    // When global IR is disabled, no unit remaps.
     assert!(!unit_remaps(bdf(0, 0, 0x14, 0), false, &units, &scopes, no_bridges));
 
-    // When DRHD #0 also supports IR, iGPU remaps too.
     let all_ir = [UnitIr { remap: true, ..units[0] }, units[1]];
     assert!(unit_remaps(bdf(0, 0, 2, 0), true, &all_ir, &scopes, no_bridges));
 
-    // Sub-hierarchy scope (Type 2) on a non-IR unit covers downstream buses.
     let mut rp_path = [(0u8, 0u8); MAX_PATH];
-    rp_path[0] = (1, 0); // root port 00:01.0 -> buses 1..=3
+    rp_path[0] = (1, 0);
     let sub_scopes = [Scope { sub: true, start_bus: 0, path: rp_path, len: 1 }];
     let bridge = |bus: u8, devfn: u8| ((bus, devfn) == (0, 1 << 3)).then_some((1, 3));
     assert!(!unit_remaps(bdf(0, 0, 1, 0), true, &units, &sub_scopes, bridge));
@@ -468,22 +390,18 @@ fn rmrr_budget_overflow_fails_closed() {
     let budget = RmrrBudget { max_entries: 4, max_devs: 2, max_pages: 10 };
     let mut sids = [0u16; 2];
 
-    // Valid bindings: iGPU 00:02.0 (64 MiB 2 MiB-aligned -> 3 pages) + xHCI 00:14.0 (128 KiB -> 4 pages) = 7 pages.
     let ok_bindings = [(0x0010, 0x7A00_0000, 0x7E00_0000), (0x00A0, 0x7E00_1000, 0x7E02_1000)];
     let (ndevs, pages) = plan_rmrr_pages(&ok_bindings, false, budget, true, true, &mut sids).unwrap();
     assert_eq!((ndevs, pages), (2, 7));
     assert_eq!(&sids[..ndevs], &[0x0010, 0x00A0]);
 
-    // Entry count overflow (either via flag or slice length) fails closed.
     assert_eq!(plan_rmrr_pages(&ok_bindings, true, budget, true, true, &mut sids), Err(RmrrBudgetError::TooManyEntries));
     let five = [(0x0010, 0x1000, 0x2000); 5];
     assert_eq!(plan_rmrr_pages(&five, false, budget, true, true, &mut sids), Err(RmrrBudgetError::TooManyEntries));
 
-    // Distinct device overflow fails closed.
     let three_devs = [(0x0010, 0x1000, 0x2000), (0x00A0, 0x2000, 0x3000), (0x00B0, 0x3000, 0x4000)];
     assert_eq!(plan_rmrr_pages(&three_devs, false, budget, true, true, &mut sids), Err(RmrrBudgetError::TooManyDevices));
 
-    // SLPT page budget overflow fails closed with exact needed count (never silently clamped).
     let tight = RmrrBudget { max_entries: 4, max_devs: 2, max_pages: 6 };
     assert_eq!(
         plan_rmrr_pages(&ok_bindings, false, tight, true, true, &mut sids),
@@ -496,23 +414,21 @@ fn wave2_topology_and_mwait_cpuid_helpers() {
     use kernel_core::amd64::{core_kind, mwait_info, smt_shift};
     use silica_abi::root::{CPU_KIND_EFFICIENCY, CPU_KIND_STANDARD};
 
-    // Intel 0x1F SMT shift = 1 (2 threads/core), hybrid E-core (0x20), MWAIT C1..C6.
     let intel_ecore = |leaf: u32, sub: u32| -> [u32; 4] {
         match (leaf, sub) {
             (0, 0) => [0x1F, 0, 0, 0],
             (1, 0) => [0, 0, 1 << 3, 0],
-            (5, 0) => [64, 64, 0x3, 0x0111_1110], // C1..C6 supported
-            (7, 0) => [0, 0, 0, 1 << 15],         // Hybrid
-            (0x1A, 0) => [0x20 << 24, 0, 0, 0],   // Atom / E-core
-            (0x1F, 0) => [1, 2, 1 << 8, 0],       // SMT level, shift 1
+            (5, 0) => [64, 64, 0x3, 0x0111_1110],
+            (7, 0) => [0, 0, 0, 1 << 15],
+            (0x1A, 0) => [0x20 << 24, 0, 0, 0],
+            (0x1F, 0) => [1, 2, 1 << 8, 0],
             _ => [0; 4],
         }
     };
     assert_eq!(smt_shift(intel_ecore), 1);
     assert_eq!(core_kind(intel_ecore), CPU_KIND_EFFICIENCY);
-    assert_eq!(mwait_info(intel_ecore), Some(0x50)); // C6 -> hint (6 - 1) << 4
+    assert_eq!(mwait_info(intel_ecore), Some(0x50));
 
-    // Under a hypervisor (ECX[31]), MWAIT is declined in favor of HLT.
     let hv = |leaf: u32, sub: u32| -> [u32; 4] {
         let mut r = intel_ecore(leaf, sub);
         if (leaf, sub) == (1, 0) {
@@ -522,12 +438,11 @@ fn wave2_topology_and_mwait_cpuid_helpers() {
     };
     assert_eq!(mwait_info(hv), None);
 
-    // Intel P-core (0x40), no MWAIT interrupt-break -> None.
     let intel_pcore = |leaf: u32, sub: u32| -> [u32; 4] {
         match (leaf, sub) {
             (0, 0) => [0x1A, 0, 0, 0],
             (1, 0) => [0, 0, 1 << 3, 0],
-            (5, 0) => [64, 64, 0x1, 0x0010], // missing ECX[1]
+            (5, 0) => [64, 64, 0x1, 0x0010],
             (7, 0) => [0, 0, 0, 1 << 15],
             (0x1A, 0) => [0x40 << 24, 0, 0, 0],
             (0x0B, 0) => [1, 2, 1 << 8, 0],
@@ -538,12 +453,11 @@ fn wave2_topology_and_mwait_cpuid_helpers() {
     assert_eq!(core_kind(intel_pcore), CPU_KIND_STANDARD);
     assert_eq!(mwait_info(intel_pcore), None);
 
-    // AMD TOPOEXT 0x8000_001E: 2 threads per core -> shift 1.
     let amd_smt = |leaf: u32, sub: u32| -> [u32; 4] {
         match (leaf, sub) {
             (0x8000_0000, 0) => [0x8000_001E, 0, 0, 0],
             (0x8000_0001, 0) => [0, 0, 1 << 22, 0],
-            (0x8000_001E, 0) => [0, 1 << 8, 0, 0], // threads_per_core - 1 = 1 -> 2
+            (0x8000_001E, 0) => [0, 1 << 8, 0, 0],
             _ => [0; 4],
         }
     };
@@ -555,24 +469,20 @@ fn wave2_topology_and_mwait_cpuid_helpers() {
 fn wave3_vtd_page_selective_iotlb_and_multi_segment() {
     use kernel_core::amd64::{UnitIr, covered_seg, unit_remaps, vtd_iotlb_desc};
 
-    // 4 KiB page-selective IOTLB descriptor: Type=2, G=3, DR=1, DW=1, DID=7, AM=0.
     let d4k = vtd_iotlb_desc(7, 0x0012_3456, 12, 9);
     assert_eq!(d4k[0], 2 | (3 << 4) | (1 << 6) | (1 << 7) | (7 << 16));
     assert_eq!(d4k[1], 0x0012_3000);
 
-    // 2 MiB page-selective IOTLB descriptor: AM=9, aligned to 2 MiB.
     let d2m = vtd_iotlb_desc(7, 0x0034_5000, 21, 9);
     assert_eq!(d2m[0], 2 | (3 << 4) | (1 << 6) | (1 << 7) | (7 << 16));
     assert_eq!(d2m[1], 0x0020_0000 | 9);
 
-    // When AM exceeds CAP.MAMV (e.g. MAMV=4) or range > 2 MiB, fall back to domain-wide (G=2).
     let dfall = vtd_iotlb_desc(7, 0x0020_0000, 21, 4);
     assert_eq!(dfall[0], 2 | (2 << 4) | (1 << 6) | (1 << 7) | (7 << 16));
     assert_eq!(dfall[1], 0);
     let d1g = vtd_iotlb_desc(7, 0x4000_0000, 30, 63);
     assert_eq!(d1g[0], 2 | (2 << 4) | (1 << 6) | (1 << 7) | (7 << 16));
 
-    // Multi-segment coverage and unit_remaps distinguish segment 0 vs segment 1.
     let bdf = |seg: u32, bus: u32, dev: u32, func: u32| seg << 16 | bus << 8 | dev << 3 | func;
     assert!(covered_seg(bdf(1, 0, 1, 0), 1, true, &[], |_, _| None));
     assert!(!covered_seg(bdf(0, 0, 1, 0), 1, true, &[], |_, _| None));
@@ -592,31 +502,29 @@ fn wave3_amd64_cpu_features_gates_avx512_pku_and_cet_by_os_state() {
     let rich_cpu = |leaf: u32, sub: u32| -> [u32; 4] {
         match (leaf, sub) {
             (0, 0) => [7, 0, 0, 0],
-            (1, 0) => [0, 0, (1 << 25) | (1 << 28), 0], // AES-NI | AVX
-            (7, 0) => [1, (1 << 5) | (1 << 16) | (1 << 30), (1 << 3) | (1 << 7) | (1 << 9), 1 << 20], // AVX2|AVX512F|BW, PKU|CET_SS|VAES, CET_IBT
-            (7, 1) => [1 << 5, 0, 0, 0],                                                              // AVX512_BF16
+            (1, 0) => [0, 0, (1 << 25) | (1 << 28), 0],
+            (7, 0) => [1, (1 << 5) | (1 << 16) | (1 << 30), (1 << 3) | (1 << 7) | (1 << 9), 1 << 20],
+            (7, 1) => [1 << 5, 0, 0, 0],
             (0x8000_0000, 0) => [0x8000_0001, 0, 0, 0],
-            (0x8000_0001, 0) => [0, 0, 1 << 5, 1 << 27], // LZCNT, RDTSCP
+            (0x8000_0001, 0) => [0, 0, 1 << 5, 1 << 27],
             _ => [0; 4],
         }
     };
 
-    // Without AVX-512 XCR0, CR4.PKE, or CR4.CET: those bits MUST be masked off.
     let gated = cpu_features(rich_cpu, 0b111, false, false);
-    assert_ne!(gated[0] & (1 << 25), 0); // AES-NI kept
-    assert_ne!(gated[1] & (1 << 5), 0); // AVX2 kept
-    assert_eq!(gated[1] & (1 << 16), 0); // AVX-512F masked
-    assert_eq!(gated[1] & (1u64 << (32 + 3)), 0); // PKU masked
-    assert_eq!(gated[1] & (1u64 << (32 + 7)), 0); // CET_SS masked
-    assert_eq!(gated[2] & (1 << 20), 0); // CET_IBT masked
-    assert_eq!(gated[2] & (1u64 << (32 + 5)), 0); // AVX512_BF16 masked
+    assert_ne!(gated[0] & (1 << 25), 0);
+    assert_ne!(gated[1] & (1 << 5), 0);
+    assert_eq!(gated[1] & (1 << 16), 0);
+    assert_eq!(gated[1] & (1u64 << (32 + 3)), 0);
+    assert_eq!(gated[1] & (1u64 << (32 + 7)), 0);
+    assert_eq!(gated[2] & (1 << 20), 0);
+    assert_eq!(gated[2] & (1u64 << (32 + 5)), 0);
 
-    // With AVX-512 XCR0 (0xE7), CR4.PKE=true, CR4.CET=true: all exposed cleanly.
     let full = cpu_features(rich_cpu, 0xE7, true, true);
-    assert_ne!(full[1] & (1 << 16), 0); // AVX-512F exposed
-    assert_ne!(full[1] & (1u64 << (32 + 3)), 0); // PKU exposed
-    assert_ne!(full[1] & (1u64 << (32 + 4)), 0); // OSPKE exposed
-    assert_ne!(full[1] & (1u64 << (32 + 7)), 0); // CET_SS exposed
-    assert_ne!(full[2] & (1 << 20), 0); // CET_IBT exposed
-    assert_ne!(full[2] & (1u64 << (32 + 5)), 0); // AVX512_BF16 exposed
+    assert_ne!(full[1] & (1 << 16), 0);
+    assert_ne!(full[1] & (1u64 << (32 + 3)), 0);
+    assert_ne!(full[1] & (1u64 << (32 + 4)), 0);
+    assert_ne!(full[1] & (1u64 << (32 + 7)), 0);
+    assert_ne!(full[2] & (1 << 20), 0);
+    assert_ne!(full[2] & (1u64 << (32 + 5)), 0);
 }
