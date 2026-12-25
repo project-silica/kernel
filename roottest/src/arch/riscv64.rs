@@ -88,7 +88,59 @@ pub fn counter() -> u64 {
     v
 }
 
+pub const VECTOR: u64 = 1 << 21;
+
+fn has_vectors() -> bool {
+    unsafe { (*(crate::INFO.load(SeqCst) as *const crate::RootInfo)).cpu_features[0] & VECTOR != 0 }
+}
+
+pub fn vector_bits() -> u64 {
+    if has_vectors() { vector_bytes() * 8 } else { 0 }
+}
+
+fn vector_bytes() -> u64 {
+    let bytes: u64;
+    unsafe { asm!(".option push", ".option arch, +v", "csrr {}, vlenb", ".option pop", out(reg) bytes, options(nomem, nostack)) }
+    bytes
+}
+
+fn fill_vectors(v: u64) {
+    unsafe {
+        asm!(
+            ".option push", ".option arch, +v",
+            "vsetvli {all}, zero, e64, m8, ta, ma",
+            "vmv.v.x v0, {v}", "vmv.v.x v8, {v}", "vmv.v.x v16, {v}", "vmv.v.x v24, {v}",
+            "vsetivli zero, 3, e16, m2, ta, ma",
+            "csrwi vcsr, 5",
+            ".option pop",
+            v = in(reg) v, all = out(reg) _, options(nostack),
+        );
+    }
+}
+
+fn vectors_unlike(v: u64) -> Option<u64> {
+    let (vl, vtype, vcsr): (u64, u64, u64);
+    let mut registers = [0u64; 32 * 64 / 8];
+    unsafe {
+        asm!(
+            ".option push", ".option arch, +v",
+            "csrr {vl}, vl", "csrr {vtype}, vtype", "csrr {vcsr}, vcsr", "csrr {step}, vlenb", "slli {step}, {step}, 3",
+            "vs8r.v v0, ({at})", "add {at}, {at}, {step}", "vs8r.v v8, ({at})", "add {at}, {at}, {step}",
+            "vs8r.v v16, ({at})", "add {at}, {at}, {step}", "vs8r.v v24, ({at})",
+            ".option pop",
+            vl = out(reg) vl, vtype = out(reg) vtype, vcsr = out(reg) vcsr, step = out(reg) _,
+            at = inout(reg) registers.as_mut_ptr() => _, options(nostack),
+        );
+    }
+    let held = &registers[..(vector_bytes() * 4) as usize];
+    let control = if v == 0 { vl == 0 && vcsr == 0 } else { (vl, vtype, vcsr) == (3, 0xC9, 5) };
+    held.iter().copied().find(|x| *x != v).or((!control).then_some(vl << 32 | vtype & 0xFF << 8 | vcsr | 1 << 63))
+}
+
 pub fn hold_in_vector_registers(v: u64, ticks: u64) -> [u64; 3] {
+    if has_vectors() {
+        fill_vectors(v);
+    }
     let (a, b, c): (u64, u64, u64);
     unsafe {
         asm!(
@@ -101,10 +153,13 @@ pub fn hold_in_vector_registers(v: u64, ticks: u64) -> [u64; 3] {
             options(nostack),
         );
     }
-    [a, b, c]
+    [a, b, if has_vectors() { vectors_unlike(v).unwrap_or(c) } else { c }]
 }
 
 pub fn yield_holding_secret(v: u64) -> [u64; 2] {
+    if has_vectors() {
+        fill_vectors(v);
+    }
     let (control, tp): (u64, u64);
     unsafe {
         asm!(
@@ -130,6 +185,11 @@ pub fn vectors_after_yield() -> (u64, u64, bool) {
     }
     if a != 0 || b != 0 {
         return (a, b, false);
+    }
+    if has_vectors()
+        && let Some(found) = vectors_unlike(0)
+    {
+        return (found, 0, false);
     }
     let (late_a, late_b): (u64, u64);
     unsafe {

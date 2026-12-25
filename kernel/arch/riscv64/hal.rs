@@ -16,6 +16,7 @@ const PTE_SW_MAX_X: u64 = 1 << 9;
 const PTE_NON_CACHEABLE: u64 = 1 << 61;
 const PTE_IO: u64 = 2 << 61;
 const FLOATS: u64 = 256;
+const UNUSED: u64 = FLOATS + 8;
 const FLUSH_MOST: u64 = 32 * 4096;
 
 pub static MEMORY_TYPES: AtomicBool = AtomicBool::new(false);
@@ -161,8 +162,12 @@ impl Riscv {
     }
 
     fn float_leave(&self, phys: &Phys, me: &PerCpu, thread: Paddr, keep: bool) {
+        let area = phys.ptr(thread + FPU_OFFSET as u64);
         if keep && cpu::float_changed() {
-            unsafe { cpu::silica_float_save(phys.ptr(thread + FPU_OFFSET as u64)) }
+            unsafe { cpu::silica_float_save(area) }
+        }
+        if keep && cpu::vector_bytes() != 0 {
+            unsafe { cpu::vectors_leave(area) }
         }
         kernel().regs(thread)[cpu::REG_FPCTL].set(cpu::float_control());
         me.fpu_active.set(false);
@@ -171,12 +176,19 @@ impl Riscv {
 
     pub fn float_wanted(&self, phys: &Phys, thread: Paddr) -> bool {
         let me = percpu();
-        if thread == 0 || me.fpu_active.replace(true) {
+        if thread == 0 {
             return false;
         }
+        if me.fpu_active.replace(true) {
+            return cpu::vectors_start();
+        }
+        let area = phys.ptr(thread + FPU_OFFSET as u64);
         let fresh = me.fpu_need_clear.replace(false);
-        let area = if fresh { core::ptr::null() } else { phys.ptr(thread + FPU_OFFSET as u64).cast_const() };
-        unsafe { cpu::float_load(area, kernel().regs(thread)[cpu::REG_FPCTL].get()) }
+        let floats = if fresh { core::ptr::null() } else { area.cast_const() };
+        unsafe { cpu::float_load(floats, kernel().regs(thread)[cpu::REG_FPCTL].get()) }
+        if !fresh && cpu::vector_bytes() != 0 {
+            unsafe { cpu::vectors_return(area) }
+        }
         true
     }
 }
@@ -198,7 +210,10 @@ impl Hal for Riscv {
     const TLS_REG: usize = cpu::REG_TP;
 
     fn fpu_size(&self) -> usize {
-        FLOATS as usize
+        match cpu::vector_bytes() as usize {
+            0 => FLOATS as usize,
+            bytes => cpu::VECTORS + 32 * bytes,
+        }
     }
 
     #[cold]
@@ -208,7 +223,7 @@ impl Hal for Riscv {
         if me.fpu_active.get() {
             self.float_leave(phys, me, thread, true);
         } else if me.fpu_need_clear.replace(false) {
-            phys.zero(thread + FPU_OFFSET as u64, FLOATS);
+            phys.zero(thread + FPU_OFFSET as u64, UNUSED);
         }
     }
 

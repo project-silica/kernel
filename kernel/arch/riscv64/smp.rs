@@ -158,6 +158,7 @@ extern "C" fn ap_main(slot: usize) -> ! {
         &*page
     };
     unsafe { cpu::install(p) };
+    cpu::agree_on_vectors(&p.hart);
     paging::verify_stack(p.kstack_top.load(Ordering::Relaxed));
     let k = kernel();
     k.hal.load_kernel_root();

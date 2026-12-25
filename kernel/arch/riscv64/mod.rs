@@ -439,6 +439,7 @@ extern "C" fn kmain(info: u64, hart: u64) -> ! {
     let root = paging::build(table);
     paging::verify_image();
     let boot = install_boot_cpu(machine.harts()[0]);
+    cpu::offer_vectors(&boot.hart);
     #[cfg(feature = "harness")]
     if last_panic.is_empty() {
         harness::deliberate(cmdline);
@@ -491,7 +492,8 @@ extern "C" fn kmain(info: u64, hart: u64) -> ! {
     let launch_start = h.now();
     let cpus = if slots > 1 { smp::launch(slots, freq) } else { 1 };
     k.set_cpu_count(cpus);
-    let user = (1..cpus).map(|i| smp::wait_online(i, freq).hart.isa).fold(boot.hart.isa, Isa::and).user;
+    let user = (1..cpus).map(|i| smp::wait_online(i, freq).hart.isa).fold(boot.hart.isa, Isa::and);
+    let user = if cpu::vector_bytes() == 0 { user.without_vectors() } else { user }.user;
     let _ = write!(Out, "kernel: boot: {cpus} processors started in {} us\r\n", h.now().saturating_sub(launch_start) / 1000);
     #[cfg(feature = "harness")]
     harness::ALL_ONLINE.store(true, Ordering::Release);

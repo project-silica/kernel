@@ -52,7 +52,16 @@ mod tests {
 
     #[test]
     fn what_a_program_cannot_use_is_not_published() {
-        assert_eq!(Isa::from_string(b"rv64vh_zve64d_zvbb_zicboz_zicbom_zicntr_zihpm_zicfiss\0"), Isa::NONE);
+        assert_eq!(Isa::from_string(b"rv64h_zicboz_zicbom_zicntr_zihpm_zicfiss\0"), Isa::NONE);
+    }
+
+    #[test]
+    fn vectors_are_published_together_or_not_at_all() {
+        let isa = Isa::from_string(b"rv64imafdcv_zba_zvbb_zvfbfmin\0");
+        assert!(isa.has_vectors());
+        assert_eq!((isa.user[0] >> 60, isa.user[1]), (0xF, 1 | 1 << 18));
+        assert_eq!(isa.without_vectors(), Isa::from_string(b"rv64imafdc_zba\0"));
+        assert!(!Isa::from_string(b"rv64imafdc_zve64x\0").has_vectors());
     }
 
     #[test]
