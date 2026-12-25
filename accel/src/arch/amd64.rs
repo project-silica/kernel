@@ -10,10 +10,18 @@ pub use lanes::{Bytes, Doubles, Half, Words};
 
 pub const CRC32_NATIVE: bool = true;
 pub const SHA256_NATIVE: bool = true;
+pub const AES_NATIVE: bool = true;
+
+pub mod gcm;
+
+const AES_AND_PCLMUL: u64 = 1 << 1 | 1 << 25;
 
 pub const fn features(block: &[u64; 4]) -> Features {
     let [leaf1, leaf7, ..] = *block;
-    Features::NONE.with(Features::CRC32, leaf1 & 1 << 1 != 0).with(Features::SHA256, leaf7 & 1 << 29 != 0)
+    Features::NONE
+        .with(Features::CRC32, leaf1 & 1 << 1 != 0)
+        .with(Features::SHA256, leaf7 & 1 << 29 != 0)
+        .with(Features::AES, leaf1 & AES_AND_PCLMUL == AES_AND_PCLMUL)
 }
 
 #[cfg(test)]
@@ -21,6 +29,7 @@ pub fn host_has(f: Features) -> bool {
     Features::NONE
         .with(Features::CRC32, std::is_x86_feature_detected!("pclmulqdq"))
         .with(Features::SHA256, std::is_x86_feature_detected!("sha"))
+        .with(Features::AES, std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("pclmulqdq"))
         .has(f)
 }
 
