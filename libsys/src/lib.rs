@@ -50,7 +50,7 @@ pub use silica_abi::{
     FAULT_PRESENT, FAULT_RESUME, FAULT_WRITE, FRAME_CACHED, Fault, GIGA_BITS, IPC_BUFFER_BITS, IRQ_ACTIVE_LOW, IRQ_LEVEL, IRQ_LINES,
     IRQ_MSI, KEEP, LARGE_BITS, LISTEN_SHIFT, MsgInfo, ObjectType, PAGE_BITS, REGS_HAS_FPU, REGS_INCLUDE_FPU, REGS_READ, REGS_VERSION,
     REGS_WRITE, Rights, SAME, SCHED_CPU_MASK, SCHED_DEADLINE, SCHED_DEFAULT_WEIGHT, SCHED_FAIR, SCHED_MAX_WEIGHT, THREAD_FPU_BYTES,
-    THREAD_INACTIVE, THREAD_RECEIVING, THREAD_REGS_WORDS, THREAD_REPLY, THREAD_RUNNABLE, THREAD_SENDING, ThreadRegsBuf,
+    THREAD_INACTIVE, THREAD_RECEIVING, THREAD_REGS_WORDS, THREAD_REPLY, THREAD_RUNNABLE, THREAD_SENDING, ThreadRegsBuf, sched_bits,
 };
 
 /// Platform API level (`spec/SPEC.md` section 6.4).
@@ -733,7 +733,8 @@ pub fn sched_fair(sc: Cap, weight: u64, cpu: usize, time: Cap) -> Result<()> {
 /// (`cpu_mask == 0` inherits the full authorized CPU set of `auth`).
 /// `auth` may be either an `Hw(FLAG_SCHED)` capability or an existing
 /// configured fair `SchedContext` with `Rights::GRANT` (attenuated child
-/// minting: weight <= parent weight, CPUs subset of parent's mask).
+/// minting: weight <= parent weight, CPUs subset of parent's mask). `BadArg`
+/// where `sc` was not made for as many processors ([`sched_bits`]).
 pub fn sched_fair_mask(sc: Cap, weight: u64, cpu_mask: u64, auth: Cap) -> Result<()> {
     sys(Syscall::SchedConfigure, [sc.0, SCHED_FAIR, weight, 0, SCHED_CPU_MASK | (cpu_mask & !SCHED_CPU_MASK), auth.0]).map(|_| ())
 }

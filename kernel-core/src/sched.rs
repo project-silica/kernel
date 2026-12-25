@@ -11,7 +11,8 @@
 //!   thread bound to it and refilled each period (a constant-bandwidth
 //!   server); once spent, its threads wait for the next period. Admission
 //!   control keeps the reservations on a processor below `DEADLINE_CAP`.
-//! - *Fair*: the fair contexts with threads waiting, in order of virtual
+//! - *Fair*: the fair contexts with threads waiting (one of several
+//!   processors has a share on each, `SchedCtx::share`), in order of virtual
 //!   runtime, which advances by the real time the context's threads ran
 //!   scaled by the default weight over its weight; and in each context its
 //!   waiting threads in order of their own, which share it equally. The
@@ -160,8 +161,13 @@ const MIN_PERIOD: u64 = 100_000;
 /// that processor's time (`SchedConfigure`). Processor time is a
 /// capability: a thread runs only on the context it is bound to, and a
 /// context nobody configured is no time at all. A fair context is one
-/// share of its processor, divided equally among the threads bound to it;
-/// a deadline context is a reservation they spend together.
+/// share of its processor, or of each it names, divided equally among the
+/// threads bound to it that are there; a deadline context is a reservation
+/// they spend together.
+///
+/// The object is as large as its maker asked: after this come the shares of
+/// the second processor it may name and of those after that, each like
+/// `share`, as many as it was made with room for.
 #[repr(C, align(128))]
 pub struct SchedCtx {
     /// `SCHED_FAIR` or `SCHED_DEADLINE`.
@@ -195,14 +201,18 @@ pub struct SchedCtx {
     /// `cpu - 1` only; non-zero: threads may be stolen onto any CPU whose bit
     /// is set).
     pub(crate) cpu_mask: Cell<u64>,
-    /// Shared fair virtual runtime for multi-CPU fair contexts so N threads
-    /// spread across multiple CPUs advance one shared context account.
-    pub(crate) shared_vr: AtomicU64,
-    /// Fair: its place on its processor.
+    /// Fair: its place on its processor; of several, on processor 0
+    /// ([`Kernel::share_on`] finds the others).
     pub(crate) share: Share,
 }
 impl KObj for SchedCtx {}
-const _: () = assert!(core::mem::size_of::<SchedCtx>() <= 1 << silica_abi::SCHED_BITS);
+impl KObj for Share {}
+const _: () = assert!(core::mem::size_of::<SchedCtx>() == 1 << silica_abi::SCHED_BITS && core::mem::size_of::<Share>() == 128);
+
+/// How many processors' shares a context made with `bits` has room for.
+fn shares_in(bits: u8) -> u32 {
+    ((1u64 << bits) - core::mem::offset_of!(SchedCtx, share) as u64) as u32 / core::mem::size_of::<Share>() as u32
+}
 
 impl SchedCtx {
     /// Whether this context permits its threads to run on processor `cpu`.
@@ -231,7 +241,10 @@ impl SchedCtx {
 /// threads in order of their own. The context that has run least runs its
 /// thread that has run least. A context is in its processor's tree exactly
 /// while it has threads waiting.
-#[repr(C)]
+///
+/// Each processor's share is that processor's (its lock protects it), on
+/// cache lines of its own.
+#[repr(C, align(128))]
 pub struct Share {
     /// Links in its processor's tree of contexts (`order.rs`).
     pub(crate) links: crate::order::Links,
@@ -240,6 +253,9 @@ pub struct Share {
     /// The least virtual runtime among its threads (only grows): where a
     /// waking one is placed.
     pub(crate) min_vr: Cell<u64>,
+    /// The other processors its context names: any with nothing to run may
+    /// take a thread waiting here (`Kernel::try_steal`).
+    pub(crate) others: Cell<u64>,
     /// Its waiting threads, a tree in order of virtual runtime: the tree,
     /// its first and last.
     pub(crate) top: crate::order::Root,
@@ -250,6 +266,45 @@ pub struct Share {
 impl<H: Hal> Kernel<H> {
     pub(crate) fn sched(&self, s: Paddr) -> &SchedCtx {
         self.phys.obj(s)
+    }
+
+    /// Where the share is that the context at `s` has of processor `cpu`,
+    /// one of its own.
+    #[inline(always)]
+    pub(crate) fn share_on(&self, s: Paddr, cpu: u64) -> Paddr {
+        let n = if self.sched(s).is_multi_cpu() { cpu } else { 0 };
+        s + core::mem::offset_of!(SchedCtx, share) as u64 + n * core::mem::size_of::<Share>() as u64
+    }
+
+    /// The share at `id` ([`Kernel::share_on`]).
+    #[inline(always)]
+    pub(crate) fn share(&self, id: Paddr) -> &Share {
+        self.phys.obj(id)
+    }
+
+    /// What fair thread `t` waits as on its processor's run queue
+    /// ([`Shares`], `Thread::fair`).
+    #[inline(always)]
+    fn fair_id(&self, t: Paddr) -> Paddr {
+        self.thread(t).fair.get()
+    }
+
+    /// Work out [`Kernel::fair_id`]: thread `t`'s context, its processor or
+    /// what it inherits has changed. It is on no run queue.
+    #[inline(never)]
+    pub(crate) fn seat(&self, t: Paddr) {
+        let th = self.thread(t);
+        let (s, cpu) = (th.sc.get(), th.cpu.get());
+        th.fair.set(if th.eff_sc.get() != 0 {
+            t | 1
+        } else if s == 0 {
+            0
+        } else {
+            let id = self.share_on(s, cpu);
+            let mask = self.sched(s).cpu_mask.get();
+            self.share(id).others.set(if mask == 0 { 0 } else { mask & !(1 << cpu) });
+            id
+        });
     }
 
     /// A new context: no processor's time yet (`SchedCtx::cpu` is 0).
@@ -298,6 +353,7 @@ impl<H: Hal> Kernel<H> {
         let sc = self.sched(src_sc);
         let head = sc.boost_head.get();
         th.eff_sc.set(src_sc);
+        self.seat(t);
         th.boost_prev.set(0);
         th.boost_next.set(head);
         if head != 0 {
@@ -332,6 +388,7 @@ impl<H: Hal> Kernel<H> {
             self.thread(n).boost_prev.set(p);
         }
         th.eff_sc.set(0);
+        self.seat(t);
         th.boost_prev.set(0);
         th.boost_next.set(0);
     }
@@ -420,20 +477,47 @@ impl<H: Hal> Kernel<H> {
 
     /// Put runnable thread `t` (not running) on its processor's run queue:
     /// the EDF deadline tree (or timer tree when its deadline budget is spent),
-    /// a tagged per-thread node for multi-CPU / boosted fair threads, or among
-    /// its single-CPU fair context's waiting threads.
+    /// a tagged node of its own for a boosted fair thread, or among its fair
+    /// context's threads waiting there.
     #[inline(never)]
     pub(crate) fn enqueue_at(&self, cpu: &Cpu, t: Paddr, first: bool) {
         let th = self.thread(t);
         let s = self.active_sc(t);
         let sc = self.sched(s);
-        if sc.class.get() == SCHED_DEADLINE || sc.is_multi_cpu() || th.eff_sc.get() != 0 {
+        if sc.class.get() == SCHED_DEADLINE || th.eff_sc.get() != 0 {
             return self.enqueue_special(cpu, t, s, first);
         }
-        let joins = sc.share.first.get() == 0;
-        crate::order::insert(&Members(self, &sc.share), t, first);
+        let id = self.fair_id(t);
+        let sh = self.share(id);
+        let joins = sh.first.get() == 0;
+        crate::order::insert(&Members(self, sh), t, first);
         if joins {
-            crate::order::insert(&Shares(self, cpu), s, first);
+            crate::order::insert(&Shares(self, cpu), id, first);
+        }
+        if sh.others.get() != 0 {
+            self.offer(cpu, th.cpu.get() as usize, sh.others.get(), joins);
+        }
+    }
+
+    /// A thread now waits on processor `home` that those of `mask` may run:
+    /// one of them with nothing to do is told. `joins`: none of its context
+    /// waited there before.
+    #[cold]
+    #[inline(never)]
+    fn offer(&self, cpu: &Cpu, home: usize, mut mask: u64, joins: bool) {
+        if joins {
+            self.stealable_inc(home, cpu);
+        }
+        if cpu.cur.get() == 0 {
+            return;
+        }
+        while mask != 0 {
+            let target = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.cpus.get(target).idle.load(Ordering::Relaxed) {
+                self.hal.kick(target, false);
+                break;
+            }
         }
     }
 
@@ -477,25 +561,6 @@ impl<H: Hal> Kernel<H> {
             return;
         }
         crate::order::insert(&Shares(self, cpu), t | 1, first);
-        if sc.is_multi_cpu() && th.eff_sc.get() == 0 {
-            let home = th.cpu.get() as usize;
-            self.stealable_inc(home, cpu);
-            if cpu.cur.get() != 0 {
-                let mut mask = sc.cpu_mask.get();
-                if home < 64 {
-                    mask &= !(1u64 << home);
-                }
-                let ncpu = self.ncpu();
-                while mask != 0 {
-                    let target = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    if target < ncpu && self.cpus.get(target).idle.load(Ordering::Relaxed) {
-                        self.hal.kick(target, false);
-                        break;
-                    }
-                }
-            }
-        }
     }
 
     /// Queue fair thread `t`, running on `cpu` and yielding, behind every
@@ -504,26 +569,25 @@ impl<H: Hal> Kernel<H> {
     #[inline(never)]
     pub(crate) fn requeue_yielded(&self, cpu: &Cpu, t: Paddr) {
         let th = self.thread(t);
-        let s = self.active_sc(t);
-        let sc = self.sched(s);
-        if sc.is_multi_cpu() || th.eff_sc.get() != 0 {
+        let s = self.fair_id(t);
+        if s & 1 != 0 {
             let last = cpu.fq_last.get();
             if last != 0 {
                 let last_vr = Shares(self, cpu).key(last);
                 th.vr.set(th.vr.get().max(last_vr));
             }
-            crate::order::push_last(&Shares(self, cpu), t | 1);
-            if sc.is_multi_cpu() && th.eff_sc.get() == 0 {
-                self.stealable_inc(th.cpu.get() as usize, cpu);
-            }
+            crate::order::push_last(&Shares(self, cpu), s);
             return;
         }
-        let sh = &sc.share;
+        let sh = self.share(s);
         if sh.last.get() != 0 {
             th.vr.set(th.vr.get().max(self.thread(sh.last.get()).vr.get()));
         }
         let waiting = sh.first.get() != 0;
         crate::order::push_last(&Members(self, sh), t);
+        if sh.others.get() != 0 {
+            self.offer(cpu, th.cpu.get() as usize, sh.others.get(), !waiting);
+        }
         // Alone among the contexts waiting, it is in place already.
         let last = cpu.fq_last.get();
         if waiting && last == s && cpu.fq_first.get() == s {
@@ -539,16 +603,16 @@ impl<H: Hal> Kernel<H> {
         crate::order::push_last(&shares, s);
     }
 
-    /// Fair thread `t`, running on `cpu`, yields while its single-CPU context
-    /// is the only one with threads waiting there and no deadline thread waits.
+    /// Fair thread `t`, running on `cpu`, yields while its context is the
+    /// only one with threads waiting there and no deadline thread waits.
     #[inline(always)]
     pub(crate) fn yield_within(&self, cpu: &Cpu, t: Paddr) -> Paddr {
         let th = self.thread(t);
-        let s = self.active_sc(t);
+        let s = self.fair_id(t);
         if cpu.dl_first.get() != 0 || cpu.fq_first.get() != s || cpu.fq_last.get() != s {
             return 0;
         }
-        let sh = &self.sched(s).share;
+        let sh = self.share(s);
         // In the processor's tree, so it has threads waiting: behind the last.
         th.vr.set(th.vr.get().max(self.thread(sh.last.get()).vr.get()));
         let members = Members(self, sh);
@@ -565,7 +629,7 @@ impl<H: Hal> Kernel<H> {
         } else if id & 1 != 0 {
             id & !1
         } else {
-            self.sched(id).share.first.get()
+            self.share(id).first.get()
         }
     }
 
@@ -588,16 +652,18 @@ impl<H: Hal> Kernel<H> {
             crate::order::remove(&Deadlines(self, cpu), t);
             return;
         }
-        if sc.is_multi_cpu() || th.eff_sc.get() != 0 {
-            crate::order::remove(&Shares(self, cpu), t | 1);
-            if sc.is_multi_cpu() && th.eff_sc.get() == 0 {
-                self.stealable_dec(th.cpu.get() as usize, cpu);
-            }
+        let id = self.fair_id(t);
+        if id & 1 != 0 {
+            crate::order::remove(&Shares(self, cpu), id);
             return;
         }
-        crate::order::remove(&Members(self, &sc.share), t);
-        if sc.share.first.get() == 0 {
-            crate::order::remove(&Shares(self, cpu), s);
+        let sh = self.share(id);
+        crate::order::remove(&Members(self, sh), t);
+        if sh.first.get() == 0 {
+            crate::order::remove(&Shares(self, cpu), id);
+            if sh.others.get() != 0 {
+                self.stealable_dec(th.cpu.get() as usize, cpu);
+            }
         }
     }
 
@@ -606,58 +672,37 @@ impl<H: Hal> Kernel<H> {
     pub(crate) fn place(&self, cpu: &Cpu, t: Paddr) {
         let floor = |vr: u64, min: u64| vr.max(if vr == 0 { min } else { min.saturating_sub(SLEEPER_CREDIT) }).max(1);
         let th = self.thread(t);
-        let s = self.active_sc(t);
-        let sc = self.sched(s);
+        let shares = Shares(self, cpu);
+        let id = self.fair_id(t);
         let cur = cpu.cur.get();
-        let cur_s = if cur != 0 && self.dl_of(cur).is_none() { self.active_sc(cur) } else { 0 };
-        if sc.is_multi_cpu() || th.eff_sc.get() != 0 {
-            let mut least = if cur_s != 0 {
-                let csc = self.sched(cur_s);
-                if csc.is_multi_cpu() || self.thread(cur).eff_sc.get() != 0 { self.thread(cur).vr.get() } else { csc.share.vr.get() }
-            } else {
-                u64::MAX
-            };
-            if cpu.fq_first.get() != 0 {
-                least = least.min(Shares(self, cpu).key(cpu.fq_first.get()));
+        let cur_id = if cur != 0 && self.dl_of(cur).is_none() { self.fair_id(cur) } else { 0 };
+        let mut own = &th.vr;
+        if id & 1 == 0 {
+            let sh = self.share(id);
+            // Within its context: the least-run time (only grows) of the
+            // context's running thread and its first waiting one.
+            let mut least = if cur_id == id { self.thread(cur).vr.get() } else { u64::MAX };
+            if sh.first.get() != 0 {
+                least = least.min(self.thread(sh.first.get()).vr.get());
             }
             if least != u64::MAX {
-                cpu.min_vr.set(cpu.min_vr.get().max(least));
+                sh.min_vr.set(sh.min_vr.get().max(least));
             }
-            let base = if sc.is_multi_cpu() { sc.shared_vr.load(Ordering::Relaxed) } else { th.vr.get() };
-            let placed = floor(base, cpu.min_vr.get());
-            th.vr.set(placed);
-            if sc.is_multi_cpu() {
-                let _ = sc.shared_vr.fetch_max(placed, Ordering::Relaxed);
+            th.vr.set(floor(th.vr.get(), sh.min_vr.get()));
+            if sh.first.get() != 0 || cur_id == id {
+                return;
             }
-            return;
+            own = &sh.vr;
         }
-        let sh = &sc.share;
-        // Within its context: the least-run time (only grows) of the
-        // context's running thread and its first waiting one.
-        let mut least = if cur_s == s { self.thread(cur).vr.get() } else { u64::MAX };
-        if sh.first.get() != 0 {
-            least = least.min(self.thread(sh.first.get()).vr.get());
+        // Among the contexts, when this one comes back to the processor.
+        let mut least = if cur_id != 0 { shares.key(cur_id) } else { u64::MAX };
+        if cpu.fq_first.get() != 0 {
+            least = least.min(shares.key(cpu.fq_first.get()));
         }
         if least != u64::MAX {
-            sh.min_vr.set(sh.min_vr.get().max(least));
+            cpu.min_vr.set(cpu.min_vr.get().max(least));
         }
-        th.vr.set(floor(th.vr.get(), sh.min_vr.get()));
-        // Among the contexts, when this one comes back to the processor.
-        if sh.first.get() == 0 && cur_s != s {
-            let mut least = if cur_s != 0 {
-                let csc = self.sched(cur_s);
-                if csc.is_multi_cpu() || self.thread(cur).eff_sc.get() != 0 { self.thread(cur).vr.get() } else { csc.share.vr.get() }
-            } else {
-                u64::MAX
-            };
-            if cpu.fq_first.get() != 0 {
-                least = least.min(Shares(self, cpu).key(cpu.fq_first.get()));
-            }
-            if least != u64::MAX {
-                cpu.min_vr.set(cpu.min_vr.get().max(least));
-            }
-            sh.vr.set(floor(sh.vr.get(), cpu.min_vr.get()));
-        }
+        own.set(floor(own.get(), cpu.min_vr.get()));
     }
 
     /// Whether `t`, just made runnable on processor `cpu`, should take the
@@ -673,18 +718,9 @@ impl<H: Hal> Kernel<H> {
             (Some(n), None) => n.remaining.get() > 0 || n.deadline.get() <= self.hal.now(),
             (None, Some(_)) => false,
             (None, None) => {
-                let (st, sc) = (self.active_sc(t), self.active_sc(cur));
-                let (sat, sac) = (self.sched(st), self.sched(sc));
-                let a = if sat.is_multi_cpu() || self.thread(t).eff_sc.get() != 0 || st == sc {
-                    self.thread(t).vr.get()
-                } else {
-                    sat.share.vr.get()
-                };
-                let b = if sac.is_multi_cpu() || self.thread(cur).eff_sc.get() != 0 || st == sc {
-                    self.thread(cur).vr.get()
-                } else {
-                    sac.share.vr.get()
-                };
+                let shares = Shares(self, cpu);
+                let (it, ic) = (self.fair_id(t), self.fair_id(cur));
+                let (a, b) = if it == ic { (self.thread(t).vr.get(), self.thread(cur).vr.get()) } else { (shares.key(it), shares.key(ic)) };
                 a.saturating_add(WAKE_GRANULE) <= b
             }
         }
@@ -711,9 +747,13 @@ impl<H: Hal> Kernel<H> {
             sc.remaining.set(sc.remaining.get().saturating_sub(ran));
             return;
         }
-        let sh = &sc.share;
-        let solo = sh.first.get() == 0 || (cpu.fq_first.get() == s && cpu.fq_last.get() == s);
-        if cpu.cur.get() != a || sc.weight.get() != SCHED_DEFAULT_WEIGHT || !solo || sc.is_multi_cpu() || th.eff_sc.get() != 0 {
+        let id = self.fair_id(a);
+        if id & 1 != 0 {
+            return self.charge_slow(cpu, s, a, ran);
+        }
+        let sh = self.share(id);
+        let solo = sh.first.get() == 0 || (cpu.fq_first.get() == id && cpu.fq_last.get() == id);
+        if cpu.cur.get() != a || sc.weight.get() != SCHED_DEFAULT_WEIGHT || !solo {
             return self.charge_slow(cpu, s, a, ran);
         }
         th.vr.set(th.vr.get().wrapping_add(ran));
@@ -725,24 +765,20 @@ impl<H: Hal> Kernel<H> {
     fn charge_slow(&self, cpu: &Cpu, s: Paddr, a: Paddr, ran: u64) {
         let (th, sc) = (self.thread(a), self.sched(s));
         let delta = scaled(ran, sc.weight.get());
-        if sc.is_multi_cpu() || th.eff_sc.get() != 0 {
-            let queued = cpu.cur.get() != a && (cpu.fq_tree.top.get() == (a | 1) || th.rq.up.get() != 0);
+        let s = self.fair_id(a);
+        if s & 1 != 0 {
+            let queued = cpu.cur.get() != a && (cpu.fq_tree.top.get() == s || th.rq.up.get() != 0);
             let shares = Shares(self, cpu);
             if queued {
-                crate::order::remove(&shares, a | 1);
+                crate::order::remove(&shares, s);
             }
-            if sc.is_multi_cpu() {
-                let new_vr = sc.shared_vr.fetch_add(delta, Ordering::Relaxed).wrapping_add(delta);
-                th.vr.set(th.vr.get().wrapping_add(delta).max(new_vr));
-            } else {
-                th.vr.set(th.vr.get().wrapping_add(delta));
-            }
+            th.vr.set(th.vr.get().wrapping_add(delta));
             if queued {
-                crate::order::insert(&shares, a | 1, false);
+                crate::order::insert(&shares, s, false);
             }
             return;
         }
-        let sh = &sc.share;
+        let sh = self.share(s);
         let on_members = cpu.cur.get() != a && (sh.top.top.get() == a || th.rq.up.get() != 0);
         let members = Members(self, sh);
         if on_members {
@@ -820,17 +856,15 @@ impl<H: Hal> Kernel<H> {
             return 0;
         }
         if id & 1 != 0 {
-            let t = crate::order::pop(&Shares(self, cpu)) & !1;
-            let th = self.thread(t);
-            if th.eff_sc.get() == 0 && self.sched(th.sc.get()).is_multi_cpu() {
-                self.stealable_dec(th.cpu.get() as usize, cpu);
-            }
-            return t;
+            return crate::order::pop(&Shares(self, cpu)) & !1;
         }
-        let sh = &self.sched(id).share;
+        let sh = self.share(id);
         let t = crate::order::pop(&Members(self, sh));
         if sh.first.get() == 0 {
             crate::order::pop(&Shares(self, cpu));
+            if sh.others.get() != 0 {
+                self.stealable_dec(self.thread(t).cpu.get() as usize, cpu);
+            }
         }
         t
     }
@@ -871,7 +905,7 @@ impl<H: Hal> Kernel<H> {
     /// one eligible multi-CPU fair thread under a pair lock (zero `go_global()`).
     #[cold]
     #[inline(never)]
-    pub(crate) fn try_steal(&self, now: u64) -> Paddr {
+    pub(crate) fn try_steal(&self) -> Paddr {
         let me_idx = self.hal.cpu();
         let me = self.cpus.get(me_idx);
         let my_llc = me.llc_id.get();
@@ -911,38 +945,41 @@ impl<H: Hal> Kernel<H> {
                     let shares = Shares(self, victim);
                     let mut node = victim.fq_first.get();
                     let mut stolen = 0;
-                    while node != 0 {
-                        let next_node = crate::order::next(&shares, node);
-                        if node & 1 != 0 {
-                            let t = node & !1;
+                    while node != 0 && stolen == 0 {
+                        let mut t = if node & 1 == 0 { self.share(node).first.get() } else { 0 };
+                        // The first of its threads free to go: all but the
+                        // few that processor still does something with.
+                        while t != 0 {
                             let th = self.thread(t);
-                            let sc = self.sched(th.sc.get());
-                            if t != victim.cur.get()
-                                && t != victim.loaded.get()
-                                && t != victim.direct.get()
-                                && t != victim.account.get()
-                                && th.eff_sc.get() == 0
-                                && sc.allows_cpu(me_idx)
-                                && (!isolating || !self.smt_blocked_for(me, t))
-                            {
-                                crate::order::remove(&shares, node);
-                                self.stealable_dec(v, victim);
+                            if me_idx >= 64 || self.share(node).others.get() & 1 << me_idx == 0 {
+                                break;
+                            }
+                            if t != victim.cur.get() && t != victim.loaded.get() && t != victim.direct.get() && t != victim.account.get() {
+                                if isolating && self.smt_blocked_for(me, t) {
+                                    break;
+                                }
+                                let next = self.share(self.share_on(th.sc.get(), me_idx as u64)).min_vr.get();
+                                th.vr.set(th.vr.get().saturating_sub(self.share(node).min_vr.get()).saturating_add(next).max(1));
+                                self.dequeue(victim, t);
                                 let dl = th.deadline.get();
                                 if dl != 0 {
                                     self.timer_remove(t);
                                     victim.dirty.set(true);
                                 }
                                 th.cpu.set(me_idx as u64);
+                                self.seat(t);
                                 if dl != 0 {
                                     self.timer_insert(t, dl);
                                 }
                                 self.place(me, t);
-                                let _ = now;
                                 stolen = t;
                                 break;
                             }
+                            t = crate::order::next(&Members(self, self.share(node)), t);
                         }
-                        node = next_node;
+                        if stolen == 0 {
+                            node = crate::order::next(&shares, node);
+                        }
                     }
                     self.leave_pair();
                     if stolen != 0 {
@@ -963,7 +1000,7 @@ impl<H: Hal> Kernel<H> {
             let th = self.thread(a);
             let s = self.active_sc(a);
             let sc = self.sched(s);
-            if sc.class.get() == SCHED_FAIR && sc.weight.get() == SCHED_DEFAULT_WEIGHT && !sc.is_multi_cpu() && th.eff_sc.get() == 0 {
+            if sc.class.get() == SCHED_FAIR && sc.weight.get() == SCHED_DEFAULT_WEIGHT && th.eff_sc.get() == 0 {
                 return if cpu.fq_first.get() == 0 { u64::MAX } else { now.wrapping_add(GRANULE) };
             }
         }
@@ -991,9 +1028,9 @@ impl<H: Hal> Kernel<H> {
             }
             return at;
         }
-        let s = self.active_sc(a);
-        let sc = self.sched(s);
-        if sc.is_multi_cpu() || self.thread(a).eff_sc.get() != 0 {
+        let sc = self.sched(self.active_sc(a));
+        let s = self.fair_id(a);
+        if s & 1 != 0 {
             let other = cpu.fq_first.get();
             if other != 0 {
                 let other_vr = Shares(self, cpu).key(other);
@@ -1004,7 +1041,8 @@ impl<H: Hal> Kernel<H> {
             return at;
         }
         // Within its context: GRANULE ahead of its first waiting thread.
-        let head = sc.share.first.get();
+        let sh = self.share(s);
+        let head = sh.first.get();
         if head != 0 {
             let ahead = (self.thread(head).vr.get() + GRANULE).saturating_sub(self.thread(a).vr.get());
             at = at.min(now.saturating_add(ahead.max(MIN_RUN)));
@@ -1013,7 +1051,7 @@ impl<H: Hal> Kernel<H> {
         let other = if cpu.fq_first.get() == s { crate::order::next(&Shares(self, cpu), s) } else { cpu.fq_first.get() };
         if other != 0 {
             let other_vr = Shares(self, cpu).key(other);
-            let ahead = (other_vr + GRANULE).saturating_sub(sc.share.vr.get());
+            let ahead = (other_vr + GRANULE).saturating_sub(sh.vr.get());
             let real = (ahead as u128 * sc.weight.get() as u128 / SCHED_DEFAULT_WEIGHT as u128) as u64;
             at = at.min(now.saturating_add(real.max(MIN_RUN)));
         }
@@ -1022,13 +1060,15 @@ impl<H: Hal> Kernel<H> {
 
     /// `SchedConfigure` on the context at `s`, authorized either by an
     /// `Hw(FLAG_SCHED)` CPU range (`parent_sc == 0`) or by a parent fair
-    /// `SchedCtx[GRANT]` (`parent_sc != 0`, attenuated child minting).
+    /// `SchedCtx[GRANT]` (`parent_sc != 0`, attenuated child minting). The
+    /// context was made with `bits`.
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn sched_configure(
         &self,
         s: Paddr,
+        bits: u8,
         class: u64,
         a: u64,
         b: u64,
@@ -1080,7 +1120,8 @@ impl<H: Hal> Kernel<H> {
                 return Err(Error::NoRights);
             }
             let first = mask.trailing_zeros() as u64;
-            if class == SCHED_DEADLINE && mask.count_ones() > 1 {
+            // A share of each for as many processors as it was made for.
+            if mask.count_ones() > 1 && (class == SCHED_DEADLINE || u64::BITS - mask.leading_zeros() > shares_in(bits)) {
                 return Err(Error::BadArg);
             }
             (first, if mask.count_ones() > 1 { mask } else { 0 })
@@ -1171,7 +1212,8 @@ impl<H: Hal> Kernel<H> {
 
     /// Bind thread `t` to the context at `s`: from now on it runs on that
     /// context's time, on that context's processor (holding the context's
-    /// capability is the authority to take it there), carrying its standing
+    /// capability is the authority to take it there) or, of several, where
+    /// it is if that is one of them, carrying its standing
     /// over to the new context's scale. A context nobody gave a processor's
     /// time is none (`NoTime`). The caller holds every lock.
     #[cold]
@@ -1186,7 +1228,8 @@ impl<H: Hal> Kernel<H> {
         if was == s {
             return Ok(());
         }
-        let to = sc.cpu.get() as usize - 1;
+        let at = th.cpu.get() as usize;
+        let to = if sc.is_multi_cpu() && sc.allows_cpu(at) { at } else { sc.cpu.get() as usize - 1 };
         if let Some(ac) = self.slot(crate::thread::Thread::embedded_slots(t)[1]).cap() {
             self.aspace_used_on(ac.obj, to, s);
         }
@@ -1210,8 +1253,10 @@ impl<H: Hal> Kernel<H> {
         if th.eff_sc.get() != 0 {
             self.unlink_eff_sc(t);
         }
-        let floor = |s: Paddr| if s != 0 && self.sched(s).class.get() == SCHED_FAIR { self.sched(s).share.min_vr.get() } else { 0 };
-        let (from, onto) = (floor(was), floor(s));
+        let floor = |s: Paddr, cpu: usize| {
+            if s != 0 && self.sched(s).class.get() == SCHED_FAIR { self.share(self.share_on(s, cpu as u64)).min_vr.get() } else { 0 }
+        };
+        let (from, onto) = (floor(was, at), floor(s, to));
         self.sched_unlink(t);
         th.sc_next.set(sc.threads.get());
         if sc.threads.get() != 0 {
@@ -1219,6 +1264,9 @@ impl<H: Hal> Kernel<H> {
         }
         sc.threads.set(t);
         th.sc.set(s);
+        if !moving {
+            self.seat(t); // else where it arrives: it may have no share here
+        }
         if th.vr.get() != 0 {
             th.vr.set(th.vr.get().saturating_sub(from).saturating_add(onto).max(1));
         }
@@ -1251,6 +1299,7 @@ impl<H: Hal> Kernel<H> {
             self.thread(n).sc_prev.set(p);
         }
         th.sc.set(0);
+        self.seat(t);
         th.sc_next.set(0);
         th.sc_prev.set(0);
     }
@@ -1318,23 +1367,28 @@ impl<H: Hal> Kernel<H> {
     /// debug console.
     pub fn sched_view(&self, t: Paddr) -> (u64, u64, Paddr) {
         let s = self.thread(t).sc.get();
-        (self.thread(t).vr.get(), if s == 0 { 0 } else { self.sched(s).share.vr.get() }, self.home(t).cur.get())
+        (
+            self.thread(t).vr.get(),
+            if s == 0 { 0 } else { self.share(self.share_on(s, self.thread(t).cpu.get())).vr.get() },
+            self.home(t).cur.get(),
+        )
     }
 }
 
-/// A processor's fair contexts (even addresses) and multi-CPU / boosted fair
-/// threads (odd addresses, `t | 1`) waiting, as `order.rs` sees them.
+/// The fair contexts with threads waiting on a processor (each by its share
+/// there, [`Kernel::share_on`]) and its boosted fair threads waiting (`t | 1`),
+/// as `order.rs` sees them.
 pub(crate) struct Shares<'a, H: Hal>(pub(crate) &'a Kernel<H>, pub(crate) &'a Cpu);
 
 impl<H: Hal> crate::order::Tree for Shares<'_, H> {
     #[inline(always)]
     fn node(&self, id: Paddr) -> crate::order::Node<'_> {
-        let links = if id & 1 == 0 { &self.0.sched(id).share.links } else { &self.0.thread(id & !1).rq };
+        let links = if id & 1 == 0 { &self.0.share(id).links } else { &self.0.thread(id & !1).rq };
         links.as_node()
     }
     #[inline(always)]
     fn key(&self, id: Paddr) -> u64 {
-        if id & 1 == 0 { self.0.sched(id).share.vr.get() } else { self.0.thread(id & !1).vr.get() }
+        if id & 1 == 0 { self.0.share(id).vr.get() } else { self.0.thread(id & !1).vr.get() }
     }
     fn root(&self) -> &crate::order::Root {
         &self.1.fq_tree

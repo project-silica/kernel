@@ -51,6 +51,12 @@ struct Carve {
     unsettled: bool,
 }
 
+/// Whether a processor is zeroing memory of the Untyped whose slot holds
+/// `aux`: the slot stays as it is.
+pub(crate) fn is_zeroing(aux: u64) -> bool {
+    aux & ZEROING != 0
+}
+
 /// How far the Untyped whose slot holds `aux` is zero.
 pub(crate) fn cleared_to(aux: u64) -> u64 {
     aux & !ZEROING
@@ -105,7 +111,7 @@ impl<H: Hal> Kernel<H> {
             if !self.slot(s).is_empty() {
                 return Err(Error::SlotFull);
             }
-            unsettled |= !self.may_fill(s);
+            unsettled = unsettled || !self.may_fill(s);
         }
         // With nothing made from it left, it begins afresh.
         let used = if self.has_children(us) { uslot.badge.get() } else { 0 };
@@ -145,7 +151,7 @@ impl<H: Hal> Kernel<H> {
             if at >= c.end || c.end - at <= ZERO_HELD {
                 return None;
             }
-            if aux & ZEROING != 0 || !uslot.aux.swap_if(aux, aux | ZEROING) {
+            if is_zeroing(aux) || !uslot.aux.swap_if(aux, aux | ZEROING) {
                 return Some((0, 0, 0)); // Contended: retry
             }
             uslot.badge.set(c.start.max(used));
@@ -188,7 +194,7 @@ impl<H: Hal> Kernel<H> {
 
     fn retype_locked(&self, us: Paddr, ty: ObjectType, bits: u64, dst: &Cap, index: u64, count: u64) -> Result<Exit, Error> {
         let uslot = self.slot(us);
-        if uslot.aux.load_acquire() & ZEROING != 0 {
+        if is_zeroing(uslot.aux.load_acquire()) {
             return Ok(Exit::Preempted);
         }
         let Carve { ut, obits, cbits, start, end, zeroed, cached, io, isolated, unsettled } =
@@ -198,8 +204,12 @@ impl<H: Hal> Kernel<H> {
         }
         let size = 1u64 << obits;
         // Nothing made from it is left, and something was: it is all to be
-        // zeroed again. (Nothing was: what is zeroed stays so.)
+        // zeroed again. (Nothing was: what is zeroed stays so.) Another
+        // processor may still be at what the last one named.
         if uslot.badge.get() != 0 && !self.has_children(us) {
+            if !self.is_settled(uslot.memory_stamp()) {
+                return Ok(Exit::Global);
+            }
             uslot.badge.set(0);
             uslot.aux.set(0);
         }

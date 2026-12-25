@@ -396,8 +396,7 @@ impl<H: Hal> Kernel<H> {
         let h = self.aspace(a);
         let shared = self.ncpu() > 1 && !self.global.get();
         if shared {
-            let me = self.me();
-            h.lock.lock_while(|began| self.lock_wait_turn(me, &h.lock, began));
+            self.take(&h.lock);
         } else {
             self.shoot_pending();
         }
@@ -406,20 +405,6 @@ impl<H: Hal> Kernel<H> {
             h.lock.unlock();
         }
         r
-    }
-
-    #[inline(always)]
-    fn lock_aspace(&self, h: &AsHeader) {
-        if !h.lock.try_lock() {
-            self.lock_aspace_slow(h);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn lock_aspace_slow(&self, h: &AsHeader) {
-        let me = self.me();
-        h.lock.lock_while(|began| self.lock_wait_turn(me, &h.lock, began));
     }
 
     #[inline(always)]
@@ -435,7 +420,7 @@ impl<H: Hal> Kernel<H> {
     #[cold]
     #[inline(never)]
     fn map_fast_shared(&self, a: Paddr, h: &AsHeader, fs: Paddr, vaddr: u64, rights: Rights) -> Result<(), Error> {
-        self.lock_aspace(h);
+        self.take(&h.lock);
         let r = self.map_locked_ram::<true>(a, fs, vaddr, rights);
         h.lock.unlock();
         r
@@ -467,8 +452,7 @@ impl<H: Hal> Kernel<H> {
     #[inline(never)]
     fn forget_dead(&self, fs: Paddr, shared: bool) {
         if shared {
-            let me = self.me();
-            self.structure.lock_while(|began| self.lock_wait_turn(me, &self.structure, began));
+            self.take(&self.structure);
         }
         let slot = self.slot(fs);
         if slot.badge.load_acquire() & MAPPED != 0 {
@@ -770,7 +754,7 @@ impl<H: Hal> Kernel<H> {
             self.forget_dead(fs, true);
             return Exit::Done;
         }
-        self.lock_aspace(h);
+        self.take(&h.lock);
         let exit = self.unmap_frame_locked(t, fs, a, h);
         h.lock.unlock();
         exit
@@ -968,7 +952,7 @@ impl<H: Hal> Kernel<H> {
         if self.ncpu() == 1 {
             return self.protect_locked(t, a, vaddr, vaddr + len, new_rights, pkey, guarded);
         }
-        self.lock_aspace(h);
+        self.take(&h.lock);
         let r = self.protect_locked(t, a, vaddr, vaddr + len, new_rights, pkey, guarded);
         h.lock.unlock();
         r
@@ -1250,7 +1234,7 @@ impl<H: Hal> Kernel<H> {
         let h = self.aspace(a);
         let shared = self.ncpu() > 1;
         if shared {
-            self.lock_aspace(h);
+            self.take(&h.lock);
         }
         let exit = if self.used_elsewhere(h) && self.must_wait_to_ask(t) {
             Exit::Blocked
@@ -1336,20 +1320,18 @@ impl<H: Hal> Kernel<H> {
             let (p, at) = self.walk_to(a, va, 0);
             let val = self.phys.word(p).get();
             let span = 1u64 << (PAGE_BITS as u32 + 9 * at as u32);
-            if !H::pte_present(val) {
-                let Some(next) = (va & !(span - 1)).checked_add(span) else { break };
-                va = next;
-            } else if let Some((fs, fend)) = self.find_mapped_slot(h, va) {
+            let next = (va & !(span - 1)).checked_add(span);
+            if let Some((fs, fend)) = H::pte_present(val).then(|| self.find_mapped_slot(h, va)).flatten() {
                 batch[k] = fs;
                 k += 1;
                 n += 1;
-                va = fend.max(va.saturating_add(span));
+                va = fend;
                 if k == UNMAP_BATCH {
                     self.unmap_batch(a, h, &batch);
                     k = 0;
                 }
             } else {
-                let Some(next) = va.checked_add(span) else { break };
+                let Some(next) = next else { break };
                 va = next;
             }
             steps += 1;

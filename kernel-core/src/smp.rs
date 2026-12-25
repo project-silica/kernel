@@ -66,6 +66,10 @@ pub const GLOBAL_BURST_NS: u64 = crate::tuned(option_env!("SILICA_TUNE_GLOBAL_BU
 /// virtual one whose host was busy, which no program did.
 pub const ENTRY_MOST_NS: u64 = 1_000_000;
 
+/// What taking another processor's lock for a moment costs it: its next
+/// entry fetches the lock back from the other's cache.
+const LOOK_NS: i64 = 100;
+
 /// Most processors the kernel will run. Smaller under Miri (`TEST_CPUS` is 4)
 /// so host tests do not construct a 256 KiB `CpuTable` per `Machine::new`.
 #[cfg(not(miri))]
@@ -296,8 +300,12 @@ pub struct Cpu {
     /// other processor looks again at what it should have loaded, told
     /// once when the entry lets go of every lock.
     pub(crate) reload: Cell<bool>,
-    /// Number of queued multi-CPU fair threads on this processor eligible for
-    /// idle-pull work stealing (`SchedCtx::cpu_mask != 0`). Protected by `lock`.
+    /// The call under way needs what was let go of settled first
+    /// ([`Kernel::is_settled`]).
+    pub(crate) unsettled: Cell<bool>,
+    /// How many of the fair contexts with threads waiting here name other
+    /// processors too, any of which with nothing to run may take one
+    /// (`Kernel::try_steal`). Protected by `lock`.
     pub(crate) stealable: Cell<u32>,
     /// True while this processor is idling in `wait_idle`: kept on this CPU's
     /// own cache line so entering/leaving idle causes zero cross-core traffic.
@@ -381,6 +389,7 @@ impl Cpu {
             shoot_hi: Cell::new(0),
             asked: Shoot::new(),
             reload: Cell::new(false),
+            unsettled: Cell::new(false),
             stealable: Cell::new(0),
             idle: core::sync::atomic::AtomicBool::new(false),
             llc_id: Cell::new(0),
@@ -587,7 +596,7 @@ impl<H: Hal> Kernel<H> {
     /// a call that returns, cost a page fault 16 to 23 instructions in
     /// saved registers).
     #[inline(always)]
-    pub(crate) fn lock_wait_turn(&self, me: &Cpu, l: &Lock, began: bool) {
+    fn lock_wait_turn(&self, me: &Cpu, l: &Lock, began: bool) {
         self.answer_leave(me);
         self.answer_shoot(me);
         // Only this processor writes it: no locked instruction.
@@ -598,6 +607,22 @@ impl<H: Hal> Kernel<H> {
         } else if now.saturating_sub(me.wait_since.get()) > STALL_NS {
             self.stalled_on(l);
         }
+    }
+
+    /// Take lock `l`, another than the processor's own on entry
+    /// ([`Kernel::enter`]). The wait is out of line: there is one.
+    #[inline(always)]
+    pub(crate) fn take(&self, l: &Lock) {
+        if !l.try_lock() {
+            self.wait_for(l);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait_for(&self, l: &Lock) {
+        let me = self.me();
+        l.lock_while(|began| self.lock_wait_turn(me, l, began));
     }
 
     /// The machine stops: lock `l` was not seen free within [`STALL_NS`].
@@ -682,7 +707,7 @@ impl<H: Hal> Kernel<H> {
     /// the way out to look at.
     pub(crate) fn give_way(&self, me: &Cpu) {
         if self.ncpu() > 1 {
-            me.lock.give_way(|began| self.lock_wait_turn(me, &me.lock, began));
+            me.lock.give_way(|l| self.take(l));
             me.dirty.set(true);
         }
     }
@@ -700,9 +725,11 @@ impl<H: Hal> Kernel<H> {
     /// everything it looked at before.
     pub(crate) fn go_global(&self) {
         let me = self.me();
-        crate::lock::go_global(&me.lock, self.cpus.iter(self.ncpu()).map(|c| &c.lock), |l, began| self.lock_wait_turn(me, l, began));
+        crate::lock::go_global(&me.lock, self.cpus.iter(self.ncpu()).map(|c| &c.lock), |l| self.take(l));
         self.global.set(true);
         self.globals.set(self.globals.get() + 1);
+        self.begun.set(self.begun.get() + 1);
+        self.settled.set(self.begun.get());
         self.catch_up(me);
     }
 
@@ -848,6 +875,14 @@ impl<H: Hal> Kernel<H> {
         sc.global_budget.set(sc.global_budget.get().saturating_sub(cost));
     }
 
+    /// Thread `t`'s call is to take each processor's lock for a moment
+    /// ([`Kernel::outwait`]): that comes out of the same share. How long it
+    /// waits for them costs nobody but itself.
+    pub(crate) fn spent_looking(&self, t: Paddr) {
+        let sc = self.sched(self.thread(t).sc.get());
+        sc.global_budget.set(sc.global_budget.get() - LOOK_NS * self.ncpu() as i64);
+    }
+
     /// The current thread's call interrupted processors running in the
     /// address space it changed and waited for them: they lost that time to
     /// it, so it pays as for holding their locks ([`Kernel::spent_global`]),
@@ -873,7 +908,7 @@ impl<H: Hal> Kernel<H> {
     /// re-examines everything it looked at before.
     pub(crate) fn go_pair(&self, other: usize) {
         let cpu = self.me();
-        crate::lock::go_pair(&cpu.lock, &self.cpus.get(other).lock, other < self.hal.cpu(), |l, began| self.lock_wait_turn(cpu, l, began));
+        crate::lock::go_pair(&cpu.lock, &self.cpus.get(other).lock, other < self.hal.cpu(), |l| self.take(l));
         cpu.pair.set(other as u64 + 1);
         cpu.pairs.set(cpu.pairs.get() + 1);
         self.catch_up(cpu);

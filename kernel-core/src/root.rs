@@ -358,7 +358,16 @@ impl<H: Hal> Kernel<H> {
         // the root task holds like any context it will make for others.
         let sc = self.slot(slot(SLOT_CONTEXT)).obj.get();
         let here = self.hal.cpu() as u64;
-        self.sched_configure(sc, silica_abi::SCHED_FAIR, silica_abi::SCHED_DEFAULT_WEIGHT, 0, here, here..here + 1, 0)?;
+        self.sched_configure(
+            sc,
+            silica_abi::SCHED_BITS,
+            silica_abi::SCHED_FAIR,
+            silica_abi::SCHED_DEFAULT_WEIGHT,
+            0,
+            here,
+            here..here + 1,
+            0,
+        )?;
         self.sched_bind(t, sc)?;
         self.make_runnable(t);
         self.root_thread.set(t);

@@ -176,7 +176,11 @@ impl Model {
                     T::AddressSpace if (13..=30).contains(&bits) => (bits, bits),
                     T::Thread => (12, 12),
                     T::Endpoint | T::Notification => (6, 6),
-                    T::SchedContext => (silica_abi::SCHED_BITS as u64, silica_abi::SCHED_BITS as u64),
+                    T::SchedContext => match bits {
+                        0 => (8, 8),
+                        8..=13 => (bits, bits),
+                        _ => return Err(Error::BadArg),
+                    },
                     T::Vcpu => return Err(Error::Unsupported),
                     _ => return Err(Error::BadArg),
                 };
@@ -192,8 +196,7 @@ impl Model {
                         return Err(Error::SlotFull);
                     }
                 }
-                let mut free = if self.children(us).is_empty() { 0 } else { ut.free };
-                self.slots.get_mut(&us).unwrap().free = free;
+                let free = if self.children(us).is_empty() { 0 } else { ut.free };
                 let size = 1u64 << obits;
                 let start = (free + size - 1) & !(size - 1);
                 let end = start + (a[5] << obits);
@@ -212,8 +215,7 @@ impl Model {
                         _ => {}
                     }
                 }
-                free = end;
-                self.slots.get_mut(&us).unwrap().free = free;
+                self.slots.get_mut(&us).unwrap().free = end;
                 Ok(())
             }
             S::CapCopy => {
@@ -414,7 +416,9 @@ fn compare(m: &Machine, model: &Model, what: &str) {
                 assert_eq!(v.mapped, c.mapped, "{what}: mapping of {s:?}");
                 assert_eq!(v.depth, model.depth(s), "{what}: depth of {s:?}");
                 if c.ty == T::Untyped {
-                    assert_eq!(v.watermark.0, c.free, "{what}: watermark of {s:?}");
+                    // With nothing made from it left it begins afresh.
+                    let used = |bytes: u64| if model.children(s).is_empty() { 0 } else { bytes };
+                    assert_eq!(used(v.watermark.0), used(c.free), "{what}: watermark of {s:?}");
                     assert!(v.watermark.1 <= 1 << c.bits, "{what}: cleared mark of {s:?}");
                 }
                 // The derivation list is consistent around this slot.
@@ -447,8 +451,11 @@ fn compare(m: &Machine, model: &Model, what: &str) {
 
 const VADDRS: [u64; 8] = [0x10000, 0x11000, 0x12000, 0x20_0000, 0x40_0000, 0x4000_0000, 0x80_4020_0000, 0x7FFF_FFE0_0000];
 
+/// On one processor and on more, where most of these calls stop none of the
+/// others (`Kernel::delete_or_revoke`, `Kernel::move_cap`): the answers are
+/// the same.
 fn run(seed: u64, ops: u32) {
-    let m = Machine::new(if cfg!(miri) { 8 } else { 64 });
+    let m = Machine::with_cpus(if cfg!(miri) { 8 } else { 64 }, 1 + (seed % 3) as usize);
     let (ut, d) = m.big_untyped();
     let mut model =
         Model { root_cs: m.cs.obj, slots: BTreeMap::new(), spaces: BTreeMap::new(), capspaces: BTreeMap::new(), threads: BTreeSet::new() };
@@ -593,11 +600,25 @@ fn run(seed: u64, ops: u32) {
 
 #[test]
 fn kernel_matches_reference_model() {
-    let (seeds, ops) = if cfg!(miri) { (1, 60) } else { (48, 3000) };
     if let Some(seed) = std::env::var("MODEL_SEED").ok().and_then(|s| s.parse().ok()) {
-        return run(seed, ops);
+        return run(seed, 3000);
     }
-    for seed in 1..=seeds {
-        run(seed, ops);
+    if cfg!(miri) {
+        return run(1, 60);
     }
+    // Every processor takes the next one.
+    let next = std::sync::atomic::AtomicU64::new(1);
+    let one = || {
+        loop {
+            match next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                seed @ ..=600 => run(seed, 3000),
+                _ => return,
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
+            s.spawn(one);
+        }
+    });
 }

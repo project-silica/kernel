@@ -93,6 +93,11 @@ pub struct Thread {
     pub(crate) sc_prev: Cell<Paddr>,
     /// Fair class: virtual runtime (`sched.rs`).
     pub(crate) vr: Cell<u64>,
+    /// Fair class: what it waits as on its processor's run queue: its
+    /// context's share there, or itself (`t | 1`) while it runs on time it
+    /// inherited. 0: it has no time. Follows `sc`, `cpu` and `eff_sc`
+    /// (`Kernel::seat`).
+    pub(crate) fair: Cell<Paddr>,
     /// The notification this thread last listened on while receiving on an
     /// endpoint (it is that notification's listener, `ipc.rs`), and the
     /// capability slot it named it through.
@@ -410,6 +415,7 @@ impl<H: Hal> Kernel<H> {
             self.timer_remove(t);
         }
         th.cpu.set(to as u64);
+        self.seat(t);
         if deadline != 0 {
             self.timer_insert(t, deadline);
         }
@@ -781,7 +787,7 @@ impl<H: Hal> Kernel<H> {
             }
             if next == 0 && self.stealable_cpus.load(core::sync::atomic::Ordering::Relaxed) != 0 && !self.global.get() && me.pair.get() == 0
             {
-                next = self.try_steal(now);
+                next = self.try_steal();
                 // `try_steal` may temporarily drop `me.lock` inside `go_pair`;
                 // if local work arrived meanwhile, re-run the loop instead of idling.
                 if next == 0 {

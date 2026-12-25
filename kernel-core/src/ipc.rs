@@ -177,8 +177,7 @@ impl<H: Hal> Kernel<H> {
                 let ok = match named >> 60 {
                     silica_abi::IPC_CAP_DERIVE => self.copy(s, d, Rights::ALL, 0, false).is_ok(),
                     silica_abi::IPC_CAP_DUPLICATE => self.copy(s, d, Rights::ALL, 0, true).is_ok(),
-                    silica_abi::IPC_CAP_MOVE if !lock_cdt && !self.slot(s).is_empty() && self.slot(d).is_empty() => {
-                        self.move_slot(s, d);
+                    silica_abi::IPC_CAP_MOVE if !self.slot(s).is_empty() && self.slot(d).is_empty() && self.move_cap(s, d) => {
                         self.phys.word(src + silica_abi::IPC_CAPS as u64 + o).set(0);
                         true
                     }
