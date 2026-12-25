@@ -331,6 +331,9 @@ impl<H: Hal> Kernel<H> {
             return Ok(Exit::Done);
         }
         let c = q.head.get();
+        if self.answer_waits(t, c) {
+            return Ok(Exit::Global);
+        }
         self.answer(t, c)?;
         Ok(Exit::Done)
     }
@@ -492,6 +495,17 @@ impl<H: Hal> Kernel<H> {
         self.wait_on(t, n, deadline)
     }
 
+    pub(crate) fn answer_waits(&self, t: Paddr, c: Paddr) -> bool {
+        if H::BROADCAST_CODE || c == 0 || self.thread(c).ipc_flags.get() & IPC_FAULT == 0 {
+            return false;
+        }
+        let word = |i: usize| self.thread(t).regs[H::ARG[2 + i]].get();
+        word(0) == FAULT_MAP
+            && self
+                .ccap(t, word(1), ObjectType::AddressSpace, Rights::WRITE)
+                .is_ok_and(|(_, asp)| self.code_waits(asp.obj, Rights(word(3) as u8 & 0xF)))
+    }
+
     fn answer(&self, t: Paddr, c: Paddr) -> Result<(), Error> {
         let th = self.thread(t);
         let ct = self.thread(c);
@@ -500,7 +514,9 @@ impl<H: Hal> Kernel<H> {
         if fault && word(0) == FAULT_MAP {
             let (_, asp) = self.ccap(t, word(1), ObjectType::AddressSpace, Rights::WRITE)?;
             let (fs, _) = self.ccap(t, word(2), ObjectType::Frame, Rights::NONE)?;
-            self.map(asp.obj, fs, word(3) & !0xFFF, Rights(word(3) as u8 & 0xF))?;
+            let (at, rights) = (word(3) & !0xFFF, Rights(word(3) as u8 & 0xF));
+            self.map(asp.obj, fs, at, rights)?;
+            self.tell_of_code(asp.obj, fs, at, rights);
         }
         if fault && word(0) == FAULT_CONTINUE {
             if !H::user_ip_ok(word(1)) {

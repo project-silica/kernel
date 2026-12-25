@@ -34,6 +34,7 @@ pub trait Hal {
     const USER_TOP: u64;
     const KERNEL_IN_ROOT: bool;
     const BROADCAST_TLB: bool = false;
+    const BROADCAST_CODE: bool = true;
     const ARCH_ID: u32 = silica_abi::ARCH_AMD64;
     const TLS_REG: usize = 0;
 

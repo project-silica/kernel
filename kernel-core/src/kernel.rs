@@ -728,6 +728,9 @@ impl<H: Hal> Kernel<H> {
             Syscall::SignalRecv => self.signal_recv(t, &a),
             Syscall::ReplyRecv => {
                 let caller = self.thread(t).caller.get();
+                if self.answer_waits(t, caller) {
+                    return Ok(Exit::Global);
+                }
                 let replied = self.reply(t)?;
                 if crate::ipc::recv_slot(a[0]) == 0 {
                     return if replied { Ok(Exit::Done) } else { Err(Error::NoCaller) };
@@ -830,11 +833,16 @@ impl<H: Hal> Kernel<H> {
             Syscall::Map => {
                 let (_, asp) = self.ccap(t, a[0], ObjectType::AddressSpace, Rights::WRITE)?;
                 let (fs, _) = self.ccap(t, a[1], ObjectType::Frame, Rights::NONE)?;
+                let rights = Rights(a[3] as u8 & Rights::ALL.0);
+                if self.code_waits(asp.obj, rights) {
+                    return Ok(Exit::Global);
+                }
                 if a[3] & !(Rights::ALL.0 as u64) == 0 {
                     self.map(asp.obj, fs, a[2], Rights(a[3] as u8))?;
                 } else {
                     self.map_extra(asp.obj, fs, a[2], a[3])?;
                 }
+                self.tell_of_code(asp.obj, fs, a[2], rights);
                 Ok(Exit::Done)
             }
             Syscall::Unmap => {

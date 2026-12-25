@@ -5,10 +5,12 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 #[cfg_attr(target_arch = "x86_64", path = "arch/amd64.rs")]
 #[cfg_attr(target_arch = "aarch64", path = "arch/aarch64.rs")]
+#[cfg_attr(target_arch = "riscv64", path = "arch/riscv64.rs")]
 mod arch;
 
 use libsys::root::*;
 use libsys::*;
+#[cfg(not(target_arch = "riscv64"))]
 use silica_formats::acpi;
 
 const PORTS: Cap = Cap(SLOT_PORTS);
@@ -728,7 +730,15 @@ fn t_irq_follow() -> T {
         irq_ack(LINES, LINE).map_err(|_| "ack")?;
         m.map(|_| ()).map_err(|_| "the serial port's interrupt never arrived")
     };
-    let info = || inspect_irq(LINES, LINE as u64).map_err(|_| "cannot inspect the interrupt line");
+    let result = irq_follow(LINES, LINE, &once);
+    port_out(PORTS, 0x3FC, 1, mcr).map_err(|_| "port")?;
+    irq_unbind(LINES, LINE).map_err(|_| "unbind")?;
+    result
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn irq_follow(lines: Cap, line: u32, once: &dyn Fn() -> T) -> T {
+    let info = || inspect_irq(lines, line as u64).map_err(|_| "cannot inspect the interrupt line");
     let on = |cpu: usize| -> T {
         thread_bind(Cap(SLOT_THREAD), time_on(cpu)).map_err(|_| "cannot move this thread")?;
         (inspect_thread(Cap(SLOT_THREAD)).map_err(|_| "inspect")?.cpu == cpu).then_some(()).ok_or("this thread did not move")
@@ -764,11 +774,138 @@ fn t_irq_follow() -> T {
         (i.cpu == Some(0) && i.from_afar == 2).then_some(()).ok_or("the line did not follow its waiter back to processor 0")
     })();
     let _ = on(0);
-    port_out(PORTS, 0x3FC, 1, mcr).map_err(|_| "port")?;
-    irq_unbind(LINES, LINE).map_err(|_| "unbind")?;
     result
 }
 
+#[cfg(target_arch = "riscv64")]
+struct Alarm(u64);
+#[cfg(target_arch = "riscv64")]
+impl Alarm {
+    const LINE: u32 = 11;
+
+    fn new() -> core::result::Result<Alarm, &'static str> {
+        let clock = Alarm(phys_window(0x10_1000).ok_or("the real-time clock's registers are not in memory handed to the root task")?);
+        clock.set(0x14, 1);
+        clock.quiet();
+        clock.set(0x10, 1);
+        Ok(clock)
+    }
+    fn get(&self, off: u64) -> u32 {
+        unsafe { core::ptr::read_volatile((self.0 + off) as *const u32) }
+    }
+    fn set(&self, off: u64, v: u32) {
+        unsafe { core::ptr::write_volatile((self.0 + off) as *mut u32, v) }
+    }
+    fn ring(&self) {
+        let low = self.get(0x00) as u64;
+        let at = ((self.get(0x04) as u64) << 32 | low) + 1_000_000;
+        self.set(0x0C, (at >> 32) as u32);
+        self.set(0x08, at as u32);
+    }
+    fn quiet(&self) {
+        self.set(0x1C, 1);
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+fn t_irq_follow() -> T {
+    need_cpus(2)?;
+    const LINES: Cap = Cap(SLOT_IRQS);
+    let clock = Alarm::new()?;
+    let n = new(ObjectType::Notification, 0);
+    irq_bind(LINES, Alarm::LINE, n, IRQ_LEVEL).map_err(|_| "cannot bind the real-time clock's interrupt line")?;
+    let once = || -> T {
+        let _ = recv(n, Wait::Until(CLOCK.now() + 1_000_000));
+        clock.ring();
+        let m = recv(n, Wait::Until(CLOCK.now() + 1_000_000_000));
+        clock.quiet();
+        irq_ack(LINES, Alarm::LINE).map_err(|_| "ack")?;
+        m.map(|_| ()).map_err(|_| "the clock's alarm never arrived")
+    };
+    let result = irq_follow(LINES, Alarm::LINE, &once);
+    irq_unbind(LINES, Alarm::LINE).map_err(|_| "unbind")?;
+    result
+}
+
+#[cfg(target_arch = "riscv64")]
+fn t_features() -> T {
+    let [bits, more, x, y] = unsafe { (*(INFO.load(SeqCst) as *const RootInfo)).cpu_features };
+    println!("features: {bits:#x} {more:#x}");
+    const BASE: u64 = 1 | 1 << 2 | 1 << 3 | 1 << 5 | 1 << 8 | 1 << 12;
+    const VECTOR: u64 = 1 << 21 | 0xFFFF << 48;
+    if bits & BASE != BASE || bits & VECTOR != 0 || (x, y) != (0, 0) {
+        return Err("the published features are not those of a program on this kernel");
+    }
+    let (a, b, c): (u64, u64, u64);
+    if bits >> 27 & 1 != 0 {
+        unsafe {
+            core::arch::asm!(".option push", ".option arch, +zba", "sh3add {}, {}, {}", ".option pop", out(reg) a, in(reg) 5u64, in(reg) 2u64)
+        }
+        if a != 42 {
+            return Err("Zba is published and does not add as it should");
+        }
+    }
+    if bits >> 28 & 1 != 0 {
+        unsafe { core::arch::asm!(".option push", ".option arch, +zbb", "cpop {}, {}", ".option pop", out(reg) b, in(reg) 0xFFu64) }
+        if b != 8 {
+            return Err("Zbb is published and does not count as it should");
+        }
+    }
+    if bits >> 33 & 1 != 0 {
+        unsafe { core::arch::asm!(".option push", ".option arch, +zbs", "bset {}, zero, {}", ".option pop", out(reg) c, in(reg) 7u64) }
+        if c != 128 {
+            return Err("Zbs is published and does not set bits as it should");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "riscv64")]
+fn t_irq_mmio() -> T {
+    const LINES: Cap = Cap(SLOT_IRQS);
+    const LINE: u32 = Alarm::LINE;
+    let clock = Alarm::new()?;
+    let n = new(ObjectType::Notification, 0);
+    let badged = slot();
+    cap_derive(SPACE, badged, n, Rights::ALL, 0x40).map_err(|_| "derive")?;
+    if irq_bind(LINES, 96, Cap(badged), IRQ_LEVEL) != Err(Error::Unsupported)
+        || irq_bind(LINES, 0, Cap(badged), IRQ_LEVEL) != Err(Error::Unsupported)
+    {
+        return Err("an interrupt line the controller does not have was bound");
+    }
+    irq_bind(LINES, LINE, Cap(badged), IRQ_LEVEL).map_err(|_| "cannot bind the real-time clock's interrupt line")?;
+    if recv(n, Wait::Until(CLOCK.now() + 20_000_000)) != Err(Error::Timeout) {
+        return Err("an interrupt arrived before the device was asked for one");
+    }
+    for _ in 0..3 {
+        clock.ring();
+        match recv(n, Wait::Until(CLOCK.now() + 1_000_000_000)) {
+            Ok(m) if m.badge == 0x40 => {}
+            Ok(_) => return Err("the interrupt was delivered with the wrong badge"),
+            Err(_) => return Err("the clock's alarm never arrived as a notification"),
+        }
+        if recv(n, Wait::Until(CLOCK.now() + 5_000_000)) != Err(Error::Timeout) {
+            return Err("a level interrupt was delivered again before it was acknowledged");
+        }
+        clock.quiet();
+        irq_ack(LINES, LINE).map_err(|_| "ack")?;
+    }
+    irq_unbind(LINES, LINE).map_err(|_| "unbind")?;
+    irq_bind(LINES, LINE, Cap(badged), 0).map_err(|_| "cannot bind the line as one that fires once")?;
+    for _ in 0..3 {
+        clock.ring();
+        recv(n, Wait::Until(CLOCK.now() + 1_000_000_000)).map_err(|_| "a line bound as one that fires once needed an acknowledgement")?;
+        clock.quiet();
+    }
+    irq_unbind(LINES, LINE).map_err(|_| "unbind")?;
+    clock.ring();
+    let quiet = recv(n, Wait::Until(CLOCK.now() + 20_000_000)) == Err(Error::Timeout);
+    clock.set(0x10, 0);
+    clock.quiet();
+    quiet.then_some(()).ok_or("an unbound interrupt line still signalled")
+}
+
+#[cfg(not(target_arch = "riscv64"))]
 fn t_irq_mmio() -> T {
     const LINES: Cap = Cap(SLOT_IRQS);
     let rsdp = unsafe { (*(INFO.load(SeqCst) as *const RootInfo)).rsdp };
@@ -920,6 +1057,7 @@ fn phys_window(phys: u64) -> Option<u64> {
     Some(at - 1 + (phys - d.base))
 }
 
+#[cfg(not(target_arch = "riscv64"))]
 fn read_phys(at: u64, buf: &mut [u8]) -> bool {
     for (i, b) in buf.iter_mut().enumerate() {
         let Some(v) = phys_window(at + i as u64) else { return false };
@@ -928,6 +1066,7 @@ fn read_phys(at: u64, buf: &mut [u8]) -> bool {
     true
 }
 
+#[cfg(not(target_arch = "riscv64"))]
 static mut DSDT: [u8; 1 << 17] = [0; 1 << 17];
 static ROOT_BUFFER: AtomicU64 = AtomicU64::new(0);
 
@@ -2150,6 +2289,64 @@ fn t_isolated() -> T {
 }
 type Test = (&'static str, fn() -> T);
 
+#[inline(never)]
+fn float_across(n: Cap, a: f64) -> f64 {
+    let b = a * 1.5;
+    let _ = recv(n, Wait::Until(CLOCK.now() + 2_000_000));
+    a + b
+}
+extern "C" fn yield_for_ever(_: u64) -> ! {
+    loop {
+        yield_now();
+    }
+}
+fn t_float_across_a_call() -> T {
+    let n = new(ObjectType::Notification, 0);
+    let _ = spawn(yield_for_ever, 0, Cap::NONE);
+    let got = float_across(n, core::hint::black_box(2.0));
+    (got == 5.0).then_some(()).ok_or("a value held in a floating-point register was lost in a system call")
+}
+
+extern "C" fn call_what_is_new(_: u64) -> ! {
+    let at = VICTIM.load(SeqCst);
+    let code: extern "C" fn() -> u32 = unsafe { core::mem::transmute(at as usize) };
+    let mut last = 0;
+    loop {
+        let round = SHARED[0].load(SeqCst);
+        if round != last {
+            last = round;
+            SHARED[1].store(round << 32 | u64::from(code()), SeqCst);
+        }
+    }
+}
+fn t_new_code_elsewhere() -> T {
+    need_cpus(2)?;
+    SHARED[0].store(0, SeqCst);
+    SHARED[1].store(0, SeqCst);
+    let frame = new(ObjectType::Frame, 12);
+    let (written, run) = (region(4096), region(4096));
+    VICTIM.store(run as u64, SeqCst);
+    let _ = spawn_on(1, call_what_is_new, 0, Cap::NONE);
+    for round in 1..=100u64 {
+        let _ = unsafe { unmap(frame) };
+        map(ASPACE, frame, written, RW).map_err(|_| "map to write")?;
+        unsafe { core::ptr::copy_nonoverlapping(arch::returning(round as u8).as_ptr(), written as *mut u8, 8) };
+        unsafe { unmap(frame) }.map_err(|_| "unmap")?;
+        map(ASPACE, frame, run, Rights(5)).map_err(|_| "map to run")?;
+        SHARED[0].store(round, SeqCst);
+        let end = CLOCK.now() + 5_000_000_000;
+        while SHARED[1].load(SeqCst) >> 32 != round && CLOCK.now() < end {
+            core::hint::spin_loop();
+        }
+        let got = SHARED[1].load(SeqCst);
+        if got != round << 32 | round {
+            println!("new_code_elsewhere: round {round}: {got:#x}");
+            return Err("another processor ran code that was there before");
+        }
+    }
+    Ok(())
+}
+
 fn t_grown_space_forgotten() -> T {
     for round in 0..20 {
         let endpoint = new(ObjectType::Endpoint, 0);
@@ -2230,8 +2427,10 @@ const TESTS: &[Test] = &[
     ("untyped", t_untyped),
     ("caps", t_caps),
     ("irq", t_irq),
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(not(target_arch = "aarch64"))]
     ("irq_follow", t_irq_follow),
+    #[cfg(target_arch = "riscv64")]
+    ("features", t_features),
     ("inspect", t_inspect),
     ("ipc_caps", t_ipc_caps),
     ("ipc_parked", t_ipc_parked),
@@ -2241,6 +2440,8 @@ const TESTS: &[Test] = &[
     ("smp_stress", t_smp_stress),
     ("grown_space_forgotten", t_grown_space_forgotten),
     ("fpu_of_the_deleted", t_fpu_of_the_deleted),
+    ("float_across_a_call", t_float_across_a_call),
+    ("new_code_elsewhere", t_new_code_elsewhere),
     ("smp_revoke", t_smp_revoke),
     ("smp_clear", t_smp_clear),
     ("smp_timeouts", t_smp_timeouts),
@@ -2326,11 +2527,11 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     match TESTS.iter().find(|(n, _)| *n == name) {
         Some((_, f)) => match f() {
             Ok(()) => {
-                println!("TEST {name} PASS");
+                println!("\nTEST {name} PASS");
                 exit(true)
             }
             Err(why) => {
-                println!("TEST {name} FAIL {why}");
+                println!("\nTEST {name} FAIL {why}");
                 exit(false)
             }
         },

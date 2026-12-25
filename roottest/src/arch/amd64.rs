@@ -57,6 +57,10 @@ pub fn breakpoint_fault(kind: u64, m: &Message) -> bool {
 
 pub const RET: &[u8] = &[0xC3];
 
+pub fn returning(n: u8) -> [u8; 8] {
+    [0xB8, n, 0, 0, 0, 0xC3, 0xCC, 0xCC]
+}
+
 pub fn sync_code(_at: usize, _len: usize) {}
 
 pub fn counter() -> u64 {

@@ -136,13 +136,16 @@ const INNER_SHAREABLE: u64 = 3 << 8;
 const AF: u64 = 1 << 10;
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
-pub const ADDR: u64 = 0x0000_FFFF_FFFF_F000;
+const ADDR: u64 = 0x0000_FFFF_FFFF_F000;
 
 pub fn present(e: u64) -> bool {
     e & VALID != 0
 }
 pub fn table(addr: u64) -> u64 {
     addr | TABLE
+}
+pub fn address(e: u64) -> u64 {
+    e & ADDR
 }
 fn attrs(write: bool, exec: bool) -> u64 {
     NORMAL | INNER_SHAREABLE | AF | UXN | if write { 0 } else { READ_ONLY } | if exec { 0 } else { PXN }

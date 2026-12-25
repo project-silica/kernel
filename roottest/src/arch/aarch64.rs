@@ -53,6 +53,11 @@ pub fn breakpoint_fault(kind: u64, m: &Message) -> bool {
 
 pub const RET: &[u8] = &[0xC0, 0x03, 0x5F, 0xD6];
 
+pub fn returning(n: u8) -> [u8; 8] {
+    let [a, b, c, d] = (0x5280_0000 | u32::from(n) << 5).to_le_bytes();
+    [a, b, c, d, 0xC0, 0x03, 0x5F, 0xD6]
+}
+
 pub fn sync_code(at: usize, len: usize) {
     let ctr: u64;
     unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) }

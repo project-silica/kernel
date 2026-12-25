@@ -14,6 +14,8 @@ bench = false
 
 [dependencies]
 libsys = { path = "../libsys", features = ["harness"] }
+
+[target.'cfg(not(target_arch = "riscv64"))'.dependencies]
 silica-formats = { path = "../formats" }
 
 [lints]

@@ -14,4 +14,4 @@ rustflags = ["-Cforce-frame-pointers=yes"]
 rustflags = ["-Cforce-frame-pointers=yes", "-Cforce-unwind-tables=no", "-Crelocation-model=pie"]
 
 [target.riscv64gc-unknown-none-elf]
-rustflags = ["-Cforce-frame-pointers=yes"]
+rustflags = ["-Cforce-frame-pointers=yes", "-Crelocation-model=pie"]

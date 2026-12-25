@@ -11,4 +11,12 @@ fn main() {
         None => Vec::new(),
     };
     fs::write(&out, keys).expect("the keys are written beside the build");
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("riscv64") {
+        let script = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR")).join("riscv64.ld");
+        println!("cargo:rerun-if-changed={}", script.display());
+        println!("cargo:rustc-link-arg=-T{}", script.display());
+        for arg in ["-pie", "--no-dynamic-linker", "-ztext", "-zmax-page-size=4096"] {
+            println!("cargo:rustc-link-arg={arg}");
+        }
+    }
 }

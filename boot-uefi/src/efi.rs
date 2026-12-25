@@ -128,6 +128,16 @@ pub struct File {
     pub set_position: unsafe extern "efiapi" fn(*mut File, u64) -> Status,
 }
 
+#[cfg(target_arch = "riscv64")]
+pub const RISCV_BOOT: Guid = Guid(0xCCD1_5FEC, 0x6F73, 0x4EEC, [0x83, 0x95, 0x3E, 0x69, 0xE4, 0xB9, 0x40, 0xBF]);
+
+#[cfg(target_arch = "riscv64")]
+#[repr(C)]
+pub struct RiscvBoot {
+    revision: u64,
+    pub get_boot_hart: unsafe extern "efiapi" fn(*const RiscvBoot, *mut usize) -> Status,
+}
+
 #[repr(C)]
 pub struct Gop {
     query_mode: usize,
