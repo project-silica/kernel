@@ -5,6 +5,7 @@ pub mod blake2s;
 pub mod chacha20;
 pub mod crc32;
 pub mod float;
+pub mod gcm;
 #[allow(dead_code, reason = "an architecture may have its own")]
 mod lanes;
 pub mod mem;
@@ -20,6 +21,7 @@ impl Features {
     pub const NONE: Features = Features(0);
     pub const SHA256: Features = Features(1 << 0);
     pub const CRC32: Features = Features(1 << 1);
+    pub const AES: Features = Features(1 << 2);
 
     pub const fn has(self, other: Features) -> bool {
         self.0 & other.0 == other.0
@@ -55,12 +57,13 @@ mod tests {
     #[test]
     fn every_operation_has_a_known_choice() {
         let everything = Features::from_block(&[!0; 4]);
-        let known = [("crc32", Features::CRC32, crc32::NATIVE), ("sha256", Features::SHA256, sha256::NATIVE)];
+        let known =
+            [("crc32", Features::CRC32, crc32::NATIVE), ("sha256", Features::SHA256, sha256::NATIVE), ("aes", Features::AES, gcm::NATIVE)];
         for (name, feature, native) in known {
             assert_ne!(feature, Features::NONE, "{name}");
             assert_eq!(native, everything.has(feature), "{name}");
         }
-        assert_eq!(known.iter().fold(0, |all, (_, f, _)| all | f.0), 0b11, "a feature no operation uses");
+        assert_eq!(known.iter().fold(0, |all, (_, f, _)| all | f.0), 0b111, "a feature no operation uses");
     }
 
     #[test]

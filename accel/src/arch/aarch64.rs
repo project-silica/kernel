@@ -6,10 +6,16 @@ pub use lanes::{Bytes, Doubles, Half, Words};
 
 pub const CRC32_NATIVE: bool = true;
 pub const SHA256_NATIVE: bool = true;
+pub const AES_NATIVE: bool = true;
+
+pub mod gcm;
 
 pub const fn features(block: &[u64; 4]) -> Features {
     let isar0 = block[0];
-    Features::NONE.with(Features::CRC32, isar0 >> 16 & 0xF != 0).with(Features::SHA256, isar0 >> 12 & 0xF != 0)
+    Features::NONE
+        .with(Features::CRC32, isar0 >> 16 & 0xF != 0)
+        .with(Features::SHA256, isar0 >> 12 & 0xF != 0)
+        .with(Features::AES, isar0 >> 4 & 0xF >= 2)
 }
 
 pub use crate::chacha20::block_in_words as chacha20_block;
@@ -23,6 +29,7 @@ pub fn host_has(f: Features) -> bool {
     Features::NONE
         .with(Features::CRC32, std::arch::is_aarch64_feature_detected!("crc"))
         .with(Features::SHA256, std::arch::is_aarch64_feature_detected!("sha2"))
+        .with(Features::AES, std::arch::is_aarch64_feature_detected!("aes") && std::arch::is_aarch64_feature_detected!("pmull"))
         .has(f)
 }
 
@@ -81,7 +88,9 @@ mod tests {
     fn the_block_is_read_as_the_kernel_writes_it() {
         assert_eq!(features(&[1 << 16, 0, 0, 0]), Features::CRC32);
         assert_eq!(features(&[1 << 12, 0, 0, 0]), Features::SHA256);
-        assert_eq!(features(&[!0xF_F000, !0, !0, !0]), Features::NONE);
+        assert_eq!(features(&[2 << 4, 0, 0, 0]), Features::AES);
+        assert_eq!(features(&[1 << 4, 0, 0, 0]), Features::NONE);
+        assert_eq!(features(&[!0xF_F0F0, !0, !0, !0]), Features::NONE);
     }
 }
 
