@@ -7,6 +7,7 @@ mod trust;
 
 #[cfg_attr(target_arch = "x86_64", path = "arch/amd64.rs")]
 #[cfg_attr(target_arch = "aarch64", path = "arch/aarch64.rs")]
+#[cfg_attr(target_arch = "riscv64", path = "arch/riscv64.rs")]
 mod arch;
 
 use core::ffi::c_void;
@@ -155,7 +156,7 @@ impl Tables<'_> {
             if !arch::present(*e) {
                 *e = arch::table(self.boot.pages(efi::MEM_SILICA_KERNEL, PAGE, "out of memory for page tables"));
             }
-            *e & arch::ADDR
+            arch::address(*e)
         }
     }
     fn map_huge(&self, virt: u64, phys: u64, len: u64, write: bool, exec: bool) {

@@ -2527,11 +2527,11 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     match TESTS.iter().find(|(n, _)| *n == name) {
         Some((_, f)) => match f() {
             Ok(()) => {
-                println!("TEST {name} PASS");
+                println!("\nTEST {name} PASS");
                 exit(true)
             }
             Err(why) => {
-                println!("TEST {name} FAIL {why}");
+                println!("\nTEST {name} FAIL {why}");
                 exit(false)
             }
         },

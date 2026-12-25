@@ -40,10 +40,8 @@ mod tests {
     }
 
     #[test]
-    fn both_ways_the_firmware_names_extensions_mean_the_same() {
-        let list = Isa::from_list(b"i\0m\0a\0f\0d\0c\0zba\0zbb\0zca\0sstc\0svpbmt\0unheard\0");
-        let string = Isa::from_string(b"rv64imafdc_zba_zbb_zca_sstc_svpbmt_unheard\0");
-        assert_eq!(list, string);
+    fn the_firmware_names_extensions_in_one_string() {
+        let list = Isa::from_string(b"rv64imafdc_zba_zbb_zca_sstc_svpbmt_unheard\0");
         assert!(list.runs_the_kernel() && list.sstc && list.svpbmt);
         assert_eq!(list.user, [1 | 1 << 2 | 1 << 3 | 1 << 5 | 1 << 8 | 1 << 12 | 1 << 27 | 1 << 28, 1 << 2, 0, 0]);
         assert!(Isa::from_string(b"rv64gcsu\0").runs_the_kernel());
@@ -54,12 +52,12 @@ mod tests {
 
     #[test]
     fn what_a_program_cannot_use_is_not_published() {
-        assert_eq!(Isa::from_list(b"v\0h\0zve64d\0zvbb\0zicboz\0zicbom\0zicntr\0zihpm\0zicfiss\0"), Isa::NONE);
+        assert_eq!(Isa::from_string(b"rv64vh_zve64d_zvbb_zicboz_zicbom_zicntr_zihpm_zicfiss\0"), Isa::NONE);
     }
 
     #[test]
     fn a_machine_has_what_all_its_processors_have() {
-        let (big, small) = (Isa::from_list(b"i\0zba\0zbs\0sstc\0"), Isa::from_list(b"i\0zba\0svpbmt\0"));
-        assert_eq!(big.and(small), Isa::from_list(b"i\0zba\0"));
+        let (big, small) = (Isa::from_string(b"rv64i_zba_zbs_sstc\0"), Isa::from_string(b"rv64i_zba_svpbmt\0"));
+        assert_eq!(big.and(small), Isa::from_string(b"rv64i_zba\0"));
     }
 }

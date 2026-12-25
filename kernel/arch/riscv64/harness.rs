@@ -39,7 +39,7 @@ pub fn exit(status: ExitStatus) {
 pub fn deliberate(cmdline: Cmdline<'_>) {
     match cmdline.get("panic") {
         Some(b"test") => deliberate_panic(0),
-        Some(b"null") => deliberate_access(PHYS_MAP_BASE),
+        Some(b"null") => deliberate_null_access(PHYS_MAP_BASE),
         Some(b"text") => deliberate_store(super::paging::image()[0]),
         Some(b"stack") => {
             core::hint::black_box(deliberate_overflow(1));
@@ -49,7 +49,7 @@ pub fn deliberate(cmdline: Cmdline<'_>) {
 }
 
 #[inline(never)]
-fn deliberate_access(at: u64) {
+fn deliberate_null_access(at: u64) {
     let v = unsafe { (at as *const u64).read_volatile() };
     panic!("{at:#x} is mapped: read {v:#x}");
 }

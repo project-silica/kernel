@@ -1,8 +1,8 @@
-use super::machine::Hart;
 use core::arch::{asm, global_asm};
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use kernel_core::lock::Presence;
+use kernel_core::riscv_acpi::Hart;
 use kernel_core::smp::MAX_CPUS;
 
 pub const REG_SP: usize = 2;

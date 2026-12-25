@@ -1,5 +1,6 @@
 #![no_main]
 
+use kernel_core::riscv_acpi::Machine;
 use silica_formats::acpi;
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
@@ -15,7 +16,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         }
     };
     let rsdp = BASE + data.first().map_or(0, |&b| b as u64) + (data.get(1).map_or(0, |&b| b as u64) << 8);
-    for sig in [b"SPCR", b"APIC", b"FACP", b"MCFG"] {
+    for sig in [b"SPCR", b"APIC", b"FACP", b"MCFG", b"RHCT"] {
         if let Some((at, len)) = acpi::find_table(&mut read, rsdp, sig) {
             assert!(at >= BASE && len >= 36);
         }
@@ -54,5 +55,10 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         for r in acpi::devices(data, hid).take(256) {
             let _ = r;
         }
+    }
+    let (first, rest) = data.split_at(data.len() / 2);
+    let mut machine = Box::new(Machine::NONE);
+    if machine.read(first, rest, Some(data), u64::from(data.len() as u8)).is_ok() {
+        assert!(!machine.harts().is_empty() && machine.kept().iter().all(|(base, end)| base < end));
     }
 });

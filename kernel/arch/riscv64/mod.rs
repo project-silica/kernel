@@ -2,7 +2,6 @@ mod cpu;
 mod hal;
 #[cfg(feature = "harness")]
 mod harness;
-mod machine;
 mod paging;
 mod plic;
 mod sbi;
@@ -15,11 +14,11 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use cpu::{Pending, PerCpu, percpu};
 use hal::{Riscv, io_bits, kernel};
 use kernel_core::Kernel;
-use kernel_core::boot::{Cmdline, KERNEL_BASE, PHYS_MAP_BASE, Region, RegionKind, RegionTable};
+use kernel_core::boot::{BOOT_MAGIC, BOOT_VERSION, BootInfo, Cmdline, PHYS_MAP_BASE, Region, RegionKind, RegionTable};
 use kernel_core::hal::Hal;
 use kernel_core::riscv::{CAUSE_ECALL, CAUSE_ILLEGAL, Isa};
+use kernel_core::riscv_acpi::{Hart, Machine};
 use kernel_core::root::RootSpec;
-use machine::{Blob, Hart, Machine, NO_CONTEXT};
 pub const SUPERVISOR_EXTERNAL: u32 = 9;
 const STACK_SIZE: usize = 64 << 10;
 const FAULT_STACK_SIZE: usize = 16 << 10;
@@ -32,8 +31,6 @@ static BOOT_STACK: Stack<STACK_SIZE> = Stack(UnsafeCell::new([0; STACK_SIZE]));
 static FAULT_STACK: Stack<FAULT_STACK_SIZE> = Stack(UnsafeCell::new([0; FAULT_STACK_SIZE]));
 static FAULTED: AtomicU32 = AtomicU32::new(0);
 
-static BOOT_TABLES: [paging::Table; 4] = [const { paging::Table::new() }; 4];
-
 global_asm!(
     r#"
 .section .text.boot, "ax"
@@ -43,111 +40,26 @@ _start:
     csrci sstatus, 2
     csrw sscratch, zero
     mv tp, zero
-    mv s0, a0
-    mv s1, a1
-    rdtime s2
-    lla s3, _start
-    lla t0, __bss_start
-    lla t1, __bss_end
-1:  bgeu t0, t1, 2f
-    sd zero, 0(t0)
-    addi t0, t0, 8
-    j 1b
-2:  lla t0, {tables}
-    li t6, 4096
-    add t1, t0, t6
-    add t2, t1, t6
-    add t3, t2, t6
-    srli t4, t1, 2
-    ori t4, t4, 1
-    li t5, 511 * 8
-    add t5, t5, t0
-    sd t4, 0(t5)
-    srli t4, t3, 2
-    ori t4, t4, 1
-    li t5, 256 * 8
-    add t5, t5, t0
-    sd t4, 0(t5)
-    srli t4, t2, 2
-    ori t4, t4, 1
-    li t5, 510 * 8
-    add t5, t5, t1
-    sd t4, 0(t5)
-    srli t4, s3, 2
-    ori t4, t4, {code}
-    li t5, 1 << 19
-    lla t6, __kernel_end
-    sub t6, t6, s3
-    li a2, 1 << 21
-3:  sd t4, 0(t2)
-    add t4, t4, t5
-    addi t2, t2, 8
-    sub t6, t6, a2
-    bgtz t6, 3b
-    li t4, {data}
-    li t5, 1 << 28
-    li t6, 512
-4:  sd t4, 0(t3)
-    add t4, t4, t5
-    addi t3, t3, 8
-    addi t6, t6, -1
-    bnez t6, 4b
-    li t1, {base}
-    lla t2, 6f
-    sub t2, t2, s3
-    add t1, t1, t2
-    csrw stvec, t1
-    srli t0, t0, 12
-    li t1, {mode}
-    or t0, t0, t1
-    sfence.vma
-    csrw satp, t0
-    lla a1, 7f
-    li a0, 8f - 7f
-    li a2, 0
-    li a6, 0
-    li a7, {console}
-    ecall
-    li a0, 0
-    li a1, 1
-    li a6, 0
-    li a7, {power}
-    ecall
-5:  wfi
-    j 5b
-7:  .ascii "ERROR: kernel: this processor has no Sv48 page tables\r\n"
-8:
-.balign 4
-6:  lla sp, {stack}
+    lla sp, {stack}
     li t0, {size}
     add sp, sp, t0
     lla t0, trap_entry
     csrw stvec, t0
-    mv a0, s0
-    mv a1, s1
-    mv a2, s2
-    mv a3, s3
     mv s0, zero
     mv ra, zero
     call {kmain}
 9:  j 9b
 "#,
-    tables = sym BOOT_TABLES,
-    code = const paging::WRITE | kernel_core::riscv::PTE_X,
-    data = const paging::WRITE,
-    base = const KERNEL_BASE,
-    mode = const paging::SV48,
-    console = const sbi::DBCN,
-    power = const sbi::SRST,
     stack = sym BOOT_STACK,
     size = const STACK_SIZE,
     kmain = sym kmain,
 );
 
-static IMAGE: AtomicU64 = AtomicU64::new(0);
+static IMAGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static SLIDE: AtomicU64 = AtomicU64::new(0);
 
 fn kernel_phys(v: u64) -> u64 {
-    v - KERNEL_BASE + IMAGE.load(Ordering::Relaxed)
+    v - IMAGE[0].load(Ordering::Relaxed) + IMAGE[1].load(Ordering::Relaxed)
 }
 
 fn read_satp() -> u64 {
@@ -282,7 +194,8 @@ fn refuse(why: core::fmt::Arguments<'_>) -> ! {
 }
 
 fn backtrace(first: u64, mut fp: u64, sp: u64) {
-    let _ = write!(Out, "#0 {first:#018x}\r\n");
+    let slide = SLIDE.load(Ordering::Relaxed);
+    let _ = write!(Out, "  kernel slide {slide:#x}; backtrace (link addresses):\r\n#0 {:#018x}\r\n", first.wrapping_sub(slide));
     let boot_top = BOOT_STACK.0.get() as u64 + STACK_SIZE as u64;
     let mut tops = core::iter::once(boot_top)
         .chain((1..kernel_core::smp::MAX_CPUS).filter_map(cpu::percpu_of).map(|p| p.kstack_top.load(Ordering::Relaxed)));
@@ -295,7 +208,7 @@ fn backtrace(first: u64, mut fp: u64, sp: u64) {
         if ret == 0 {
             break;
         }
-        let _ = write!(Out, "#{n} {ret:#018x}\r\n");
+        let _ = write!(Out, "#{n} {:#018x}\r\n", ret.wrapping_sub(slide));
         if next <= fp {
             break;
         }
@@ -325,7 +238,6 @@ pub fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     if let Some(l) = info.location() {
         let _ = write!(Out, "  at {}:{}\r\n", l.file(), l.line());
     }
-    let _ = write!(Out, "  backtrace (link addresses):\r\n");
     let (pc, fp, sp): (u64, u64, u64);
     unsafe { asm!("auipc {}, 0", "mv {}, s0", "mv {}, sp", out(reg) pc, out(reg) fp, out(reg) sp, options(nomem, nostack)) }
     backtrace(pc, fp, sp);
@@ -335,10 +247,7 @@ pub fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
 extern "C" fn kernel_fault(cause: u64, pc: u64, value: u64, fp: u64, sp: u64) -> ! {
     let stopped = stop_others();
     RECORD.begin(crash_region(), |last| CONSOLE.recent(last));
-    let _ = write!(
-        Out,
-        "\r\nPANIC: kernel exception (cause {cause:#x}) at {pc:#x}, value {value:#x}, stack {sp:#x}\r\n  backtrace (link addresses):\r\n"
-    );
+    let _ = write!(Out, "\r\nPANIC: kernel exception (cause {cause:#x}) at {pc:#x}, value {value:#x}, stack {sp:#x}\r\n");
     backtrace(pc, fp, sp);
     after_panic(stopped)
 }
@@ -433,7 +342,7 @@ static REGIONS: RegionCell = RegionCell(UnsafeCell::new(RegionTable::new()));
 
 struct BootCpu(UnsafeCell<PerCpu>);
 unsafe impl Sync for BootCpu {}
-static BOOT_CPU: BootCpu = BootCpu(UnsafeCell::new(PerCpu::new(0, 0, Hart { id: 0, context: NO_CONTEXT, isa: Isa::NONE })));
+static BOOT_CPU: BootCpu = BootCpu(UnsafeCell::new(PerCpu::new(0, 0, Hart::NONE)));
 
 fn install_boot_cpu(hart: Hart) -> &'static PerCpu {
     let top = BOOT_STACK.0.get() as u64 + STACK_SIZE as u64;
@@ -447,43 +356,79 @@ fn install_boot_cpu(hart: Hart) -> &'static PerCpu {
 
 fn start_interrupts(machine: &Machine) {
     let Some(plic) = &machine.plic else {
-        let _ = write!(Out, "kernel: the device tree describes no PLIC: devices have no interrupts\r\n");
+        let _ = write!(Out, "kernel: the firmware describes no PLIC: devices have no interrupts\r\n");
         return;
     };
     let Some(registers) = paging::device(plic.base, plic.len) else {
         refuse(format_args!("the interrupt controller does not fit the kernel's device window"))
     };
-    if machine.harts().iter().any(|h| !plic::fits(plic, h.context)) {
+    if !machine.harts().iter().all(|h| plic::fits(plic, h.context)) {
         refuse(format_args!("the interrupt controller has no supervisor context for a processor"));
     }
     plic::init(plic, registers);
 }
 
-extern "C" fn kmain(hart: u64, tree: u64, started: u64, image: u64) -> ! {
-    IMAGE.store(image, Ordering::Relaxed);
+struct Described(UnsafeCell<Machine>);
+unsafe impl Sync for Described {}
+static MACHINE: Described = Described(UnsafeCell::new(Machine::NONE));
+
+fn phys_read(regions: &[Region], p: u64, len: u64) -> Option<*const u8> {
+    let end = p.checked_add(len)?;
+    let mut at = p;
+    while at < end {
+        at = regions.iter().find(|r| paging::held(r) && r.base <= at && at - r.base < r.len).map(|r| r.base + r.len)?;
+    }
+    Some((PHYS_MAP_BASE + p) as *const u8)
+}
+
+fn acpi_table(regions: &[Region], rsdp: u64, sig: &[u8; 4]) -> Option<&'static [u8]> {
+    let mut read = |p: u64, buf: &mut [u8]| {
+        let from = phys_read(regions, p, buf.len() as u64);
+        if let Some(from) = from {
+            unsafe { core::ptr::copy_nonoverlapping(from, buf.as_mut_ptr(), buf.len()) }
+        }
+        from.is_some()
+    };
+    let (t, len) = kernel_core::acpi::find_table(&mut read, rsdp, sig)?;
+    phys_read(regions, t, len as u64).map(|at| unsafe { core::slice::from_raw_parts(at, len as usize) })
+}
+
+extern "C" fn kmain(info: u64, hart: u64) -> ! {
     CONSOLE_UP.store(sbi::has(sbi::DBCN), Ordering::Relaxed);
-    let (major, minor) = sbi::version();
-    let Some(blob) = Blob::find(tree) else { refuse(format_args!("the firmware gave no device tree")) };
-    let machine = Machine::read(&blob, hart).unwrap_or_else(|why| refuse(format_args!("{why}")));
-    let cmdline = Cmdline(machine.cmdline);
+    let bi: BootInfo = unsafe { core::ptr::read((PHYS_MAP_BASE + info) as *const BootInfo) };
+    if bi.magic != BOOT_MAGIC || bi.version != BOOT_VERSION {
+        refuse(format_args!("the loader is of another version"));
+    }
+    IMAGE[0].store(bi.kernel_virt, Ordering::Relaxed);
+    IMAGE[1].store(bi.kernel_phys, Ordering::Relaxed);
+    SLIDE.store(bi.kernel_slide, Ordering::Relaxed);
+    let cmdline = Cmdline(unsafe { core::slice::from_raw_parts((PHYS_MAP_BASE + bi.cmdline) as *const u8, bi.cmdline_len as usize) });
     #[cfg(feature = "harness")]
     harness::words(cmdline);
-    let [start, _, _, _, end] = paging::image();
-    let mut found = [Region { base: 0, len: 0, kind: 0, reserved: 0 }; 128];
-    let n = machine.memory(&blob, (kernel_phys(start), kernel_phys(end)), &mut found).unwrap_or_else(|why| refuse(format_args!("{why}")));
+    let given = unsafe { core::slice::from_raw_parts((PHYS_MAP_BASE + bi.regions) as *const Region, bi.region_count as usize) };
     let table = unsafe { &mut *REGIONS.0.get() };
-    table.fill(&found[..n]);
+    table.fill(given);
     if !table.reserve(paging::DIRECT_MAX, u64::MAX) {
         refuse(format_args!("the memory map has too many ranges"));
     }
-    let last_panic = last_panic(table.carve(kernel_core::crash::REGION_BYTES, paging::PAGE, 0, paging::EARLY_MAX).unwrap_or(0));
+    let last_panic = last_panic(bi.crash);
+    let of_firmware = |sig| acpi_table(given, bi.rsdp, sig);
+    let (Some(madt), Some(rhct)) = (of_firmware(b"APIC"), of_firmware(b"RHCT")) else {
+        refuse(format_args!("the firmware has no ACPI tables that describe the processors (MADT and RHCT)"))
+    };
+    let machine = unsafe { &mut *MACHINE.0.get() };
+    if let Err(why) = machine.read(madt, rhct, of_firmware(b"SPCR"), hart) {
+        refuse(format_args!("{why}"));
+    }
+    let (major, minor) = sbi::version();
     let usable: u64 = table.as_slice().iter().filter(|r| r.kind == RegionKind::Usable as u32).map(|r| r.len).sum();
     let _ = write!(
         Out,
-        "silica: riscv64, {} MiB free, counter {} Hz, hart {hart} of {}, SBI {major}.{minor}, image at {image:#x}\r\n",
+        "silica: riscv64, {} MiB free, counter {} Hz, hart {hart} of {}, SBI {major}.{minor}, kernel slide {:#x}\r\n",
         usable >> 20,
         machine.frequency,
-        machine.harts().len()
+        machine.harts().len(),
+        bi.kernel_slide
     );
     let common = machine.harts().iter().map(|h| h.isa).reduce(Isa::and).unwrap_or(Isa::NONE);
     hal::MEMORY_TYPES.store(common.svpbmt, Ordering::Relaxed);
@@ -498,7 +443,7 @@ extern "C" fn kmain(hart: u64, tree: u64, started: u64, image: u64) -> ! {
     if last_panic.is_empty() {
         harness::deliberate(cmdline);
     }
-    start_interrupts(&machine);
+    start_interrupts(machine);
     plic::init_processor(boot.hart.context);
     boot.online.store(true, Ordering::Release);
 
@@ -519,11 +464,11 @@ extern "C" fn kmain(hart: u64, tree: u64, started: u64, image: u64) -> ! {
     k.enter();
 
     let regions = table.as_slice();
-    let [archive, archive_len] = machine.ramdisk;
+    let (archive, archive_len) = (bi.ramdisk, bi.ramdisk_len);
     if archive_len == 0
         || !regions.iter().any(|r| r.kind == RegionKind::Ramdisk as u32 && r.base <= archive && archive + archive_len <= r.base + r.len)
     {
-        refuse(format_args!("no root task: the firmware gave no boot archive in memory of its own"));
+        refuse(format_args!("no root task: SILICA\\RAMDISK.IMG is missing"));
     }
     let ramdisk = unsafe { core::slice::from_raw_parts((PHYS_MAP_BASE + archive) as *const u8, archive_len as usize) };
     if let Err(why) = kernel_core::ramdisk::check(ramdisk, kernel_core::ramdisk::crc32c_update) {
@@ -532,8 +477,7 @@ extern "C" fn kmain(hart: u64, tree: u64, started: u64, image: u64) -> ! {
     let Some(image) = kernel_core::ramdisk::find(ramdisk, "root") else {
         refuse(format_args!("no root task: the boot archive has no entry named \"root\""));
     };
-    let entropy_sources = if machine.seed.is_some() { silica_abi::root::ENTROPY_FIRMWARE } else { 0 };
-    match kernel_core::boot::entropy_verdict(entropy_sources, cmdline.get("entropy")) {
+    match kernel_core::boot::entropy_verdict(bi.entropy_sources, cmdline.get("entropy")) {
         Err(why) => refuse(format_args!("{}", why.trim_start_matches("ERROR: kernel: "))),
         Ok(Some(warning)) => {
             let _ = write!(Out, "{warning}\r\n");
@@ -555,16 +499,16 @@ extern "C" fn kmain(hart: u64, tree: u64, started: u64, image: u64) -> ! {
         regions,
         elf: image,
         machine: kernel_core::elf::EM_RISCV,
-        reserved: machine.reserved(),
+        reserved: machine.kept(),
         device_top: 1 << 48,
         ports: false,
-        ramdisk: machine.ramdisk,
-        rsdp: 0,
-        framebuffer: [0; 5],
-        clock: [freq, started, h.count0.get()],
-        wall_clock: [0; 2],
-        entropy: machine.seed.unwrap_or([0; 32]),
-        entropy_sources,
+        ramdisk: [bi.ramdisk, bi.ramdisk_len],
+        rsdp: bi.rsdp,
+        framebuffer: [bi.fb_base, bi.fb_width as u64, bi.fb_height as u64, bi.fb_stride as u64, bi.fb_format as u64],
+        clock: [freq, bi.loader_tsc, h.count0.get()],
+        wall_clock: [bi.wall_secs, ((bi.wall_tsc.wrapping_sub(h.count0.get()) as i64 as i128 * 1_000_000_000) / freq as i128) as u64],
+        entropy: bi.entropy,
+        entropy_sources: bi.entropy_sources,
         cmdline: cmdline.0,
         cpus: cpus as u64,
         cpu_llc: &[],

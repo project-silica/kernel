@@ -1,5 +1,4 @@
 use silica_abi::{FAULT_FETCH, FAULT_PRESENT, FAULT_WRITE, Fault};
-use silica_formats::fdt::{self, Node};
 
 pub const PTE_V: u64 = 1;
 pub const PTE_R: u64 = 1 << 1;
@@ -107,15 +106,9 @@ impl Isa {
         }
     }
 
-    pub fn from_list(value: &[u8]) -> Isa {
-        let mut isa = Isa::NONE;
-        fdt::strings(value).for_each(|n| isa.add(n));
-        isa
-    }
-
     pub fn from_string(value: &[u8]) -> Isa {
         let mut isa = Isa::NONE;
-        let value = fdt::strings(value).next().unwrap_or(&[]);
+        let value = value.split(|&c| c == 0).next().unwrap_or(&[]);
         let Some(rest) = value.strip_prefix(b"rv64") else { return isa };
         for (i, part) in rest.split(|&c| c == b'_').enumerate() {
             if i == 0 {
@@ -125,14 +118,6 @@ impl Isa {
             }
         }
         isa
-    }
-
-    pub fn of(cpu: &Node<'_>) -> Isa {
-        match (cpu.prop("riscv,isa-extensions"), cpu.prop("riscv,isa")) {
-            (Some(list), _) if cpu.prop("riscv,isa-base") == Some(b"rv64i\0") => Isa::from_list(list),
-            (_, Some(string)) => Isa::from_string(string),
-            _ => Isa::NONE,
-        }
     }
 
     pub fn runs_the_kernel(&self) -> bool {

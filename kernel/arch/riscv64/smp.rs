@@ -1,12 +1,12 @@
 use super::cpu::{self, PerCpu};
 use super::hal::kernel;
-use super::machine::Hart;
 use super::paging::{self, BLOCK, DEVICE_BASE, PAGE, WRITE, leaf, table};
 use super::{Out, PHYS_MAP_BASE, STACK_SIZE, counter, kernel_phys, read_satp, sbi};
 use core::arch::global_asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_core::boot::RegionTable;
+use kernel_core::riscv_acpi::Hart;
 use kernel_core::smp::{Admission, MAX_CPUS};
 
 const STACK: u64 = STACK_SIZE as u64;

@@ -9,7 +9,6 @@ pub mod blake2s;
 pub mod bootsig;
 pub mod ed25519;
 pub mod elf;
-pub mod fdt;
 pub mod font;
 pub mod gpt;
 pub mod mldsa;

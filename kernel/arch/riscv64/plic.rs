@@ -1,8 +1,7 @@
-use super::machine::{NO_CONTEXT, Plic};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel_core::lock::Lock;
+use kernel_core::riscv_acpi::{NO_CONTEXT, Plic};
 
-pub const SOURCES_MOST: u32 = 1023;
 const LINES: usize = silica_abi::IRQ_LINES as usize;
 const ENABLE: u64 = 0x2000;
 const ENABLE_STRIDE: u64 = 0x80;

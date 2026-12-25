@@ -1,6 +1,5 @@
 use super::{kernel_phys, read_satp};
 use core::arch::asm;
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_core::boot::{KERNEL_BASE, PHYS_MAP_BASE, Region, RegionKind, RegionTable};
 use kernel_core::riscv::{PTE_A, PTE_D, PTE_G, PTE_R, PTE_V, PTE_W, PTE_X};
@@ -16,15 +15,6 @@ pub const EARLY_MAX: u64 = 512 << 30;
 pub const READ: u64 = PTE_V | PTE_R | PTE_A | PTE_G;
 pub const WRITE: u64 = READ | PTE_W | PTE_D;
 const CODE: u64 = READ | PTE_X;
-
-#[repr(C, align(4096))]
-pub struct Table(UnsafeCell<[u64; 512]>);
-unsafe impl Sync for Table {}
-impl Table {
-    pub const fn new() -> Table {
-        Table(UnsafeCell::new([0; 512]))
-    }
-}
 
 static DEVICE_HIGH: AtomicU64 = AtomicU64::new(0);
 static DEVICE_BLOCKS: AtomicU64 = AtomicU64::new(0);

@@ -87,13 +87,16 @@ const D: u64 = 0x40;
 const PS: u64 = 0x80;
 const G: u64 = 0x100;
 const NX: u64 = 1 << 63;
-pub const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
+const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
 
 pub fn present(e: u64) -> bool {
     e & P != 0
 }
 pub fn table(addr: u64) -> u64 {
     addr | P | W | A
+}
+pub fn address(e: u64) -> u64 {
+    e & ADDR
 }
 pub fn block(phys: u64, write: bool, exec: bool) -> u64 {
     page(phys, write, exec) | PS
