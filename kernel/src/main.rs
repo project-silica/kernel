@@ -7,6 +7,6 @@
 mod arch;
 
 #[panic_handler]
-fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
-    arch::panic(info)
+fn panic(what: &core::panic::PanicInfo<'_>) -> ! {
+    arch::panic(what)
 }
