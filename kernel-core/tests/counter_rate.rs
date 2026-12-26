@@ -37,8 +37,8 @@ impl<P: Fn(u64) -> (u64, u8)> Machine<P> {
 }
 
 fn measure<P: Fn(u64) -> (u64, u8)>(pm0: u64, cost: u64, pause: P) -> Option<u64> {
-    let m = Machine { now: Cell::new(0), n: Cell::new(0), pm0, cost, pause };
-    counter_hz(PM_TIMER_HZ, MASK, SPAN, 1 << 33, || m.read())
+    let machine = Machine { now: Cell::new(0), n: Cell::new(0), pm0, cost, pause };
+    counter_hz(PM_TIMER_HZ, MASK, SPAN, 1 << 33, || machine.read())
 }
 
 fn ppm(hz: u64) -> u64 {
