@@ -1635,8 +1635,8 @@ fn a_revoked_ipc_buffer_is_not_written_by_its_thread() {
 }
 
 #[test]
-fn a_revoke_held_back_for_its_share_is_finished_later() {
-    support::fuzz::run(include_bytes!("../fuzz/corpus/syscalls/revoke-held-back-for-its-share"));
+fn a_send_to_a_full_receive_slot_ends() {
+    support::fuzz::run(include_bytes!("../fuzz/corpus/syscalls/send-to-a-full-receive-slot"));
 }
 
 #[cfg(not(miri))]

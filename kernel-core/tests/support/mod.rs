@@ -675,7 +675,10 @@ impl Machine {
         for i in 0..6 {
             r[TestHal::ARG[i]].set(a[i]);
         }
+        let mut tries = 0;
         loop {
+            tries += 1;
+            assert!(tries < 10_000, "call {n} {a:x?} is made again without end");
             r[TestHal::IP].set(0x40_0002);
             r[TestHal::BY_SYSCALL].set(1);
             self.k.enter();

@@ -2443,3 +2443,45 @@ fn wave3_pkey_and_bti_guarded_map_protect_enforcement() {
 
     assert_eq!(m.err(S::Protect, [SLOT_ASPACE, va, 4096, rw | (1 << 20), 0, 0]), Error::BadArg);
 }
+
+#[test]
+fn a_receive_slot_that_is_full_holds_up_no_sender_and_no_reply() {
+    use silica_abi::{IPC_CAPS, IPC_RECV};
+    let m = Machine::with_cpus(HOSTILE_MIB, 2);
+    let (ut, _) = m.big_untyped();
+    m.retype(ut, T::Endpoint, 0, FREE, 1);
+    m.retype(ut, T::Frame, 12, FREE + 1, 1);
+    m.retype(ut, T::Frame, 13, FREE + 2, 1);
+    let srv = m.spawn(ut, FREE + 3);
+    m.ok(S::ThreadConfigure, [FREE + 3, silica_abi::SAME, silica_abi::SAME, 0, FREE + 2, 0]);
+    m.move_to(FREE + 3, 1);
+    m.settle(1);
+    let (client, server) = (m.cap(SLOT_IPCBUF).unwrap().obj, m.cap(FREE + 2).unwrap().obj);
+    for buffer in [client, server] {
+        m.k.phys.write_val(buffer + IPC_CAPS as u64, &(FREE + 1));
+        m.k.phys.write_val(buffer + IPC_RECV as u64, &FREE);
+    }
+    let globals = m.k.global_entries();
+    let one = MsgInfo::with_caps(1, 1, 1).0;
+    m.on(1);
+    assert!(m.sys_as(srv, S::Recv, [FREE, 0, 0, 0, 0, 0]).blocked);
+    m.on(0);
+    let call = m.raw(S::Call as u64, [FREE, one, 7, 0, 0, 0]);
+    assert_eq!(
+        (call.thread, call.unfinished, m.k.thread_view(m.root).state),
+        (m.root, false, kernel_core::thread::REPLY),
+        "the receiver held up its caller"
+    );
+    m.settle(1);
+    m.on(1);
+    assert_eq!((m.k.current(), m.arg(srv, 2), MsgInfo(m.arg(srv, 1)).caps()), (srv, 7, 0));
+    let reply = m.raw(S::ReplyRecv as u64, [FREE, one, 8, 0, 0, 0]);
+    assert_eq!(
+        (reply.thread, reply.unfinished, m.k.thread_view(srv).state),
+        (srv, false, kernel_core::thread::RECEIVING),
+        "the caller held up its server"
+    );
+    m.settle(0);
+    assert_eq!((m.status(m.root), m.arg(m.root, 2), MsgInfo(m.arg(m.root, 1)).caps()), (0, 8, 0));
+    assert_eq!(m.k.global_entries(), globals);
+}

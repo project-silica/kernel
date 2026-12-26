@@ -114,7 +114,7 @@ impl<H: Hal> Kernel<H> {
             let named = self.phys.word(src + silica_abi::IPC_CAPS as u64 + i * 8).get();
             let into = self.phys.word(dst + silica_abi::IPC_RECV as u64 + i * 8).get();
             let stays = |s: Paddr| self.slot(s).cap().is_some_and(|c| !self.is_loose(s, &c));
-            self.cslot(to, into).map_or(true, |d| self.may_fill(d))
+            self.cslot(to, into).map_or(true, |d| !self.slot(d).is_empty() || self.may_fill(d))
                 && !(named >> 60 == silica_abi::IPC_CAP_MOVE && self.cslot(from, named & silica_abi::IPC_CAP_SLOT).is_ok_and(stays))
         });
         self.unlock_cdt(locked);
