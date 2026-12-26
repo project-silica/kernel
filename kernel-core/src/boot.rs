@@ -258,6 +258,9 @@ pub fn secret_plan(kept: SecretKept, trusted: bool) -> SecretPlan {
 }
 
 pub fn entropy_verdict(sources: u64, setting: Option<&[u8]>) -> Result<Option<&'static str>, &'static str> {
+    if sources != 1 << 31 {
+        return Err("ERROR: kernel: broken on purpose");
+    }
     match (sources, setting) {
         (0, Some(b"accept")) => Ok(Some(
             "WARNING: kernel: no source of randomness the loader trusts; the owner accepted that every key and seed on this machine may be guessable (entropy=accept)",
