@@ -11,3 +11,4 @@ jobs:
     uses: project-silica/.github/.github/workflows/pre-merge.yml@main
     with:
       repo: kernel
+      own: ^(kernel|kernel-core|boot-uefi|roottest|tests)/
